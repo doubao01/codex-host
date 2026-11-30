@@ -14,7 +14,15 @@ import {
 import { createHostUpdateCoordinator } from "../src/update-coordinator.js";
 
 const roots: string[] = [];
-afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true }))));
+// Windows keeps handles on freshly written files for a moment after the test body returns,
+// so an unretried rm races with the OS and throws EBUSY under concurrent workers.
+afterEach(async () =>
+  Promise.all(
+    roots
+      .splice(0)
+      .map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })),
+  ),
+);
 
 async function file(filePath: string, contents = "fixture"): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });

@@ -13,7 +13,13 @@ import {
 } from "@codexhost/update-manager";
 
 const roots: string[] = [];
-afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true }))));
+afterEach(async () =>
+  Promise.all(
+    roots
+      .splice(0)
+      .map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })),
+  ),
+);
 
 async function status(
   root: string,
