@@ -503,10 +503,7 @@ function refreshTrailingClusterPlacement(control: ComposerAgentControl): void {
   const anchor = trailingActionAnchor(sendButton);
   const parent = anchor.parentElement;
   if (!parent || typeof parent.insertBefore !== "function") return;
-  if (
-    agentRoot.parentElement === parent &&
-    agentRoot.nextElementSibling === anchor
-  ) {
+  if (agentRoot.parentElement === parent && agentRoot.nextElementSibling === anchor) {
     return;
   }
   parent.insertBefore(agentRoot, anchor);

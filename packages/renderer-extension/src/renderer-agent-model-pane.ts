@@ -4,10 +4,7 @@ import type {
   HarnessThinkingOption,
 } from "@codexhost/shared-contracts";
 
-import {
-  defaultThinkingOptionForModel,
-  matchStrengthTier,
-} from "./renderer-thinking-strength.js";
+import { defaultThinkingOptionForModel, matchStrengthTier } from "./renderer-thinking-strength.js";
 
 /** Model pane state for one Agent, supplied by the Model control's view. */
 export interface AgentModelPaneState {

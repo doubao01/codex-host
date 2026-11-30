@@ -94,9 +94,9 @@ describe("Agent picker Model pane presentation", () => {
       selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
     });
     expect(agentModelPanePresentation(state).modelLabel).toBe("gemini-3-pro");
-    expect(
-      agentModelPanePresentation({ busy: false, unavailableReason: "offline" }).note,
-    ).toBe("offline");
+    expect(agentModelPanePresentation({ busy: false, unavailableReason: "offline" }).note).toBe(
+      "offline",
+    );
   });
 });
 

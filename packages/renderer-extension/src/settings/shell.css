@@ -1877,7 +1877,9 @@ button {
   background: rgb(255 255 255 / 2%);
   border: 1px solid var(--settings-border);
   border-radius: 12px;
-  transition: border-color 120ms ease, background 120ms ease;
+  transition:
+    border-color 120ms ease,
+    background 120ms ease;
 }
 
 .settings-model-provider-card:hover {
@@ -1958,9 +1960,7 @@ button {
   color: #86efac;
 }
 
-.settings-model-provider-card__meta span[data-model-provider-api-key-status]:not(
-    :empty
-  ) {
+.settings-model-provider-card__meta span[data-model-provider-api-key-status]:not(:empty) {
   background: rgb(74 222 128 / 8%);
   border-color: rgb(74 222 128 / 24%);
 }
