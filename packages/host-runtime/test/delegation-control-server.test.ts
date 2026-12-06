@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { startDelegationControlServer } from "../src/delegation-control-server.js";
+import { projectDelegationThreadSnapshot } from "../src/delegation-snapshot.js";
+import type { ThreadReadInput, ThreadWaitInput } from "../src/delegation-types.js";
 
 const token = "synthetic-token";
 
@@ -13,6 +15,77 @@ function authorized(body: unknown): RequestInit {
 }
 
 describe("delegation control server", () => {
+  it("reads whole Turn ranges over HTTP and rejects invalid and removed arguments", async () => {
+    const turns = Array.from({ length: 60 }, (_, index) => ({
+      id: `t${index + 1}`,
+      status: "completed",
+      items: [],
+    }));
+    const read = vi.fn(async (input: ThreadReadInput) =>
+      projectDelegationThreadSnapshot({
+        ...input,
+        harnessId: "pi",
+        thread: {},
+        turns,
+        running: false,
+      }),
+    );
+    const wait = vi.fn(async (input: ThreadWaitInput) => ({
+      ...(await read(input)),
+      timedOut: false,
+    }));
+    const server = await startDelegationControlServer({
+      token,
+      api: {
+        listHarnesses: vi.fn(),
+        inspect: vi.fn(),
+        answer: vi.fn(),
+        start: vi.fn(),
+        send: vi.fn(),
+        cancel: vi.fn(),
+        read,
+        wait,
+        list: vi.fn(),
+      },
+    });
+    try {
+      for (const command of ["read", "wait"]) {
+        const base = {
+          threadId: "thread",
+          view: "messages",
+          ...(command === "wait" ? { timeoutMs: 10 } : {}),
+        };
+        const request = (bounds: Record<string, unknown>) =>
+          fetch(`${server.endpoint}/v1/thread/${command}`, authorized({ ...base, ...bounds }));
+        const latest = await request({});
+        expect(latest.status).toBe(200);
+        expect(await latest.json()).toMatchObject({ totalTurns: 60, from: 51, to: 60 });
+        const selected = await request({ from: 3, to: 5 });
+        expect(await selected.json()).toMatchObject({
+          totalTurns: 60,
+          from: 3,
+          to: 5,
+          turns: [{ turnNumber: 5 }, { turnNumber: 4 }, { turnNumber: 3 }],
+        });
+        for (const bounds of [
+          { from: "3" },
+          { to: 0 },
+          { from: 1.5 },
+          { from: 5, to: 3 },
+          { from: 1, to: 60 },
+          { cursor: "old" },
+          { limit: 10 },
+        ]) {
+          const invalid = await request(bounds);
+          expect(invalid.status).toBe(400);
+          expect(await invalid.json()).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   it("binds loopback, authenticates requests, and dispatches structured inputs", async () => {
     const start = vi.fn(async () => ({
       delegationId: "delegation-1",
@@ -23,13 +96,16 @@ describe("delegation control server", () => {
       status: "running" as const,
       next: { read: "read", wait: "wait" },
     }));
+    const listHarnesses = vi.fn(async () => ({ harnesses: ["codex" as const, "pi" as const] }));
     const server = await startDelegationControlServer({
       token,
       api: {
+        listHarnesses,
         inspect: vi.fn(),
         start,
         send: vi.fn(),
         cancel: vi.fn(),
+        answer: vi.fn(),
         read: vi.fn(),
         wait: vi.fn(),
         list: vi.fn(),
@@ -45,6 +121,14 @@ describe("delegation control server", () => {
       await expect(unauthorized.json()).resolves.toMatchObject({
         error: { code: "RUNTIME_UNREACHABLE" },
       });
+      for (const header of [`Bearer ${token}x`, `Bearer ${token.slice(1)}`, token]) {
+        const rejected = await fetch(`${server.endpoint}/v1/delegate/start`, {
+          method: "POST",
+          headers: { authorization: header },
+          body: "{}",
+        });
+        expect(rejected.status, header).toBe(401);
+      }
 
       const response = await fetch(
         `${server.endpoint}/v1/delegate/start`,
@@ -53,6 +137,13 @@ describe("delegation control server", () => {
       expect(response.status).toBe(200);
       await expect(response.json()).resolves.toMatchObject({ threadId: "thread-1" });
       expect(start).toHaveBeenCalledWith({ harnessId: "pi", task: "review", cwd: "/synthetic" });
+      const harnesses = await fetch(
+        `${server.endpoint}/v1/harness/list`,
+        authorized({ parentThreadId: "caller" }),
+      );
+      await expect(harnesses.json()).resolves.toEqual({ harnesses: ["codex", "pi"] });
+      expect(listHarnesses).toHaveBeenCalledWith({ parentThreadId: "caller" });
+      expect(start).toHaveBeenCalledTimes(1);
     } finally {
       await server.close();
     }
@@ -78,10 +169,12 @@ describe("delegation control server", () => {
     const server = await startDelegationControlServer({
       token,
       api: {
+        listHarnesses: vi.fn(async () => ({ harnesses: ["codex" as const, "pi" as const] })),
         inspect,
         start: vi.fn(),
         send: vi.fn(),
         cancel: vi.fn(),
+        answer: vi.fn(),
         read: vi.fn(),
         wait: vi.fn(),
         list: vi.fn(),
@@ -113,13 +206,23 @@ describe("delegation control server", () => {
       harnessId: "pi" as const,
       cancelled: true,
     }));
+    const answer = vi.fn(async () => ({
+      threadId: "thread-1",
+      interactionId: "interaction-1",
+      turnId: "turn-2",
+      harnessId: "pi" as const,
+      status: "running" as const,
+      next: { read: "read", wait: "wait" },
+    }));
     const server = await startDelegationControlServer({
       token,
       api: {
+        listHarnesses: vi.fn(async () => ({ harnesses: ["codex" as const, "pi" as const] })),
         inspect: vi.fn(),
         start: vi.fn(),
         send,
         cancel,
+        answer,
         read: vi.fn(),
         wait: vi.fn(),
         list: vi.fn(),
@@ -131,8 +234,25 @@ describe("delegation control server", () => {
         authorized({ threadId: "thread-1", message: "continue" }),
       );
       await fetch(`${server.endpoint}/v1/thread/cancel`, authorized({ threadId: "thread-1" }));
+      const answered = await fetch(
+        `${server.endpoint}/v1/thread/answer`,
+        authorized({
+          threadId: "thread-1",
+          interactionId: "interaction-1",
+          result: { answers: { decision: { answers: ["continue"] } } },
+        }),
+      );
       expect(send).toHaveBeenCalledWith({ threadId: "thread-1", message: "continue" });
       expect(cancel).toHaveBeenCalledWith({ threadId: "thread-1" });
+      expect(answer).toHaveBeenCalledWith({
+        threadId: "thread-1",
+        interactionId: "interaction-1",
+        result: { answers: { decision: { answers: ["continue"] } } },
+      });
+      await expect(answered.json()).resolves.toMatchObject({
+        interactionId: "interaction-1",
+        status: "running",
+      });
     } finally {
       await server.close();
     }
@@ -142,10 +262,12 @@ describe("delegation control server", () => {
     const server = await startDelegationControlServer({
       token,
       api: {
+        listHarnesses: vi.fn(async () => ({ harnesses: ["codex" as const, "pi" as const] })),
         inspect: vi.fn(),
         start: vi.fn(),
         send: vi.fn(),
         cancel: vi.fn(),
+        answer: vi.fn(),
         read: vi.fn(async () => {
           throw new Error("synthetic failure");
         }),
@@ -164,6 +286,156 @@ describe("delegation control server", () => {
       });
     } finally {
       await server.close();
+    }
+  });
+
+  it("sends mailbox messages through the watch API, naming the watch only from the resolved caller", async () => {
+    const send = vi.fn();
+    const mail = vi.fn(async () => ({
+      threadId: "coord",
+      harnessId: "pi" as const,
+      status: "running" as const,
+      delivery: "mailbox" as const,
+      next: { read: "read", wait: "wait" },
+    }));
+    const server = await startDelegationControlServer({
+      token,
+      api: {
+        listHarnesses: vi.fn(),
+        inspect: vi.fn(),
+        start: vi.fn(),
+        send,
+        cancel: vi.fn(),
+        answer: vi.fn(),
+        read: vi.fn(),
+        wait: vi.fn(),
+        list: vi.fn(),
+      },
+      watchApi: { watch: vi.fn(), watches: vi.fn(async () => ({ watches: [] })), mail },
+    });
+    try {
+      const response = await fetch(
+        `${server.endpoint}/v1/thread/send`,
+        authorized({
+          threadId: "coord",
+          message: "progress",
+          mailbox: true,
+          callerThreadId: "line",
+          notifyThreadId: "line",
+          watchTimeoutMs: 5_000,
+          watchAfterDelivery: { notifyThreadId: "elsewhere", timeoutMs: 1 },
+        }),
+      );
+      await expect(response.json()).resolves.toMatchObject({ delivery: "mailbox" });
+      expect(mail).toHaveBeenCalledWith({
+        threadId: "coord",
+        message: "progress",
+        callerThreadId: "line",
+        watch: { notifyThreadId: "line", timeoutMs: 5_000 },
+      });
+      expect(send).not.toHaveBeenCalled();
+      const combined = await fetch(
+        `${server.endpoint}/v1/thread/send`,
+        authorized({ threadId: "coord", message: "x", mailbox: true, steer: true }),
+      );
+      await expect(combined.json()).resolves.toMatchObject({
+        error: { code: "INVALID_ARGUMENT" },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("registers a watch on the delegated child for the Host-resolved parent", async () => {
+    const started = {
+      delegationId: "delegation-1",
+      threadId: "child",
+      turnId: "turn-1",
+      harnessId: "pi" as const,
+      deepLink: "codex://threads/child",
+      status: "running" as const,
+      next: { read: "read", wait: "wait" },
+    };
+    const start = vi.fn(async (): Promise<typeof started & { parentThreadId?: string }> => ({
+      ...started,
+      parentThreadId: "parent",
+    }));
+    const watch = vi.fn(async (input: { threadId: string; notifyThreadId: string }) => ({
+      threadId: input.threadId,
+      notifyThreadId: input.notifyThreadId,
+      state: "watching" as const,
+      status: "running" as const,
+      timeoutMs: 5_000,
+    }));
+    const api = {
+      listHarnesses: vi.fn(),
+      inspect: vi.fn(),
+      start,
+      send: vi.fn(),
+      cancel: vi.fn(),
+      answer: vi.fn(),
+      read: vi.fn(),
+      wait: vi.fn(),
+      list: vi.fn(),
+    };
+    const server = await startDelegationControlServer({
+      token,
+      api,
+      watchApi: { watch, watches: vi.fn(async () => ({ watches: [] })), mail: vi.fn() },
+    });
+    const unsupported = await startDelegationControlServer({ token, api });
+    try {
+      const response = await fetch(
+        `${server.endpoint}/v1/delegate/start`,
+        authorized({ harnessId: "pi", task: "work", watchTimeoutMs: 5_000 }),
+      );
+      await expect(response.json()).resolves.toMatchObject({
+        threadId: "child",
+        watch: { state: "watching", notifyThreadId: "parent" },
+      });
+      // The watch option never reaches the Host session's start operation.
+      expect(start).toHaveBeenCalledWith({ harnessId: "pi", task: "work" });
+      expect(watch).toHaveBeenCalledWith({
+        threadId: "child",
+        notifyThreadId: "parent",
+        timeoutMs: 5_000,
+      });
+
+      watch.mockRejectedValueOnce(new Error("synthetic watch failure"));
+      const failed = await fetch(
+        `${server.endpoint}/v1/delegate/start`,
+        authorized({ harnessId: "pi", task: "work", watchTimeoutMs: 5_000 }),
+      );
+      expect(failed.status).toBe(200);
+      await expect(failed.json()).resolves.toMatchObject({
+        threadId: "child",
+        watch: { state: "notRegistered", reason: "synthetic watch failure" },
+      });
+
+      // Without a Host-resolved parent the watch is reported as not registered.
+      start.mockResolvedValueOnce(started);
+      watch.mockRejectedValueOnce(new Error("Notified Thread is required; pass --notify <thread>"));
+      const orphan = await fetch(
+        `${server.endpoint}/v1/delegate/start`,
+        authorized({ harnessId: "pi", task: "work", watchTimeoutMs: 5_000 }),
+      );
+      await expect(orphan.json()).resolves.toMatchObject({
+        watch: { state: "notRegistered", reason: expect.stringContaining("--notify") },
+      });
+      expect(watch).toHaveBeenLastCalledWith({
+        threadId: "child",
+        notifyThreadId: "",
+        timeoutMs: 5_000,
+      });
+
+      const rejected = await fetch(
+        `${unsupported.endpoint}/v1/thread/watch`,
+        authorized({ threadId: "child", notifyThreadId: "parent", timeoutMs: 5_000 }),
+      );
+      expect(rejected.status).toBe(400);
+    } finally {
+      await server.close();
+      await unsupported.close();
     }
   });
 });

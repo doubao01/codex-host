@@ -1,8 +1,52 @@
 # OpenCode Harness 接入调研
 
-> 调研基线：OpenCode `v1.18.25`（2026-08-28 发布）。本文只把 OpenCode 官方仓库、官方文档、官方 Release、官方 npm 包和本机实际运行结果作为能力证据。
+> 当前实现同时接入 OpenCode CLI v1 和 v2。v1 验证基线为 `1.18.25`，v2 为 `2.0.16`。下文原有 SDK/HTTP 调研以 v1 为基线，不能把旧包的 `/v2` 导出误读为 CLI 2.x 支持。
+
+> 下文 DeepSeek Host API 对比保留调研时的历史基线；当前 DSH Legacy 与 V0/V3 已移除，只通过托管 Web 对接 `0.1.7-rc.1` 及以上的 V4 版本，现行范围见[连接流程](../../architecture/harness-executable-discovery.md#deepseek-harness-的特殊性)和[消息修订与恢复](../deepseek/dsh-edit-recovery.md)。
 
 本文同时记录接入设计、官方能力证据和 `codex/opencode-harness` 分支的第一版实现。下文单独区分“官方接口存在”“当前已实现”“当前已对外声明”和“仍需真实 Gate”，避免把类型或 endpoint 的存在误报成平台能力。
+
+## 双版本接入与维护范围
+
+OpenCode 保留一个 Harness ID 和一个预装插件。`versioned-adapter.ts` 在 inspect/open 时解析实际 CLI 的 `--version`，将会话交给对应原生实现；已经打开的会话固定使用启动时选中的可执行文件。未知主版本或无法识别的输出明确失败，不尝试旧协议。
+
+| CLI | 原生客户端 | 实现 |
+| --- | --- | --- |
+| v1 | `@opencode-ai/sdk@1.18.25` 的 `/v2/client` 导出 | 既有 `opencode-adapter.ts`、`sdk-transport.ts` 等模块；维护兼容与必要修复 |
+| v2 | `@opencode/client@2.0.16` Promise 客户端 | `src/v2/` 的连接、会话、历史、交互与配置模块；作为后续新能力主线 |
+
+版本选择、协议及状态转换全部属于 OpenCode Adapter。Host、Renderer 和公共契约没有增加按 OpenCode 版本分支。两代实现共用 CLI 发现、模型/Thinking 标识编码、权限模式目录和命令目录；不把 v2 的执行事件伪装为 v1 SDK 消息。
+
+默认使用已有发现规则选择 `opencode`。两版同时安装时可通过 `CODEXHOST_OPENCODE_COMMAND` 指向所需可执行文件；它是执行环境的选择，不是在同一个 Thread 中切换协议。Host 需要重新建立连接才能应用其环境变化。
+
+`--version` 输出带前缀时同样识别：协议选择（`openCodeMajor`）将 `opencode v2.4.1`、`CLI 2.4.1` 归入对应主版本（1/2），其他主版本或多余行仍拒绝；安装状态检测（`openCodeVersion`）保留任意合法 SemVer 以便旧版提示升级。安装来源跟随官方包名：一键安装与清单使用 `@opencode/cli` 并放行其 `postinstall` 脚本（负责放置平台二进制）；旧包 `opencode-ai` 停在 1.19.6，其安装仍能读到 `@opencode/cli` 的最新版，更新时在同一个全局 prefix 先卸载旧包、再安装新包（避免同名 `opencode` 命令冲突及卸载旧包误删新命令）。最新版本取 npm registry 的 `@opencode/cli` latest，不读 GitHub `releases/latest`（该指针停在 1.19.6）。从 1.x 升到 2.x 后旧会话不能跨大版本恢复，安装面板给出提示。
+
+v1 的已有 Native Ref 不变。v2 的 Session locator 额外记录 `protocol: 2`，公共 `formatVersion` 仍为 `1`。Resume/Fork/Rollback 必须匹配 CLI 主版本；匹配失败保留原记录并提示选择对应安装。codexhost 不迁移 OpenCode 数据库，也不承诺 v1/v2 会话可互换。
+
+### v2 的原生语义与限制
+
+- 每个会话管理独立的 loopback 前台 `serve` 进程，随机密码、原生固定用户名 `opencode`；不连接用户共享后台服务。关闭/启动失败回收进程。配置与认证继续由原生 OpenCode 读取。
+- Server listener 就绪不代表配置插件已激活。读取 Model Catalog 前有界等待原生 `opencode.config.provider`、`opencode.config.agent` 和 `opencode.config.policy` 激活；避免缓存启动期间的空模型列表。该探测与客户端版本一起维护。
+- Prompt 使用原生 inbox 接纳；`session.execution.*`、消息列表中的 durable `idle` 决定执行结果。HTTP 返回、文本结束或 interrupt 确认均不是 Turn 终态。已有活动原生执行会被拒绝接管。
+- 未命名的 Thread 会采用 OpenCode v2 提供的首个有效标题。原生时间戳占位标题继续使用首条消息预览，用户可随时重命名 Thread。
+- 流式文本/Reasoning 由原生 transient delta 投影，Tool、历史和终态从原生持久消息校验。v2 的 `ordinal` 在正文和推理内分别从零计数，不是 `content` 数组下标；实时和历史统一使用 `messageID:type:ordinal` 作为文本 Item ID，Tool 使用 `messageID:tool:toolID`，避免推理与正文复用 ID 导致完成投影失败。Native Turn/Checkpoint 身份不变。取消可能使没有 `text.ended` 的 transient 文本未落盘，完成快照以原生历史为准，部分流式文本可能消失；不制造持久历史。
+- 历史读取遍历原生游标分页；一次执行中的追加用户输入归入同一个 Turn。若历史执行因进程中断等原因缺少持久化 `idle`，冷读与 Resume 如实保留 `unknown`（无 Checkpoint），后续带新 `codexhost.turnId` 的用户输入或手动 `/compact` 归入新 Turn；执行期对账跳过基线历史 Turn 的 `session.diff` 查询。Fork 与 Rollback 仍拒绝含未完成（`unknown`）轮次的源历史；Fork 使用原生 `before` 边界，新消息 ID 以派生结果为准；校验语义前缀、源未变、当前 Model/Thinking/权限和目录。Rollback 通过 Fork 移除末轮，保留当前文件。
+- 支持原生审批的允许一次/拒绝、原生 Question、平面的字符串/数字/布尔/多选 Form；答案校验后交给原生端点。External、hidden 或 conditional Form 当前无法映射，明确报错并停止执行，不自动作答。
+- 支持 Model、Thinking、权限模式切换和 `/compact`；Usage 投影原生累计 token 与费用。未额外声明后台自主 Turn、子 Agent 专用观察、原生会话导入或复杂 Form 的完整支持。
+
+### 验证方式
+
+先运行 `npm run build:typescript`。分别把 `CODEXHOST_OPENCODE_REAL_COMMAND` 设置为 v1/v2 CLI 的绝对路径，再使用 `tests/vitest.config.js` 运行：
+
+- `packages/adapters/opencode/test/opencode-adapter.real.test.ts`：隔离配置下的模型/Thinking/权限切换及冷恢复，不调用 Model。
+- `packages/adapters/opencode/test/opencode-adapter.rollback.real.test.ts`：本机假 Model 驱动真实 CLI，包含审批、Question、原生编辑、Diff、精确 Fork、Rollback、`/compact`、源保留和冷恢复。
+- `tools/gate-opencode/cancel.real.test.mjs`：真实流式请求取消、后续 Turn、请求无重叠、暖/冷历史。
+
+单元测试覆盖版本路由、跨代拒绝、分页、配置激活、流式与接纳竞态、取消与迟到事件。发行测试检查两代客户端均在独立插件 Bundle 内、核心 Host 不包含它们、插件可搬移加载及许可证齐全。真实验证使用 macOS arm64、隔离目录和 loopback 测试模型；不代表 Windows、Linux、SSH、真实账号或 Desktop GUI 已验收。
+
+v1 Fork 校验同时修复了既有问题：派生后的 FileChange `sourceItemIds` 属于新 Session 的 Part 身份，不能与源的绝对 ID 比较为内容差异；语义校验仍保留输入、输出、文件 patch、结果与当前配置。
+
+以下章节保留 v1 的接口依据和实现分析。
 
 ## 结论
 
@@ -46,14 +90,14 @@ OpenCodeAdapter
      -> Session API + SSE
 ```
 
-实现位于 [`packages/adapters/opencode`](../packages/adapters/opencode)，并已接入：
+实现位于 [`packages/adapters/opencode`](../../../packages/adapters/opencode)，并已接入：
 
 - Host Runtime 的默认 Adapter composition、`CODEXHOST_OPENCODE_COMMAND` 显式命令和发布 Bundle closure；
 - Protocol Core 的 `codexhost/opencode-native` carrier；
 - Renderer 的 Agent picker、Model/Thinking 草稿状态、Thread ownership 恢复和 OpenCode 图标；
 - Text/Reasoning streaming、Tool lifecycle、Question、Approval once/deny、Cancel、Usage、完整 Diff、Native command、Compact、Model 与 variant；
 - transcript Snapshot、精确 Checkpoint Fork、SSE 重连后的 status/messages/pending interaction 对账；
-- Revert/unrevert、失败补偿和 `rollbackLastTurn` capability；已用 loopback 假模型驱动 OpenCode `1.18.4` 的真实 `edit` Tool，验证 Git-backed Diff、精确 Fork 和工作树恢复。
+- `rollbackLastTurn` 使用源保留的原生 Fork；编辑消息保留当前工作树文件，验证精确保留历史、配置与源未变。原生 Revert API 仍存在，但不用于消息编辑。
 
 当前明确不对外声明：
 
@@ -77,7 +121,7 @@ OpenCodeAdapter
 | ESLint + package boundary audit | 通过 |
 | Release Host Bundle 审计与真实 build | 通过 |
 | 隔离 OpenCode `1.18.25` real smoke | inspect、create、read、command list、close、resume 通过；没有调用付费/外部 Model |
-| Git-backed real Gate | loopback 假模型驱动原生 `edit` Tool；stream、Tool、Diff、精确 Fork、rollback 文件恢复通过 |
+| Git-backed real Gate | loopback 假模型驱动原生 `edit` Tool；stream、Tool、Diff、精确 Fork、源保留 rollback 和冷恢复；当前验证见下文编辑恢复说明 |
 | 进程清理 | real smoke 结束后没有残留受管 `opencode serve` 进程 |
 
 真实 smoke 还发现并修正了 macOS `/var` 与 `/private/var` realpath 别名导致的 Resume/Fork cwd 误拒绝。尚未执行 Desktop 启动，也没有覆盖本机 OpenCode `1.18.4`。
@@ -130,7 +174,7 @@ OpenCodeAdapter
 
 ## codexhost 现有 Harness 是怎样接入的
 
-codexhost 没有让 Renderer 直接理解某个 Harness 的 wire protocol。所有外部 Harness 最终都实现 [`HarnessAdapter` / `HarnessSession`](../packages/harness-adapter/src/text-session.ts)，再输出统一的 Turn、Item、Question、Approval、Usage、Subagent、Checkpoint 和历史 Snapshot；注册与路由分别位于 [`adapter-composition.ts`](../packages/host-runtime/src/adapter-composition.ts) 和 [`model-routing.ts`](../packages/protocol-core/src/model-routing.ts)。
+codexhost 没有让 Renderer 直接理解某个 Harness 的 wire protocol。所有外部 Harness 最终都实现 [`HarnessAdapter` / `HarnessSession`](../../../packages/harness-adapter/src/text-session.ts)，再输出统一的 Turn、Item、Question、Approval、Usage、Subagent、Checkpoint 和历史 Snapshot；分析时注册位于 `adapter-composition.ts`，后续已迁入 [`harness-plugin-loader.ts`](../../../packages/host-runtime/src/harness-plugin-loader.ts)；路由仍由 [`model-routing.ts`](../../../packages/protocol-core/src/model-routing.ts) 承接。
 
 当前仓库有五种有代表性的接入形态：
 
@@ -144,11 +188,11 @@ codexhost 没有让 Renderer 直接理解某个 Harness 的 wire protocol。所�
 
 对应源码证据：
 
-- Pi：[`pi-rpc-session.ts`](../packages/adapters/pi/src/pi-rpc-session.ts)、[`pi-adapter.ts`](../packages/adapters/pi/src/pi-adapter.ts)
-- OMP：[`omp-rpc-session.ts`](../packages/adapters/omp/src/omp-rpc-session.ts)、[`omp-adapter.ts`](../packages/adapters/omp/src/omp-adapter.ts)
-- Claude Code：[`sdk-transport.ts`](../packages/adapters/claude-code/src/sdk-transport.ts)、[`claude-code-adapter.ts`](../packages/adapters/claude-code/src/claude-code-adapter.ts)
-- Grok：[`acp-transport.ts`](../packages/adapters/grok/src/acp-transport.ts)、[`grok-adapter.ts`](../packages/adapters/grok/src/grok-adapter.ts)
-- DeepSeek：[`host-client.ts`](../packages/adapters/deepseek-harness/src/host-client.ts)、[`deepseek-harness-adapter.ts`](../packages/adapters/deepseek-harness/src/deepseek-harness-adapter.ts)
+- Pi：[`pi-rpc-session.ts`](../../../packages/adapters/pi/src/pi-rpc-session.ts)、[`pi-adapter.ts`](../../../packages/adapters/pi/src/pi-adapter.ts)
+- OMP：[`omp-rpc-session.ts`](../../../packages/adapters/omp/src/omp-rpc-session.ts)、[`omp-adapter.ts`](../../../packages/adapters/omp/src/omp-adapter.ts)
+- Claude Code：[`sdk-transport.ts`](../../../packages/adapters/claude-code/src/sdk-transport.ts)、[`claude-code-adapter.ts`](../../../packages/adapters/claude-code/src/claude-code-adapter.ts)
+- Grok：[`acp-transport.ts`](../../../packages/adapters/grok/src/acp-transport.ts)、[`grok-adapter.ts`](../../../packages/adapters/grok/src/grok-adapter.ts)
+- DeepSeek：[`host-client.ts`](../../../packages/adapters/deepseek-harness/src/host-client.ts)、[`deepseek-harness-adapter.ts`](../../../packages/adapters/deepseek-harness/src/deepseek-harness-adapter.ts)
 
 能力保真度对比如下；“有”只描述当前仓库实现，“可做”表示本文推荐路径在完成 Gate 后有原生依据：
 
@@ -289,7 +333,7 @@ Permission/Question 的 asked、replied、rejected 事件和 list endpoint 应�
 
 OpenCode 的 `build`、`plan` 和自定义 Agent 是 Harness Agent；Model 是 `providerID/modelID`；variant/effort 是模型推理选项；Permission 是规则请求。这四者不能因为 ACP 都放在 `configOptions` 中就混成一个选择器。
 
-当前 [`HarnessSessionCapabilities`](../packages/shared-contracts/src/harness-models.ts) 只声明 Model、Thinking Option 和 Permission Mode，没有 Agent selection。因此建议：
+当前 [`HarnessSessionCapabilities`](../../../packages/shared-contracts/src/harness-models.ts) 只声明 Model、Thinking Option 和 Permission Mode，没有 Agent selection。因此建议：
 
 - Model：从 provider/model catalog 生成 `HarnessModelRef`，V1 每次 prompt 带上选中的 Model；
 - Thinking：只有目标 Model 明确暴露 variant 且通过实测时，才映射为 `HarnessThinkingOption`；
@@ -313,7 +357,7 @@ OpenCode `Session.fork({ messageID })` 会复制 **目标 message 之前**的消
 
 `forkAcrossCwd` 第一版应声明 `false`。OpenCode request 可以带另一个 directory，但复制的旧 assistant message 仍保存原 path，而且 transcript Fork 不复制文件系统；只有跨 cwd 的历史、工具路径和文件安全 Gate 全部通过后才能开启。
 
-`rollbackLastTurn` 在最后一个 User Message 边界调用 `session.revert()`：它在原 Native Session 上设置持久 revert boundary，并在 Git-backed workspace 通过 Snapshot 恢复该 Turn 的文件修改。Adapter 的 Snapshot 会立即隐藏被回滚 Turn；下一次 prompt/compact 时 OpenCode cleanup 会删除被放弃的 Message/Part。若 Session attach 或后续校验失败，Adapter 调用 `unrevert()` 恢复来源 Session 和工作树。
+`rollbackLastTurn` 在最后一个 User Message 的排他边界调用原生 `session.fork()`，创建独立 Native Session。当前文件不回滚，源历史不修改。派生前后校验源历史及配置，校验候选的完整保留内容和文件 Diff；空历史候选保存 Model/Thinking/Permission Mode，可在退出后恢复。失败只清理已确认独立创建的候选，不调用 `unrevert()`。详见 [OpenCode 消息编辑恢复](opencode-edit-recovery.md)。
 
 ### Diff、Usage 与 Subagent
 
@@ -528,7 +572,7 @@ OpenCode Console 还存在多 account/org 的隐藏实验功能，如 `opencode 
 | Fork | 支持但标明语义 | exact transcript checkpoint fork；不是文件系统 Fork |
 | Fork across cwd | 首版不支持 | 新旧 message path 和文件系统不随 transcript 一起 Fork |
 | Compact | 支持 | `session.summarize()` |
-| Revert/unrevert | 支持 | 原 Session 原生回滚 + Git-backed Snapshot/Diff/恢复 Gate |
+| 消息编辑 rollback | 支持 | 原生 Fork 派生独立历史；保留源会话与当前文件 |
 | Model selection | 支持 | provider/model API；凭据留在 OpenCode |
 | Permission Mode | 支持 | `default` / `ask` / `allow`；Session 原生 PermissionRuleset |
 | Thinking/effort | 按 Model 探测 | 只映射已验证的 variant |

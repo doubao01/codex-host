@@ -5,8 +5,7 @@ const COLLISION_PADDING = 8;
 export const RENDERER_MODEL_PICKER_MAIN_MENU_WIDTH = 260;
 const RENDERER_MODEL_PICKER_MODEL_MENU_WIDTH = 280;
 export const RENDERER_MODEL_PICKER_MODEL_MENU_MAX_HEIGHT = 360;
-/** Width of the per-Model thinking-strength hover card. */
-export const RENDERER_MODEL_PICKER_STRENGTH_CARD_WIDTH = 220;
+export const RENDERER_MODEL_SELECTION_NOTICE_MAX_WIDTH = 320;
 
 export interface RendererMenuRect {
   left: number;
@@ -25,6 +24,17 @@ export interface RendererMenuPlacement {
   bottom?: number;
   width: number;
   maxHeight?: number;
+}
+
+/**
+ * Right/bottom anchored so the notice can size to its text: any width up to
+ * `maxWidth` stays inside the viewport.
+ */
+export interface RendererNoticePlacement {
+  right: number;
+  bottom: number;
+  maxWidth: number;
+  maxHeight: number;
 }
 
 function clampPosition(value: number, minimum: number, maximum: number): number {
@@ -79,37 +89,59 @@ export function rendererModelPickerStandaloneModelMenuPlacement(
 export function rendererModelPickerModelMenuPlacement(
   mainRect: RendererMenuRect,
   viewport: RendererViewport,
-  requestedWidth = RENDERER_MODEL_PICKER_MODEL_MENU_WIDTH,
 ): RendererMenuPlacement {
-  const preferredWidth = fitWidth(requestedWidth, viewport.width);
+  const preferredWidth = fitWidth(RENDERER_MODEL_PICKER_MODEL_MENU_WIDTH, viewport.width);
   const rightLeft = mainRect.right + MENU_GAP;
   const leftLeft = mainRect.left - MENU_GAP - preferredWidth;
   const rightAvailable = viewport.width - rightLeft - COLLISION_PADDING;
   const leftAvailable = mainRect.left - MENU_GAP - COLLISION_PADDING;
 
-  let fittedWidth: number;
+  let width: number;
   let left: number;
   if (rightAvailable >= preferredWidth) {
-    fittedWidth = preferredWidth;
+    width = preferredWidth;
     left = rightLeft;
   } else if (leftAvailable >= preferredWidth) {
-    fittedWidth = preferredWidth;
+    width = preferredWidth;
     left = leftLeft;
   } else if (rightAvailable >= leftAvailable) {
-    fittedWidth = Math.max(COLLISION_PADDING, rightAvailable);
+    width = Math.max(COLLISION_PADDING, rightAvailable);
     left = rightLeft;
   } else {
-    fittedWidth = Math.max(COLLISION_PADDING, leftAvailable);
-    left = mainRect.left - MENU_GAP - fittedWidth;
+    width = Math.max(COLLISION_PADDING, leftAvailable);
+    left = mainRect.left - MENU_GAP - width;
   }
 
   const top = clampPosition(mainRect.top, COLLISION_PADDING, viewport.height - COLLISION_PADDING);
   const maxHeight = fitHeight(viewport, top);
 
   return {
-    left: clampPosition(left, COLLISION_PADDING, viewport.width - COLLISION_PADDING - fittedWidth),
+    left: clampPosition(left, COLLISION_PADDING, viewport.width - COLLISION_PADDING - width),
     top,
-    width: fittedWidth,
+    width,
     maxHeight,
+  };
+}
+
+/** Places the selection notice just above the Model trigger, right edges aligned like its menus. */
+export function rendererModelSelectionNoticePlacement(
+  triggerRect: RendererMenuRect,
+  viewport: RendererViewport,
+  preferredWidth = RENDERER_MODEL_SELECTION_NOTICE_MAX_WIDTH,
+): RendererNoticePlacement {
+  const maxWidth = fitWidth(preferredWidth, viewport.width);
+  const bottom = Math.max(
+    COLLISION_PADDING,
+    viewport.height - triggerRect.top + MAIN_MENU_SIDE_OFFSET,
+  );
+  return {
+    right: clampPosition(
+      viewport.width - triggerRect.right,
+      COLLISION_PADDING,
+      viewport.width - COLLISION_PADDING - maxWidth,
+    ),
+    bottom,
+    maxWidth,
+    maxHeight: Math.max(COLLISION_PADDING, viewport.height - bottom - COLLISION_PADDING),
   };
 }

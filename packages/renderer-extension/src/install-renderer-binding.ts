@@ -1,4 +1,4 @@
-import { DEFAULT_RENDERER_AGENTS, type RendererAgent } from "./agent-selection-state.js";
+import { type RendererAgent } from "./agent-selection-state.js";
 import {
   installRendererBindingProbe,
   type RendererBindingProbeApi,
@@ -6,14 +6,20 @@ import {
 import { installCurrentRendererAdapter } from "./versioned-renderer-adapter.js";
 
 export function installRendererBinding(
-  enabledAgents: readonly RendererAgent[] = DEFAULT_RENDERER_AGENTS,
-  defaultAgent: RendererAgent = "codex",
+  enabledAgents?: readonly RendererAgent[],
 ): RendererBindingProbeApi {
   window.__codexhostRendererBindingProbeV1?.dispose();
-  const binding = installRendererBindingProbe({ enabledAgents, defaultAgent });
+  const binding = installRendererBindingProbe({ ...(enabledAgents ? { enabledAgents } : {}) });
   try {
     const adapter = installCurrentRendererAdapter();
-    binding.setAdapter(adapter.status, adapter.dispose, adapter.applyAgent, adapter.modelControl);
+    binding.setAdapter(
+      adapter.status,
+      adapter.dispose,
+      adapter.applyAgent,
+      adapter.modelControl,
+      adapter.openHandoff,
+      adapter.canOpenHandoff,
+    );
   } catch (error) {
     console.error(
       "codexhost Renderer Adapter installation failed",

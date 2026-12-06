@@ -3,55 +3,38 @@ import { WORKSPACE_CONTRACT_VERSION } from "@codexhost/shared-contracts";
 
 export {
   AntigravityAdapter,
-  parseAntigravityContextUsage,
-  permissionDeniedTurnError,
-  resolveAntigravityContextWindow,
+  AntigravitySession,
+  antigravitySessionCapabilities,
+  normalizeAntigravityError,
 } from "./antigravity-adapter.js";
 export type { AntigravityAdapterOptions } from "./antigravity-adapter.js";
+export { AntigravityAcpTransport } from "./acp-transport.js";
+export { AntigravityTransportError, ANTIGRAVITY_MIN_ACP_VERSION } from "./acp-types.js";
+export type { AntigravityAcpTransportLike, AntigravityAcpTransportOptions } from "./acp-types.js";
 export { resolveAntigravityExecutable } from "./command.js";
 export {
-  AntigravityCommandError,
-  antigravityCommandCatalog,
-  parseAntigravityCommandText,
-  runAntigravityCommand,
-} from "./commands.js";
-export {
-  projectAntigravityToolFileChanges,
-  DEFAULT_ANTIGRAVITY_FILE_CHANGE_TEXT_LIMIT,
-} from "./file-changes.js";
-export {
-  antigravityAvailableThinkingOptions,
-  antigravityModelArguments,
   parseAntigravityModels,
+  parseAntigravityAcpModelCatalog,
+  readAcpEffectiveModelState,
 } from "./model-catalog.js";
-export { fetchAntigravityQuota, parseAntigravityUsageCommand } from "./quota.js";
+export { ANTIGRAVITY_PERMISSION_MODE_CATALOG } from "./permission-modes.js";
+export {
+  fetchAntigravityQuota,
+  parseAntigravityUsageCommand,
+  projectAntigravityQuota,
+  readAntigravityUsageCommand,
+} from "./quota.js";
 export type {
   AntigravityCommandRunner,
   AntigravityQuotaBucket,
+  AntigravityQuotaReading,
   AntigravityQuotaSnapshot,
 } from "./quota.js";
 export {
-  antigravityToolErrorMessage,
-  isAntigravityPermissionDenial,
-  parseAntigravityStreamLine,
-} from "./stream-events.js";
-export type { AntigravityStreamEvent } from "./stream-events.js";
-export {
-  codeActionFileChange,
-  parseAntigravityCodeActions,
-  requestAntigravityTrajectorySteps,
-} from "./code-action-diff.js";
-export type { AntigravityCodeAction } from "./code-action-diff.js";
-export {
-  compactToolName,
-  completeAntigravityToolItem,
-  displayPath,
-  isAntigravityFileMutatingTool,
-  startAntigravityToolItem,
-  synthesizeAntigravityCommand,
-  toolTargetFile,
-} from "./tool-projection.js";
-
+  ANTIGRAVITY_COMMAND_CATALOG,
+  findAntigravityCommandDescriptor,
+  parseAndFormatAntigravityCommand,
+} from "./slash-commands.js";
 export const packageMetadata = {
   name: "@codexhost/adapter-antigravity",
   contractVersion: WORKSPACE_CONTRACT_VERSION,

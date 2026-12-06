@@ -4,8 +4,10 @@ import net from "node:net";
 import path from "node:path";
 import { Duplex } from "node:stream";
 
+import { restartExistingHostService } from "@codexhost/desktop-control";
 import WebSocket from "ws";
 
+import { sharedHostDataDirectory, sharedHostLauncherPath } from "./local-shared-host.js";
 import {
   inspectRemoteHostInstallation,
   type RemoteHostInstallationStatus,
@@ -16,7 +18,9 @@ import {
 const CODEXHOST_STATUS_METHOD = "codexhost/update/status";
 const DIRECT_PROBE_TIMEOUT_MS = 5_000;
 const PROBE_TIMEOUT_MS = 5_000;
-const START_TIMEOUT_MS = 12_000;
+// A small server needs about ten seconds to bring the Host up when idle, and longer right
+// after an install; a tight deadline reports a failed start for a service that then comes up.
+const START_TIMEOUT_MS = 45_000;
 
 export interface RemoteHostRuntimeStatus {
   state: "stopped" | "running" | "conflict" | "unknown";
@@ -70,7 +74,8 @@ interface RemoteHostLifecycleDependencies {
     role: "stock" | "managed",
     environment: NodeJS.ProcessEnv,
   ): Promise<void>;
-  launch(manifest: RemoteHostManifestV1, environment: NodeJS.ProcessEnv): void;
+  launch(manifest: RemoteHostManifestV1, environment: NodeJS.ProcessEnv): void | Promise<void>;
+  restartSharedHost(manifest: RemoteHostManifestV1, environment: NodeJS.ProcessEnv): Promise<void>;
   waitForRuntime(
     manifest: RemoteHostManifestV1,
     socketPath: string,
@@ -107,13 +112,17 @@ async function stopChild(child: ReturnType<typeof spawn>): Promise<void> {
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
-async function probeWebSocket(input: {
+/** Exported for tests. Resolves on the reply to the status request, or on timeout. */
+export async function probeWebSocket(input: {
   socketPath: string;
   createConnection: () => Duplex;
   timeoutMs: number;
   timeoutMessage: string;
 }): Promise<RemoteHostRuntimeStatus> {
-  const socket = new WebSocket("ws://localhost/", { createConnection: input.createConnection });
+  const socket = new WebSocket("ws://localhost/", {
+    perMessageDeflate: false,
+    createConnection: input.createConnection,
+  });
   try {
     return await new Promise<RemoteHostRuntimeStatus>((resolve) => {
       let settled = false;
@@ -142,7 +151,9 @@ async function probeWebSocket(input: {
           }),
         );
       });
-      socket.once("message", (data, isBinary) => {
+      // A Host announces its Threads to every new connection before it answers, so keep
+      // reading until the reply to the status request arrives.
+      socket.on("message", (data, isBinary) => {
         if (isBinary) {
           finish({
             state: "unknown",
@@ -220,9 +231,6 @@ function installedManifest(status: RemoteHostInstallationStatus): RemoteHostMani
   if (status.state === "not-installed") {
     throw new Error("Remote Host is not installed. Run: codexhost remote install");
   }
-  if (status.state === "degraded") {
-    throw new Error(`Remote Host installation is degraded: ${status.issues.join("; ")}`);
-  }
   return status;
 }
 
@@ -237,11 +245,30 @@ function managedEnvironment(
     CODEXHOST_HOST_NODE_PATH: manifest.nodePath,
     CODEXHOST_HOST_RUNTIME_PATH: manifest.hostRuntimePath,
     CODEXHOST_DATA_DIR: manifest.dataDirectory,
-    CODEXHOST_DEFAULT_AGENT: "codex",
+    ...(manifest.sharedDataDirectory
+      ? { CODEXHOST_SHARED_DATA_DIR: manifest.sharedDataDirectory }
+      : {}),
+    CODEXHOST_SSH_NATIVE_HOST: manifest.nativeHost ?? "ssh",
     CODEXHOST_REMOTE_SSH_MANAGED: "1",
-    ...(manifest.claudeCommand ? { CODEXHOST_CLAUDE_COMMAND: manifest.claudeCommand } : {}),
+    CODEXHOST_REMOTE_EXECUTION_SESSION: manifest.executionSession ?? "ssh",
     PATH: `${path.dirname(manifest.wrapperPath)}${path.delimiter}${path.dirname(manifest.stockCodexPath)}${path.delimiter}${environment.PATH ?? "/usr/bin:/bin"}`,
   };
+}
+
+function defaultRestartSharedHost(
+  manifest: RemoteHostManifestV1,
+  environment: NodeJS.ProcessEnv,
+): Promise<void> {
+  const managed = managedEnvironment(manifest, environment);
+  return restartExistingHostService({
+    launcher: sharedHostLauncherPath(manifest.hostRuntimePath, managed),
+    runtime: manifest.hostRuntimePath,
+    node: manifest.nodePath,
+    dataDirectory: sharedHostDataDirectory(managed),
+    stockCodex: manifest.stockCodexPath,
+    ...(environment.CODEX_HOME ? { codexHome: path.resolve(environment.CODEX_HOME) } : {}),
+    environment,
+  });
 }
 
 async function defaultRunTerminator(
@@ -298,13 +325,38 @@ async function defaultWaitForRuntime(
   throw new Error(last.message ?? `Remote Host did not become ready at ${socketPath}`);
 }
 
-function defaultLaunch(manifest: RemoteHostManifestV1, environment: NodeJS.ProcessEnv): void {
+async function defaultLaunch(
+  manifest: RemoteHostManifestV1,
+  environment: NodeJS.ProcessEnv,
+): Promise<void> {
   const child = spawn(
     manifest.wrapperPath,
     ["-c", "features.code_mode_host=true", "app-server", "--listen", "unix://"],
-    { env: managedEnvironment(manifest, environment), stdio: "ignore", detached: true },
+    {
+      env: managedEnvironment(manifest, environment),
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: true,
+    },
   );
-  child.unref();
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderr = `${stderr}${chunk}`.slice(-2_000);
+  });
+  // The startup shim exits after handing off the listener, not with the daemon.
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      if (code === 0) resolve();
+      else {
+        reject(
+          new Error(
+            stderr.trim() || `Remote Host startup failed (${signal ?? `exit code ${code}`})`,
+          ),
+        );
+      }
+    });
+  });
 }
 
 function dependencies(): RemoteHostLifecycleDependencies {
@@ -313,6 +365,7 @@ function dependencies(): RemoteHostLifecycleDependencies {
     probeProtocol,
     runTerminator: defaultRunTerminator,
     launch: defaultLaunch,
+    restartSharedHost: defaultRestartSharedHost,
     waitForRuntime: defaultWaitForRuntime,
     socketExists: defaultSocketExists,
     ...lifecycleDependencyOverrides,
@@ -353,7 +406,7 @@ export async function startRemoteHost(
     throw new Error("Remote Host lifecycle must run on the macOS or Linux SSH host");
   }
   const lifecycle = dependencies();
-  const manifest = installedManifest(await lifecycle.inspectInstallation(options));
+  const manifest = startableManifest(await lifecycle.inspectInstallation(options), options);
   const socketPath = socketPathFor(environment);
   const current = await lifecycle.probeProtocol(manifest, socketPath, environment);
   if (current.state === "running") {
@@ -364,9 +417,26 @@ export async function startRemoteHost(
     await lifecycle.runTerminator(manifest, socketPath, "stock", environment);
     replacedStockCodex = true;
   }
-  lifecycle.launch(manifest, environment);
+  await lifecycle.launch(manifest, environment);
   await lifecycle.waitForRuntime(manifest, socketPath, environment);
   return { state: "running", changed: true, socketPath, replacedStockCodex };
+}
+
+function startableManifest(
+  installation: RemoteHostInstallationStatus,
+  options: RemoteHostInstallOptions,
+): RemoteHostManifestV1 {
+  if (installation.state === "degraded") {
+    throw new Error(`Remote Host installation is degraded: ${installation.issues.join("; ")}`);
+  }
+  const manifest = installedManifest(installation);
+  if (
+    manifest.executionSession === "desktop" &&
+    (options.platform ?? process.platform) !== "darwin"
+  ) {
+    throw new Error("Desktop execution session requires macOS");
+  }
+  return manifest;
 }
 
 export async function stopRemoteHost(
@@ -377,6 +447,9 @@ export async function stopRemoteHost(
     throw new Error("Remote Host lifecycle must run on the macOS or Linux SSH host");
   }
   const lifecycle = dependencies();
+  // An update can make the previous shell profile/entrypoint obsolete before reinstalling it.
+  // Stopping the existing listener does not launch either: protocol probing and the native
+  // terminator's socket-owner/process-identity checks still gate termination.
   const manifest = installedManifest(await lifecycle.inspectInstallation(options));
   const socketPath = socketPathFor(environment);
   const current = await lifecycle.probeProtocol(manifest, socketPath, environment);
@@ -386,11 +459,61 @@ export async function stopRemoteHost(
       current.message ?? `Remote Host socket is not owned by codexhost: ${socketPath}`,
     );
   }
+  await stopManagedListener(lifecycle, manifest, socketPath, environment);
+  return { state: "stopped", changed: true, socketPath };
+}
+
+async function stopManagedListener(
+  lifecycle: RemoteHostLifecycleDependencies,
+  manifest: RemoteHostManifestV1,
+  socketPath: string,
+  environment: NodeJS.ProcessEnv,
+) {
   await lifecycle.runTerminator(manifest, socketPath, "managed", environment);
   const deadline = Date.now() + START_TIMEOUT_MS;
   while (await lifecycle.socketExists(socketPath)) {
     if (Date.now() >= deadline) throw new Error(`Remote Host socket did not close: ${socketPath}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  return { state: "stopped", changed: true, socketPath };
+}
+
+export async function restartRemoteHost(
+  options: RemoteHostInstallOptions,
+): Promise<RemoteHostLifecycleResult> {
+  if ((options.platform ?? process.platform) === "win32") {
+    throw new Error("Remote Host lifecycle must run on the macOS or Linux SSH host");
+  }
+  const environment = options.environment ?? process.env;
+  const lifecycle = dependencies();
+  const manifest = startableManifest(await lifecycle.inspectInstallation(options), options);
+  const socketPath = socketPathFor(environment);
+  const current = await lifecycle.probeProtocol(manifest, socketPath, environment);
+  if (current.state === "conflict") {
+    throw new Error(`Remote Host socket is not owned by codexhost: ${socketPath}`);
+  }
+  if (current.state !== "stopped") {
+    // A hung listener may not answer the probe. The native terminator still checks its owner.
+    await stopManagedListener(lifecycle, manifest, socketPath, environment);
+  }
+  const startListener = async () => {
+    // Unlike remote start, an explicit restart must never replace a stock listener.
+    await lifecycle.launch(manifest, environment);
+    await lifecycle.waitForRuntime(manifest, socketPath, environment);
+  };
+  try {
+    await lifecycle.restartSharedHost(manifest, environment);
+  } catch (error) {
+    // Recover SSH access even when the independent owner could not be refreshed.
+    try {
+      await startListener();
+    } catch (recoveryError) {
+      throw new AggregateError(
+        [error, recoveryError],
+        `${error}; SSH listener failed to start: ${recoveryError}`,
+      );
+    }
+    throw new Error(`SSH listener started, but the Shared Host could not be restarted: ${error}`);
+  }
+  await startListener();
+  return { state: "running", changed: true, socketPath };
 }

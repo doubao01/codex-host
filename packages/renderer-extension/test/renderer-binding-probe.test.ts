@@ -1,16 +1,21 @@
 import {
   harnessModelCatalogSchema,
   harnessModelRefSchema,
+  encodeHarnessPluginRoute,
+  harnessIdSchema,
   harnessPermissionModeCatalogSchema,
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
+  decodeHarnessPluginRoute,
 } from "@codexhost/shared-contracts";
 import { describe, expect, it, vi } from "vitest";
+import { modelSelectionForAgent } from "../src/versioned-renderer-adapter.js";
 
 import {
   applyComposerModelWrite,
   draftPermissionMode,
   draftThinkingOptionForModel,
+  retainedThinkingOptionIdForModel,
   isLateConversationTarget,
   isComposerModelWriteAllowed,
   isOwnershipSubmissionBlocked,
@@ -22,8 +27,11 @@ import {
   refreshConnectionHosts,
   restoredThreadOwnership,
   retryableHarnessAvailabilityAgents,
+  resolveCurrentCodexAccountId,
+  shouldRefreshCodexAccountsForAdapterState,
   rendererUsageRefreshDelay,
-  shouldApplyDraftAgentCarrier,
+  canScheduleExternalThreadUsageRefresh,
+  hasExternalThreadUsageEvidence,
   shouldPersistNewThreadConfigurationSelection,
   shouldReloadExternalCatalogAfterAvailabilityRefresh,
   shouldRetryExternalThreadUsage,
@@ -36,9 +44,11 @@ import {
   isComposerSubmitButton,
   isComposerVoiceButton,
   creditsPlacementAnchor,
+  CODEX_COMPOSER_SELECTOR,
   isNativeContextUsageControlCandidate,
   nativeContextUsageControlForComposer,
   reconcileComposerNativeControls,
+  refreshSendButton,
   trailingActionAnchor,
   type ComposerAgentControl,
 } from "../src/renderer-composer-dom.js";
@@ -49,7 +59,86 @@ import {
   rendererUsageTriggerMaxWidth,
 } from "../src/renderer-usage-control.js";
 
+// Layout-only doubles represent chat Composers with no native request surface.
+const noNativeRequest = { closest: () => null, querySelector: () => null };
+
 describe("Renderer connection diagnostics", () => {
+  it.each(["kiro-cli", "codebuddy", "workbuddy", "workbuddy-cn"] as const)(
+    "round trips %s effort without reviving a choice cleared by the native model",
+    (agent) => {
+      const model = harnessModelRefSchema.parse({ id: "adjustable" });
+      const high = harnessThinkingOptionIdSchema.parse("high");
+      const selection = modelSelectionForAgent(null, "medium", agent, model, high);
+      if (!selection || typeof selection.model !== "string")
+        throw new Error("Missing Kiro carrier");
+      expect(decodeHarnessPluginRoute(selection.model)).toMatchObject({
+        harnessId: agent,
+        model,
+        thinkingOptionId: high,
+      });
+      const inspection = {
+        owner: "external" as const,
+        harnessId: agent,
+        transportModelId: selection.model,
+        locked: true as const,
+        effectiveModel: model,
+        history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: true },
+      };
+      expect(
+        restoredThreadOwnership({
+          ...inspection,
+          effectiveThinkingOptionId: high,
+          availableThinkingOptions: [{ id: high, label: "High" }],
+        }).thinkingOptionId,
+      ).toBe(high);
+      expect(
+        restoredThreadOwnership({
+          ...inspection,
+          effectiveModel: harnessModelRefSchema.parse({ id: "fixed-paid" }),
+          availableThinkingOptions: [],
+        }).thinkingOptionId,
+      ).toBeUndefined();
+      expect(restoredThreadOwnership(inspection).thinkingOptionId).toBe(high);
+    },
+  );
+
+  it("round trips Qoder carrier route and restores Thread ownership", () => {
+    const model = harnessModelRefSchema.parse({ id: "qoder-default" });
+    const selection = modelSelectionForAgent(null, "medium", "qoder", model);
+    if (!selection || typeof selection.model !== "string") throw new Error("Missing Qoder carrier");
+    expect(decodeHarnessPluginRoute(selection.model)).toMatchObject({
+      harnessId: "qoder",
+      model,
+    });
+    const inspection = {
+      owner: "external" as const,
+      harnessId: "qoder",
+      transportModelId: selection.model,
+      locked: true as const,
+      effectiveModel: model,
+      history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+    };
+    expect(restoredThreadOwnership(inspection)).toMatchObject({
+      agent: "qoder",
+      model,
+    });
+  });
+
+  it("resolves only the Host-wide current Codex Account", () => {
+    const accounts = [
+      { accountId: "old", label: "Old" },
+      { accountId: "new", label: "New" },
+    ];
+    expect(resolveCurrentCodexAccountId(accounts, "new")).toBe("new");
+    expect(resolveCurrentCodexAccountId(accounts, "missing")).toBeNull();
+  });
+
+  it("retries the Codex Account list when the request adapter becomes ready", () => {
+    expect(shouldRefreshCodexAccountsForAdapterState("installing")).toBe(false);
+    expect(shouldRefreshCodexAccountsForAdapterState("unsupported")).toBe(false);
+    expect(shouldRefreshCodexAccountsForAdapterState("ready")).toBe(true);
+  });
+
   it("waits for every Host refresh before completing", async () => {
     let resolveLocal!: () => void;
     let resolveRemote!: () => void;
@@ -74,6 +163,42 @@ describe("Renderer connection diagnostics", () => {
     resolveRemote();
     await refresh;
     expect(completed).toBe(true);
+  });
+
+  it.each([false, true])(
+    "starts a new target Host inspection after pending diagnostics settle (failure=%s)",
+    async (failed) => {
+      const pending = Promise.withResolvers<undefined>();
+      const fresh = Promise.withResolvers<undefined>();
+      let observed = "notInstalled";
+      const refreshHost = vi.fn(async () => {
+        await fresh.promise;
+        observed = "ready";
+      });
+      const pendingHost = vi.fn(() => pending.promise);
+      const refresh = refreshConnectionHosts(["remote"], refreshHost, pendingHost);
+      expect(pendingHost).toHaveBeenCalledExactlyOnceWith("remote");
+      expect(refreshHost).not.toHaveBeenCalled();
+      if (failed) pending.reject(new Error("old inspection failed"));
+      else pending.resolve(undefined);
+      await vi.waitFor(() => expect(refreshHost).toHaveBeenCalledExactlyOnceWith("remote"));
+      expect(observed).toBe("notInstalled");
+      fresh.resolve(undefined);
+      await refresh;
+      expect(observed).toBe("ready");
+    },
+  );
+
+  it("propagates fresh inspection failure after draining the old request", async () => {
+    await expect(
+      refreshConnectionHosts(
+        ["local"],
+        async () => {
+          throw new Error("fresh failure");
+        },
+        () => Promise.resolve(),
+      ),
+    ).rejects.toThrow("fresh failure");
   });
 
   it("rejects when one Host refresh fails", async () => {
@@ -110,6 +235,8 @@ describe("Renderer Composer DOM behavior", () => {
           grok: undefined,
           omp: undefined,
           antigravity: undefined,
+          "kiro-cli": undefined,
+          qoder: undefined,
         },
       ),
     ).toEqual([]);
@@ -137,6 +264,8 @@ describe("Renderer Composer DOM behavior", () => {
           grok: undefined,
           omp: undefined,
           antigravity: undefined,
+          "kiro-cli": undefined,
+          qoder: undefined,
         },
       ),
     ).toEqual(["deepseek-harness"]);
@@ -164,6 +293,8 @@ describe("Renderer Composer DOM behavior", () => {
           grok: undefined,
           omp: undefined,
           antigravity: undefined,
+          "kiro-cli": undefined,
+          qoder: undefined,
         },
       ),
     ).toEqual(["deepseek-harness"]);
@@ -189,6 +320,8 @@ describe("Renderer Composer DOM behavior", () => {
           grok: undefined,
           omp: undefined,
           antigravity: undefined,
+          "kiro-cli": undefined,
+          qoder: undefined,
         },
       ),
     ).toEqual(["pi", "claude-code", "deepseek-harness", "opencode", "grok", "omp", "antigravity"]);
@@ -216,6 +349,8 @@ describe("Renderer Composer DOM behavior", () => {
           grok: undefined,
           omp: undefined,
           antigravity: undefined,
+          "kiro-cli": undefined,
+          qoder: undefined,
         },
       ),
     ).toEqual([]);
@@ -243,6 +378,8 @@ describe("Renderer Composer DOM behavior", () => {
           grok: undefined,
           omp: undefined,
           antigravity: undefined,
+          "kiro-cli": undefined,
+          qoder: undefined,
         },
       ),
     ).toEqual(["deepseek-harness"]);
@@ -258,20 +395,31 @@ describe("Renderer Composer DOM behavior", () => {
   });
 
   it("keeps a ready external Model catalog stable during repeated availability checks", () => {
+    expect(shouldReloadExternalCatalogAfterAvailabilityRefresh("checking", "ready", true)).toBe(
+      false,
+    );
+    expect(shouldReloadExternalCatalogAfterAvailabilityRefresh("checking", "ready", false)).toBe(
+      true,
+    );
+    expect(
+      shouldReloadExternalCatalogAfterAvailabilityRefresh("checking", "ready", true, true),
+    ).toBe(true);
     expect(shouldReloadExternalCatalogAfterAvailabilityRefresh("ready", "ready", true)).toBe(false);
     expect(shouldReloadExternalCatalogAfterAvailabilityRefresh("ready", "ready", false)).toBe(true);
     expect(shouldReloadExternalCatalogAfterAvailabilityRefresh("error", "ready", true)).toBe(true);
     expect(shouldReloadExternalCatalogAfterAvailabilityRefresh("ready", "error", true)).toBe(true);
+    expect(shouldReloadExternalCatalogAfterAvailabilityRefresh("ready", "ready", true, true)).toBe(
+      true,
+    );
   });
 
   it("retries external Usage after an early empty inspection", () => {
-    expect(shouldRetryExternalThreadUsage("pi", null)).toBe(true);
-    expect(shouldRetryExternalThreadUsage("claude-code", null)).toBe(true);
-    expect(shouldRetryExternalThreadUsage("codex", null)).toBe(true);
-    expect(shouldRetryExternalThreadUsage("codex", { totalCostUsd: 0.168 })).toBe(true);
+    expect(shouldRetryExternalThreadUsage(false, null)).toBe(true);
+    expect(shouldRetryExternalThreadUsage(true, null)).toBe(true);
+    expect(shouldRetryExternalThreadUsage(true, { totalCostUsd: 0.168 })).toBe(true);
     expect(
       shouldRetryExternalThreadUsage(
-        "codex",
+        true,
         { totalCostUsd: 0.168 },
         {
           usedPercent: 33,
@@ -279,11 +427,17 @@ describe("Renderer Composer DOM behavior", () => {
         },
       ),
     ).toBe(false);
-    expect(shouldRetryExternalThreadUsage("pi", { totalCostUsd: 0.168 })).toBe(false);
-    expect(shouldRetryExternalThreadUsage("grok", { totalCostUsd: 0.168 })).toBe(true);
+    expect(shouldRetryExternalThreadUsage(false, { totalCostUsd: 0.168 })).toBe(false);
+    expect(
+      shouldRetryExternalThreadUsage(true, { totalCostUsd: 0.168 }, null, {
+        amount: 12.34,
+        currency: "CNY",
+      }),
+    ).toBe(false);
+    expect(shouldRetryExternalThreadUsage(true, { totalCostUsd: 0.168 })).toBe(true);
     expect(
       shouldRetryExternalThreadUsage(
-        "grok",
+        true,
         { totalCostUsd: 0.168 },
         {
           usedPercent: 33,
@@ -291,13 +445,11 @@ describe("Renderer Composer DOM behavior", () => {
         },
       ),
     ).toBe(false);
-    // Same "keep retrying for Account Credits" carve-out Grok gets: without it, revisiting a
-    // Claude Code Thread whose Usage was already known (so the initial retry never engaged)
-    // would leave the credits pill permanently blank.
-    expect(shouldRetryExternalThreadUsage("claude-code", { totalCostUsd: 0.168 })).toBe(true);
+    // Any plugin advertising quota gets the same retry, even after Usage has arrived.
+    expect(shouldRetryExternalThreadUsage(true, { totalCostUsd: 0.168 })).toBe(true);
     expect(
       shouldRetryExternalThreadUsage(
-        "claude-code",
+        true,
         { totalCostUsd: 0.168 },
         { usedPercent: 62, periodType: "five_hour" },
       ),
@@ -307,10 +459,39 @@ describe("Renderer Composer DOM behavior", () => {
     expect(rendererUsageRefreshDelay(99)).toBe(8000);
   });
 
-  it("re-hides a replaced native Model control for an external Agent", () => {
+  it("stops polling after a bounded retry pass when usage is still missing", () => {
+    expect(canScheduleExternalThreadUsageRefresh(0)).toBe(true);
+    expect(canScheduleExternalThreadUsageRefresh(5)).toBe(true);
+    expect(canScheduleExternalThreadUsageRefresh(6)).toBe(false);
+  });
+
+  it("restarts bounded usage retries only when a notification has usable Thread usage", () => {
+    expect(hasExternalThreadUsageEvidence({ usage: null })).toBe(false);
+    expect(
+      hasExternalThreadUsageEvidence({
+        usage: null,
+        accountCredits: { usedPercent: 33, periodType: "five_hour" },
+      }),
+    ).toBe(false);
+    expect(
+      hasExternalThreadUsageEvidence({
+        usage: null,
+        accountBalance: { amount: 12.34, currency: "CNY" },
+      }),
+    ).toBe(false);
+    expect(hasExternalThreadUsageEvidence({ usage: { totalCostUsd: 0.168 } })).toBe(true);
+  });
+
+  it("replaces only an unambiguous native Model control and restores stale controls", () => {
     class FakeElement {
       readonly attributes = new Map<string, string>();
+      children: {
+        localName: string;
+        firstChild: { nodeName: string; nodeValue: string };
+        textContent: string;
+      }[] = [];
       className = "";
+      disabled = false;
       hidden = false;
       readonly style: Record<string, string> = {};
 
@@ -325,10 +506,14 @@ describe("Renderer Composer DOM behavior", () => {
         return this.attributes.has(name);
       }
       matches(selector: string): boolean {
-        return selector === 'button[aria-haspopup="menu"]';
+        return (
+          selector === "button" ||
+          (selector === 'button[aria-haspopup="menu"]' &&
+            this.getAttribute("aria-haspopup") === "menu")
+        );
       }
-      closest(): null {
-        return null;
+      closest(selector: string): Element | null {
+        return selector === CODEX_COMPOSER_SELECTOR ? composer : null;
       }
       removeAttribute(name: string): void {
         this.attributes.delete(name);
@@ -347,12 +532,72 @@ describe("Renderer Composer DOM behavior", () => {
     replacement.setAttribute("aria-haspopup", "menu");
     replacement.setAttribute("data-codex-intelligence-trigger", "true");
     replacement.setAttribute("data-composer-navigation-target", "reasoning");
+    const navigation = "data-composer-navigation-target";
+    const retry = new FakeElement();
+    retry.setAttribute(navigation, "reasoning");
+    const loading = new FakeElement();
+    loading.setAttribute(navigation, "reasoning");
+    loading.setAttribute("aria-busy", "true");
+    loading.disabled = true;
+    const carrier = encodeHarnessPluginRoute({ harnessId: harnessIdSchema.parse("pi") });
+    const loadingWithLabel = (label: string) => {
+      const button = new FakeElement();
+      button.setAttribute(navigation, "reasoning");
+      button.setAttribute("aria-busy", "true");
+      button.disabled = true;
+      button.children = [
+        {
+          localName: "span",
+          firstChild: { nodeName: "#text", nodeValue: label },
+          textContent: `${label} High`,
+        },
+      ];
+      return button;
+    };
+    const carrierLoading = loadingWithLabel(carrier);
+    carrierLoading.setAttribute("aria-hidden", "false");
+    const malformedLoading = loadingWithLabel("codexhost/plugin-v1@7069");
+    const embeddedCarrierLoading = loadingWithLabel(`Model: ${carrier}`);
+    const nested = new FakeElement();
+    nested.setAttribute(navigation, "reasoning");
+    nested.closest = () => ({}) as Element;
+    const injected = new FakeElement();
+    injected.setAttribute(navigation, "reasoning");
+    injected.setAttribute("data-codexhost-model-control", "");
+    const attachRetryFiber = (button: FakeElement) => {
+      const onClick = () => {
+        throw new Error("Replacing the retry button must not click it");
+      };
+      const props = {
+        [navigation]: "reasoning",
+        onClick,
+        children: [
+          null,
+          { props: { children: { props: { id: "composer.modelPicker.retryModels" } } } },
+        ],
+      };
+      Object.assign(button, {
+        __reactProps$fixture: props,
+        __reactFiber$fixture: {
+          stateNode: button,
+          memoizedProps: props,
+          return: {
+            memoizedProps: { content: { props: { id: "composer.modelPicker.modelsUnavailable" } } },
+          },
+        },
+      });
+    };
+    for (const button of [retry, nested, injected, loading]) attachRetryFiber(button);
+    let live = [replacement];
     const composer = {
+      ...noNativeRequest,
       querySelectorAll: (selector: string) =>
-        selector === 'button[aria-haspopup="menu"]' ? [replacement] : [],
+        selector.includes('data-composer-navigation-target="reasoning"') ? live : [],
     } as unknown as Element;
+    const trigger = new FakeElement();
     const control = {
       composer,
+      modelPicker: { trigger, root: { parentElement: {} } },
       nativeModelControl: { element: previous, hidden: false, ariaHidden: null },
       nativePermissionModeControl: null,
       nativeContextUsageControl: null,
@@ -377,7 +622,319 @@ describe("Renderer Composer DOM behavior", () => {
     expect(replacement.hidden).toBe(true);
     expect(replacement.getAttribute("aria-hidden")).toBe("true");
     expect(control.nativeModelControl?.element).toBe(replacement);
+
+    live = [retry, nested, injected, loading];
+    reconcileComposerNativeControls(control, true, true);
+    expect(replacement.hidden).toBe(false);
+    expect(retry.hidden).toBe(true);
+    expect(retry.getAttribute("aria-hidden")).toBe("true");
+    expect([nested.hidden, injected.hidden, loading.hidden]).toEqual([false, false, false]);
+
+    live = [retry, replacement];
+    reconcileComposerNativeControls(control, true, true);
+    expect(retry.hidden).toBe(false);
+    expect(retry.getAttribute("aria-hidden")).toBeNull();
+    expect(replacement.hidden).toBe(false);
+    expect(control.nativeModelControl).toBeNull();
+
+    live = [retry];
+    reconcileComposerNativeControls(control, true, true);
+    expect(retry.hidden).toBe(true);
+    live = [];
+    reconcileComposerNativeControls(control, true, true);
+    expect(retry.hidden).toBe(false);
+    expect(control.nativeModelControl).toBeNull();
+
+    live = [carrierLoading, loading, malformedLoading, embeddedCarrierLoading];
+    reconcileComposerNativeControls(control, true, true);
+    expect(carrierLoading.hidden).toBe(true);
+    expect(carrierLoading.getAttribute("aria-hidden")).toBe("true");
+    for (const button of [loading, malformedLoading, embeddedCarrierLoading]) {
+      expect(button.hidden).toBe(false);
+      expect(button.getAttribute("aria-hidden")).toBeNull();
+    }
+
+    reconcileComposerNativeControls(control, false, false);
+    expect(carrierLoading.hidden).toBe(false);
+    expect(carrierLoading.getAttribute("aria-hidden")).toBe("false");
+
+    for (const other of [replacement, retry]) {
+      live = [carrierLoading];
+      reconcileComposerNativeControls(control, true, true);
+      expect(carrierLoading.hidden).toBe(true);
+      live = [carrierLoading, other];
+      reconcileComposerNativeControls(control, true, true);
+      expect(carrierLoading.hidden).toBe(false);
+      expect(carrierLoading.getAttribute("aria-hidden")).toBe("false");
+      expect(other.hidden).toBe(false);
+      expect(other.getAttribute("aria-hidden")).toBeNull();
+      expect(control.nativeModelControl).toBeNull();
+    }
+
+    const skeletonLoadingWithOwner = (
+      ownerProps: Record<string, unknown> | null,
+      options: { outsideComposer?: boolean; textContent?: string } = {},
+    ) => {
+      const button = new FakeElement();
+      button.setAttribute(navigation, "reasoning");
+      button.setAttribute("aria-busy", "true");
+      button.setAttribute("aria-label", "Loading model\u2026");
+      button.disabled = true;
+      const placeholder = new FakeElement();
+      placeholder.setAttribute("aria-hidden", "true");
+      placeholder.setAttribute("data-size", "sm");
+      Object.assign(placeholder, {
+        localName: "span",
+        textContent: options.textContent ?? "",
+      });
+      button.children = [placeholder];
+      if (ownerProps) {
+        const hostFiber: Record<string, unknown> = {
+          stateNode: button,
+          memoizedProps: {
+            [navigation]: "reasoning",
+            "aria-busy": true,
+            disabled: true,
+          },
+          child: null,
+        };
+        const ownerFiber: Record<string, unknown> = {
+          stateNode: null,
+          memoizedProps: ownerProps,
+        };
+        const composerFiber: Record<string, unknown> = {
+          stateNode: composer,
+          memoizedProps: {},
+        };
+        const rootFiber: Record<string, unknown> = {
+          stateNode: {},
+          return: null,
+        };
+        (rootFiber.stateNode as Record<string, unknown>).current = rootFiber;
+        const chain = options.outsideComposer
+          ? [rootFiber, ownerFiber, composerFiber, hostFiber]
+          : [rootFiber, composerFiber, ownerFiber, hostFiber];
+        for (let index = 1; index < chain.length; index += 1) {
+          const parent = chain[index - 1]!;
+          const child = chain[index]!;
+          parent.child = child;
+          child.return = parent;
+        }
+        Object.assign(button, { __reactFiber$fixture: hostFiber });
+      }
+      return button;
+    };
+
+    const threadSkeletonLoading = skeletonLoadingWithOwner({
+      conversationId: "thread-1",
+      permissionsHostId: "local",
+      permissionsCwdOverride: null,
+      hasThreadResumeFailed: false,
+      serviceTierDefaults: undefined,
+    });
+    const homeSkeletonLoading = skeletonLoadingWithOwner({
+      conversationId: null,
+      home: { modelSettingsSource: "native" },
+      permissionsHostId: "local",
+      permissionsCwdOverride: null,
+    });
+    const unownedSkeletonLoading = skeletonLoadingWithOwner(null);
+    const skeletonOutsideComposer = skeletonLoadingWithOwner(
+      {
+        conversationId: "thread-1",
+        permissionsHostId: "local",
+        permissionsCwdOverride: null,
+        hasThreadResumeFailed: false,
+      },
+      { outsideComposer: true },
+    );
+    const labeledSkeletonLoading = skeletonLoadingWithOwner(
+      {
+        conversationId: "thread-1",
+        permissionsHostId: "local",
+        permissionsCwdOverride: null,
+        hasThreadResumeFailed: false,
+      },
+      { textContent: "Loading" },
+    );
+
+    live = [
+      threadSkeletonLoading,
+      loading,
+      unownedSkeletonLoading,
+      skeletonOutsideComposer,
+      labeledSkeletonLoading,
+    ];
+    reconcileComposerNativeControls(control, true, true);
+    expect(threadSkeletonLoading.hidden).toBe(true);
+    expect(threadSkeletonLoading.getAttribute("aria-hidden")).toBe("true");
+    for (const button of [
+      loading,
+      unownedSkeletonLoading,
+      skeletonOutsideComposer,
+      labeledSkeletonLoading,
+    ]) {
+      expect(button.hidden).toBe(false);
+      expect(button.getAttribute("aria-hidden")).toBeNull();
+    }
+
+    reconcileComposerNativeControls(control, false, false);
+    expect(threadSkeletonLoading.hidden).toBe(false);
+    expect(threadSkeletonLoading.getAttribute("aria-hidden")).toBeNull();
+
+    live = [homeSkeletonLoading];
+    reconcileComposerNativeControls(control, true, true);
+    expect(homeSkeletonLoading.hidden).toBe(true);
+    expect(homeSkeletonLoading.getAttribute("aria-hidden")).toBe("true");
+
+    for (const other of [replacement, retry, carrierLoading]) {
+      live = [threadSkeletonLoading];
+      reconcileComposerNativeControls(control, true, true);
+      expect(threadSkeletonLoading.hidden).toBe(true);
+      live = [threadSkeletonLoading, other];
+      reconcileComposerNativeControls(control, true, true);
+      expect(threadSkeletonLoading.hidden).toBe(false);
+      expect(threadSkeletonLoading.getAttribute("aria-hidden")).toBeNull();
+      expect(other.hidden).toBe(false);
+      expect(control.nativeModelControl).toBeNull();
+    }
     vi.unstubAllGlobals();
+  });
+
+  describe("stale send button after Codex re-renders the trailing actions", () => {
+    const button = (connected: boolean, disabled = false) =>
+      ({
+        closest: () => null,
+        type: "submit",
+        disabled,
+        isConnected: connected,
+        parentElement: null,
+      }) as unknown as HTMLButtonElement;
+    const fakeControl = (sendButton: HTMLButtonElement, liveButtons: HTMLButtonElement[]) => {
+      const composer = {
+        ...noNativeRequest,
+        contains: (node: unknown) =>
+          node === composer ||
+          liveButtons.includes(node as HTMLButtonElement) ||
+          node === liveParent,
+        querySelectorAll: (selector: string) => (selector === "button" ? liveButtons : []),
+      } as unknown as Element;
+      const liveParent = {
+        isConnected: true,
+        insertBefore: vi.fn(),
+        children: [] as unknown[],
+        parentElement: null,
+      };
+      const detachedParent = {
+        isConnected: false,
+        insertBefore: vi.fn(),
+        children: [] as unknown[],
+        parentElement: null,
+      };
+      for (const live of liveButtons) {
+        Object.assign(live, { parentElement: liveParent });
+        liveParent.children.push(live);
+      }
+      if (!liveButtons.includes(sendButton)) {
+        Object.assign(sendButton, { parentElement: detachedParent });
+        detachedParent.children.push(sendButton);
+      }
+      const modelRoot = { parentElement: null, nextElementSibling: null };
+      const agentRoot = { parentElement: null, nextElementSibling: null };
+      const control = {
+        composer,
+        composerId: "test-composer",
+        sendButton,
+        sendDisabledBeforeSwitch: null,
+        root: agentRoot,
+        modelPicker: { root: modelRoot },
+        nativeModelControl: null,
+        nativePermissionModeControl: null,
+        nativeContextUsageControl: null,
+        credits: { anchor: null, place: vi.fn(), root: { remove: vi.fn() } },
+        usage: null,
+      } as unknown as ComposerAgentControl;
+      return { control, liveParent, detachedParent, modelRoot, agentRoot };
+    };
+
+    it("follows the live send button and carries the switch lock over", () => {
+      const stale = button(false);
+      const live = button(true, false);
+      const { control } = fakeControl(stale, [live]);
+      control.sendDisabledBeforeSwitch = false;
+
+      expect(refreshSendButton(control)).toBe(live);
+      expect(control.sendButton).toBe(live);
+      expect(live.disabled).toBe(true);
+      expect(control.sendDisabledBeforeSwitch).toBe(false);
+    });
+
+    it("keeps the mount-time last-button fallback for unlabelled action buttons", () => {
+      const stale = { ...button(false), type: "button" } as unknown as HTMLButtonElement;
+      const owned = {
+        closest: () => null,
+        type: "button",
+        disabled: false,
+        isConnected: true,
+        hasAttribute: (name: string) => name === "data-codexhost-agent-control",
+        parentElement: null,
+      } as unknown as HTMLButtonElement;
+      const action = {
+        closest: () => null,
+        type: "button",
+        disabled: false,
+        isConnected: true,
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        textContent: "",
+        parentElement: null,
+      } as unknown as HTMLButtonElement;
+      const { control } = fakeControl(stale, [action, owned]);
+
+      expect(refreshSendButton(control)).toBe(action);
+    });
+
+    it("does not mistake a Stop button for send once a labelled send button is replaced", () => {
+      const stale = button(false);
+      const stop = {
+        closest: () => null,
+        type: "button",
+        disabled: false,
+        isConnected: true,
+        hasAttribute: () => false,
+        getAttribute: (name: string) => (name === "aria-label" ? "Stop" : null),
+        textContent: "",
+        parentElement: null,
+      } as unknown as HTMLButtonElement;
+      const { control } = fakeControl(stale, [stop]);
+
+      expect(refreshSendButton(control)).toBeNull();
+      expect(control.sendButton).toBe(stale);
+    });
+
+    it("never moves owned controls into the detached trailing cluster", () => {
+      const stale = button(false);
+      const { control, detachedParent } = fakeControl(stale, []);
+
+      reconcileComposerNativeControls(control, false, false);
+
+      expect(detachedParent.insertBefore).not.toHaveBeenCalled();
+      expect(control.sendButton).toBe(stale);
+    });
+
+    it("places the Agent and Model controls beside the replacement send button", () => {
+      const stale = button(false);
+      const live = button(true);
+      const { control, liveParent, detachedParent, modelRoot, agentRoot } = fakeControl(stale, [
+        live,
+      ]);
+
+      reconcileComposerNativeControls(control, false, false);
+
+      expect(detachedParent.insertBefore).not.toHaveBeenCalled();
+      expect(liveParent.insertBefore).toHaveBeenNthCalledWith(1, modelRoot, live);
+      expect(liveParent.insertBefore).toHaveBeenNthCalledWith(2, agentRoot, live);
+    });
   });
 
   it("resolves an inner contenteditable paragraph to its editor", () => {
@@ -418,16 +975,16 @@ describe("Renderer Composer DOM behavior", () => {
 
     expect(isNativeContextUsageControlCandidate(native)).toBe(true);
     expect(nativeContextUsageControlForComposer(composer)).toBe(native);
-    expect(formatRendererCacheHitRate(99.9)).toBe("CH 99.9%");
+    expect(formatRendererCacheHitRate(99.9)).toBe("99.9%");
     expect(formatRendererCost(0.168)).toBe("$0.168");
-    expect(formatRendererTokenCount(87000)).toBe("87k");
-    expect(formatRendererTokenCount(6700)).toBe("6.7k");
-    expect(formatRendererTokenCount(375000)).toBe("375k");
-    expect(rendererUsageTriggerMaxWidth()).toBe("min(180px, 30vw)");
+    expect(formatRendererTokenCount(87000)).toBe("87K");
+    expect(formatRendererTokenCount(6700)).toBe("6.7K");
+    expect(formatRendererTokenCount(375000)).toBe("375K");
+    expect(rendererUsageTriggerMaxWidth()).toBe("min(240px, 30vw)");
   });
 
   it("places Usage beside the native context wrapper when it is present", () => {
-    const agentRoot = {
+    const modelRoot = {
       parentElement: { kind: "model" } as unknown as HTMLElement,
     } as HTMLElement;
     const footer = {} as HTMLElement;
@@ -448,10 +1005,11 @@ describe("Renderer Composer DOM behavior", () => {
     const usageRoot = { remove: vi.fn() };
     const control = {
       composer: {
+        ...noNativeRequest,
         querySelectorAll: (selector: string) =>
           selector.includes("[aria-label]") ? [nativeContext] : [],
       },
-      picker: { root: agentRoot },
+      modelPicker: { root: modelRoot, trigger: {} },
       nativeModelControl: null,
       nativePermissionModeControl: null,
       nativeContextUsageControl: { element: nativeContext, hidden: false, ariaHidden: null },
@@ -470,19 +1028,19 @@ describe("Renderer Composer DOM behavior", () => {
     reconcileComposerNativeControls(control, false, false);
 
     expect(placeUsage).toHaveBeenCalledWith(contextWrapper);
-    expect(placeUsage).not.toHaveBeenCalledWith(agentRoot);
+    expect(placeUsage).not.toHaveBeenCalledWith(modelRoot);
     expect(placeCredits).not.toHaveBeenCalled();
   });
 
-  it("places Usage before the unified pill when native Context is not ready", () => {
+  it("places Usage before the Model control when native Context is not ready", () => {
     const modelParent = {} as HTMLElement;
-    const agentRoot = { parentElement: modelParent } as HTMLElement;
+    const modelRoot = { parentElement: modelParent } as HTMLElement;
     const placeUsage = vi.fn();
     const placeCredits = vi.fn();
     const usageRoot = { remove: vi.fn() };
     const control = {
-      composer: { querySelectorAll: () => [] },
-      picker: { root: agentRoot },
+      composer: { ...noNativeRequest, querySelectorAll: () => [] },
+      modelPicker: { root: modelRoot, trigger: {} },
       nativeModelControl: null,
       nativePermissionModeControl: null,
       nativeContextUsageControl: null,
@@ -500,43 +1058,46 @@ describe("Renderer Composer DOM behavior", () => {
 
     reconcileComposerNativeControls(control, true, false);
 
-    expect(placeUsage).toHaveBeenCalledWith(agentRoot);
+    expect(placeUsage).toHaveBeenCalledWith(modelRoot);
     expect(placeCredits).not.toHaveBeenCalled();
   });
 
-  it("anchors credits to the permission-mode picker's own root", () => {
+  it.each([true, false])("anchors credits only in a verified permission slot (%s)", (verified) => {
     const permissionModeRoot = { parentElement: {} } as HTMLElement;
     const control = {
       permissionModePicker: { root: permissionModeRoot },
+      nativePermissionModeControlVerified: verified,
     } as unknown as ComposerAgentControl;
 
-    expect(creditsPlacementAnchor(control)).toBe(permissionModeRoot);
+    expect(creditsPlacementAnchor(control)).toBe(verified ? permissionModeRoot : null);
   });
 
   it("does not anchor credits until the permission-mode picker has been inserted into the DOM", () => {
     const permissionModeRoot = { parentElement: null } as unknown as HTMLElement;
     const control = {
       permissionModePicker: { root: permissionModeRoot },
+      nativePermissionModeControlVerified: true,
     } as unknown as ComposerAgentControl;
 
     expect(creditsPlacementAnchor(control)).toBeNull();
   });
 
-  it("places credits immediately before the permission-mode picker, independent of Usage", () => {
+  it("removes credits when the native permission slot is unavailable", () => {
     const permissionModeRoot = { parentElement: {} } as HTMLElement;
     const placeUsage = vi.fn();
     const placeCredits = vi.fn();
+    const removeCredits = vi.fn();
     const control = {
-      composer: { querySelectorAll: () => [] },
-      picker: { root: {} },
+      composer: { ...noNativeRequest, querySelectorAll: () => [] },
+      modelPicker: { root: {}, trigger: {} },
       nativeModelControl: null,
       nativePermissionModeControl: null,
       nativeContextUsageControl: null,
       permissionModePicker: { root: permissionModeRoot },
       credits: {
-        anchor: null,
+        anchor: permissionModeRoot,
         place: placeCredits,
-        root: { remove: vi.fn() },
+        root: { remove: removeCredits },
       },
       usage: {
         anchor: null,
@@ -547,7 +1108,9 @@ describe("Renderer Composer DOM behavior", () => {
 
     reconcileComposerNativeControls(control, true, false);
 
-    expect(placeCredits).toHaveBeenCalledWith(permissionModeRoot);
+    expect(placeCredits).not.toHaveBeenCalled();
+    expect(removeCredits).toHaveBeenCalledOnce();
+    expect(control.credits.anchor).toBeNull();
   });
 
   it("does not treat codexhost Usage controls as native anchors", () => {
@@ -752,6 +1315,7 @@ describe("Renderer Composer DOM behavior", () => {
     };
     const send = {
       type: "submit",
+      isConnected: true,
       hasAttribute: () => false,
       getAttribute: (name: string) => (name === "aria-label" ? "Send" : null),
       contains: () => false,
@@ -762,15 +1326,18 @@ describe("Renderer Composer DOM behavior", () => {
       children: [voice, send],
       querySelectorAll: () => [voice, send],
       insertBefore,
+      isConnected: true,
     };
     Object.assign(voice, { parentElement: toolbar });
     Object.assign(send, { parentElement: toolbar });
+    const modelRoot = { parentElement: toolbar, nextElementSibling: send };
     const agentRoot = { parentElement: toolbar, nextElementSibling: send };
     const control = {
-      composer: { querySelectorAll: () => [] },
+      composer: { querySelectorAll: () => [], contains: () => true },
       sendButton: send,
       root: agentRoot,
       picker: { root: agentRoot },
+      modelPicker: { root: modelRoot, trigger: {} },
       nativeModelControl: null,
       nativePermissionModeControl: null,
       credits: {
@@ -785,9 +1352,10 @@ describe("Renderer Composer DOM behavior", () => {
       },
     } as unknown as ComposerAgentControl;
 
+    Object.assign(control.composer, noNativeRequest);
     reconcileComposerNativeControls(control, true, false);
 
-    expect(insertBefore).toHaveBeenCalledTimes(1);
+    expect(insertBefore).toHaveBeenCalledWith(modelRoot, voice);
     expect(insertBefore).toHaveBeenCalledWith(agentRoot, voice);
   });
 
@@ -800,6 +1368,7 @@ describe("Renderer Composer DOM behavior", () => {
     };
     const send = {
       type: "submit",
+      isConnected: true,
       hasAttribute: () => false,
       getAttribute: (name: string) => (name === "aria-label" ? "Send" : null),
       contains: () => false,
@@ -808,15 +1377,18 @@ describe("Renderer Composer DOM behavior", () => {
     const toolbar = {
       children: [pause, send],
       insertBefore,
+      isConnected: true,
     };
     Object.assign(pause, { parentElement: toolbar });
     Object.assign(send, { parentElement: toolbar });
+    const modelRoot = { parentElement: toolbar, nextElementSibling: send };
     const agentRoot = { parentElement: toolbar, nextElementSibling: send };
     const control = {
-      composer: { querySelectorAll: () => [] },
+      composer: { querySelectorAll: () => [], contains: () => true },
       sendButton: send,
       root: agentRoot,
       picker: { root: agentRoot },
+      modelPicker: { root: modelRoot, trigger: {} },
       nativeModelControl: null,
       nativePermissionModeControl: null,
       credits: {
@@ -831,9 +1403,10 @@ describe("Renderer Composer DOM behavior", () => {
       },
     } as unknown as ComposerAgentControl;
 
+    Object.assign(control.composer, noNativeRequest);
     reconcileComposerNativeControls(control, true, false);
 
-    expect(insertBefore).toHaveBeenCalledTimes(1);
+    expect(insertBefore).toHaveBeenCalledWith(modelRoot, pause);
     expect(insertBefore).toHaveBeenCalledWith(agentRoot, pause);
   });
 
@@ -1013,6 +1586,23 @@ describe("Renderer Composer DOM behavior", () => {
       thinkingOptionId: "high",
       permissionModeId: "configured",
     });
+    expect(
+      restoredThreadOwnership({
+        owner: "external",
+        harnessId: "hermes",
+        transportModelId: encodeHarnessPluginRoute({ harnessId: harnessIdSchema.parse("hermes") }),
+        history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+        effectiveModel: harnessModelRefSchema.parse({
+          id: "hermes-model-v1.emFpOmdsbS01LXR1cmJv",
+        }),
+        effectivePermissionModeId: harnessPermissionModeIdSchema.parse("accept_edits"),
+        locked: true,
+      }),
+    ).toEqual({
+      agent: "hermes",
+      model: { id: "hermes-model-v1.emFpOmdsbS01LXR1cmJv" },
+      permissionModeId: "accept_edits",
+    });
     expect(() =>
       restoredThreadOwnership({
         owner: "external",
@@ -1064,6 +1654,56 @@ describe("Renderer Composer DOM behavior", () => {
       draftThinkingOptionForModel(catalog, plainModel, harnessThinkingOptionIdSchema.parse("max")),
     ).toBe("off");
     expect(draftThinkingOptionForModel(catalog, reasoningModel, undefined)).toBe("high");
+  });
+
+  it("retains the previous Thinking option only for Models without thinking selection", () => {
+    const reasoningModel = harnessModelRefSchema.parse({ id: "pi-model-v1.reasoning" });
+    const plainModel = harnessModelRefSchema.parse({ id: "pi-model-v1.plain" });
+    const orchestratorModel = harnessModelRefSchema.parse({
+      id: "pi-model-v1.orchestrator",
+    });
+    const catalog = harnessModelCatalogSchema.parse({
+      models: [
+        {
+          ref: reasoningModel,
+          label: "Reasoning",
+          supportedThinkingOptionIds: ["off", "high", "max"],
+        },
+        {
+          ref: plainModel,
+          label: "Plain",
+          supportedThinkingOptionIds: ["off"],
+        },
+        { ref: orchestratorModel, label: "Orchestrator" },
+      ],
+      defaultModel: reasoningModel,
+      thinkingOptions: [
+        { id: "off", label: "Off" },
+        { id: "high", label: "High" },
+        { id: "max", label: "Max" },
+      ],
+      defaultThinkingOptionId: "max",
+    });
+    const high = harnessThinkingOptionIdSchema.parse("high");
+
+    expect(retainedThinkingOptionIdForModel(catalog, orchestratorModel, undefined, high)).toBe(
+      high,
+    );
+    expect(retainedThinkingOptionIdForModel(catalog, plainModel, undefined, high)).toBeUndefined();
+    expect(
+      retainedThinkingOptionIdForModel(catalog, reasoningModel, undefined, high),
+    ).toBeUndefined();
+    expect(
+      retainedThinkingOptionIdForModel(catalog, orchestratorModel, undefined, undefined),
+    ).toBeUndefined();
+    expect(
+      retainedThinkingOptionIdForModel(
+        catalog,
+        plainModel,
+        harnessThinkingOptionIdSchema.parse("off"),
+        high,
+      ),
+    ).toBe("off");
   });
 
   it("falls back draft Permission Mode but fails closed for a stale locked carrier", () => {
@@ -1136,7 +1776,7 @@ describe("Renderer Composer DOM behavior", () => {
     expect(lateConversationTargetResolution(defaultTarget, conversationTarget, "locked")).toBe(
       "transfer",
     );
-    expect(shouldRetryExternalThreadUsage("pi", null)).toBe(true);
+    expect(shouldRetryExternalThreadUsage(false, null)).toBe(true);
     expect(lateConversationTargetResolution(defaultTarget, defaultTarget, "draft")).toBe("none");
     expect(isLateConversationTarget(conversationTarget, conversationTarget)).toBe(false);
     expect(isLateConversationTarget(conversationTarget, ["conversation", "opaque-2"])).toBe(true);
@@ -1153,6 +1793,19 @@ describe("Renderer Composer DOM behavior", () => {
     const otherConversationTarget = ["conversation", "opaque-2"];
 
     expect(shouldTransferComposerState(defaultTarget, defaultTarget, "draft")).toBe(true);
+    expect(
+      shouldTransferComposerState(["default", "draft-a"], ["default", "draft-a"], "draft"),
+    ).toBe(true);
+    expect(
+      shouldTransferComposerState(["default", "draft-a"], ["default", "draft-b"], "draft"),
+    ).toBe(false);
+    expect(
+      shouldTransferComposerState(
+        ["conversation", "opaque-1"],
+        ["conversation", "opaque-1"],
+        "locked",
+      ),
+    ).toBe(true);
     expect(shouldTransferComposerState(defaultTarget, firstConversationTarget, "draft")).toBe(
       false,
     );
@@ -1174,14 +1827,6 @@ describe("Renderer Composer DOM behavior", () => {
     expect(isComposerModelWriteAllowed(["conversation", "pi-thread"])).toBe(false);
     expect(isComposerModelWriteAllowed(["conversation", "codex-thread"])).toBe(false);
     expect(isComposerModelWriteAllowed(null)).toBe(false);
-  });
-
-  it("does not emit a base external carrier before its concrete configuration loads", () => {
-    expect(shouldApplyDraftAgentCarrier("codex", undefined)).toBe(true);
-    expect(shouldApplyDraftAgentCarrier("grok", undefined)).toBe(false);
-    expect(
-      shouldApplyDraftAgentCarrier("grok", harnessModelRefSchema.parse({ id: "grok-4.6" })),
-    ).toBe(true);
   });
 
   it("never writes the native Model while repeatedly switching existing conversations", () => {

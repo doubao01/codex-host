@@ -5,23 +5,37 @@ import { pathToFileURL } from "node:url";
 import { build as esbuildBuild } from "esbuild";
 
 const forbiddenInputFragments = [
-  "/node_modules/@anthropic-ai/claude-agent-sdk-",
+  "/packages/adapters/",
+  "/node_modules/@codexhost/adapter-",
+  "/node_modules/@anthropic-ai/",
+  "/node_modules/@agentclientprotocol/",
+  "/node_modules/@deepseek-ai/dsh",
+  "/node_modules/@opencode-ai/",
   "/test/",
   "/tests/",
   "/tools/",
 ];
 const forbiddenBundleReferences = ["sourceMappingURL="];
 const allowedRuntimePackages = new Set([
-  "@agentclientprotocol/sdk",
-  "@anthropic-ai/claude-agent-sdk",
+  "@deepseek-ai/cordis",
   "@deepseek-ai/cosmokit",
-  "@deepseek-ai/dsh-host-apiproxy",
-  "@deepseek-ai/schemastery",
-  "@iarna/toml",
-  "@opencode-ai/sdk",
+  "@modelcontextprotocol/sdk",
+  "content-type",
+  "cross-spawn",
   "diff",
+  "isexe",
+  "path-key",
+  "shebang-command",
+  "shebang-regex",
+  "which",
   "ws",
+  "yaml",
   "zod",
+  // Cross-process writes to the shared Desktop extension selection.
+  "proper-lockfile",
+  "graceful-fs",
+  "retry",
+  "signal-exit",
 ]);
 
 function normalizedInputPath(value) {
@@ -49,24 +63,12 @@ export function auditHostBundleMetafile(metafile) {
   for (const required of [
     "/packages/host-runtime/src/release-main.ts/",
     "/packages/host-runtime/src/app-server-host.ts/",
-    "/packages/host-runtime/src/adapter-composition.ts/",
+    "/packages/host-runtime/src/harness-plugin-loader.ts/",
+    "/packages/host-runtime/src/installed-harness-plugins.ts/",
     "/packages/host-runtime/src/remote-app-server.ts/",
     "/packages/host-runtime/src/remote-control-app-server.ts/",
     "/packages/host-runtime/src/remote-socket-lock.ts/",
     "/packages/harness-broker/",
-    "/packages/adapters/pi/",
-    "/packages/adapters/claude-code/",
-    "/packages/adapters/deepseek-harness/",
-    "/packages/adapters/opencode/",
-    "/packages/adapters/grok/",
-    "/packages/adapters/omp/",
-    "/packages/adapters/antigravity/",
-    "/node_modules/@agentclientprotocol/sdk/",
-    "/node_modules/@anthropic-ai/claude-agent-sdk/",
-    "/node_modules/@deepseek-ai/cosmokit/",
-    "/node_modules/@deepseek-ai/dsh-host-apiproxy/",
-    "/node_modules/@deepseek-ai/schemastery/",
-    "/node_modules/@opencode-ai/sdk/",
     "/node_modules/ws/",
   ]) {
     if (!normalized.some((input) => input.includes(required))) {
@@ -83,6 +85,34 @@ export function auditHostBundleMetafile(metafile) {
   if (unexpectedPackages.length > 0) {
     throw new Error(
       `release Host Bundle contains unreviewed runtime packages: ${unexpectedPackages.join(", ")}`,
+    );
+  }
+  return { inputs: inputs.sort(), runtimePackages };
+}
+
+export function auditDesktopMcpClientMetafile(metafile) {
+  const inputs = Object.keys(metafile.inputs ?? {});
+  const normalized = inputs.map(normalizedInputPath);
+  const forbidden = normalized.filter(
+    (input) =>
+      forbiddenInputFragments.some((fragment) => input.includes(fragment)) ||
+      input.includes("/packages/host-runtime/src/app-server-host.ts/"),
+  );
+  if (forbidden.length > 0) {
+    throw new Error(
+      `Desktop MCP client helper bundle contains forbidden inputs: ${forbidden.join(", ")}`,
+    );
+  }
+  const requiredEntry = "/packages/host-runtime/src/desktop-mcp-client-main.ts/";
+  if (!normalized.some((input) => input.includes(requiredEntry))) {
+    throw new Error(`Desktop MCP client helper bundle is missing required input: ${requiredEntry}`);
+  }
+  const runtimePackages = [
+    ...new Set(inputs.map(packageNameFromInput).filter((name) => name !== null)),
+  ].sort();
+  if (runtimePackages.length > 0) {
+    throw new Error(
+      `Desktop MCP client helper bundle must not bundle third-party packages: ${runtimePackages.join(", ")}`,
     );
   }
   return { inputs: inputs.sort(), runtimePackages };
@@ -123,7 +153,31 @@ export async function buildReleaseHostBundle({ repositoryRoot, outputPath }) {
   if (!result.metafile) throw new Error("release Host Bundle build did not return a metafile");
   const audit = auditHostBundleMetafile(result.metafile);
   auditHostBundleSource(await readFile(outputPath, "utf8"));
-  return audit;
+
+  const outputDirectory = path.dirname(outputPath);
+  const clientHelperPath = path.join(outputDirectory, "desktop-mcp-client.mjs");
+  const clientHelperResult = await esbuildBuild({
+    absWorkingDir: repositoryRoot,
+    entryPoints: ["packages/host-runtime/src/desktop-mcp-client-main.ts"],
+    outfile: clientHelperPath,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    packages: "bundle",
+    sourcemap: false,
+    metafile: true,
+    minify: false,
+    treeShaking: true,
+    charset: "utf8",
+    legalComments: "none",
+    logLevel: "silent",
+  });
+  if (!clientHelperResult.metafile)
+    throw new Error("Desktop MCP client helper build did not return a metafile");
+  const desktopMcpClient = auditDesktopMcpClientMetafile(clientHelperResult.metafile);
+  auditHostBundleSource(await readFile(clientHelperPath, "utf8"));
+  return { ...audit, desktopMcpClient };
 }
 
 function parseOutput(arguments_) {

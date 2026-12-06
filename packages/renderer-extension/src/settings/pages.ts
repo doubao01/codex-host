@@ -1,4 +1,17 @@
+import {
+  createUsageStatisticsPage,
+  type RendererUsageStatisticsHostsProvider,
+  type RendererUsageStatisticsRequest,
+} from "../console/pages/usage-statistics.js";
+import { consoleMessages } from "../console/messages.js";
+import { createRemoteConnectionsPage } from "./remote-connections-page.js";
+import { createMobileWebPage } from "./mobile-web-page.js";
+import type { RemoteConnectionsControl } from "../remote-connections-control.js";
 import type {
+  ReleaseAnnouncement,
+  ReleaseAnnouncementAcknowledgeParams,
+  ReleaseAnnouncementGetParams,
+  ReleaseAnnouncementGetResult,
   UpdateCheckResult,
   UpdateInstallation,
   UpdateStartResult,
@@ -12,7 +25,11 @@ import {
   type RendererSettingsPageMountContext,
   type RendererSettingsPageRegistry,
 } from "./core.js";
-import { createRendererSettingsIcon, type RendererSettingsIconName } from "./icons.js";
+import {
+  createRendererSettingsBrandGlyph,
+  createRendererSettingsIcon,
+  type RendererSettingsIconName,
+} from "./icons.js";
 import {
   DEFAULT_RENDERER_SETTINGS_MESSAGES,
   type RendererSettingsMessages,
@@ -21,17 +38,30 @@ import {
   createConnectionsSettingsPage,
   type RendererConnectionDiagnostics,
 } from "./connections-page.js";
-import { createAgentsSettingsPage } from "./agents-page.js";
 import {
-  createModelServicesSettingsPage,
-  type RendererModelProviderClient,
-} from "./model-services-page.js";
-import {
-  createDeepSeekSessionImportSettingsPage,
-  type RendererDeepSeekSessionImportClient,
+  createSessionImportSettingsPage,
+  type RendererSessionImportClient,
   type RendererImportedThreadOpener,
-} from "./deepseek-session-import-page.js";
+} from "./session-import-page.js";
+import { createAppearanceSettingsPage } from "./appearance-page.js";
+import {
+  createDesktopExtensionsSettingsPage,
+  type RendererDesktopExtensionsClient,
+} from "./desktop-extensions-page.js";
+import type { RendererSettingsPluginPagesSource } from "./desktop-extension-settings-pages.js";
+import type { LoadedSessionsClient } from "./loaded-sessions-table.js";
 import { createReleaseNotesElement } from "./release-notes.js";
+import { createMacOsSigningSection, type MacOsSigningClient } from "./macos-signing-card.js";
+import {
+  openReleaseAnnouncementDialog,
+  type ReleaseAnnouncementDialogHandle,
+} from "./release-announcement-dialog.js";
+import { createAccountsSettingsPage, type RendererCodexAccountClient } from "./accounts-page.js";
+import { createDelegationSettingsPage, type RendererDelegationClient } from "./delegation-page.js";
+import {
+  createHarnessSchedulesPage,
+  type HarnessSchedulesPageOptions,
+} from "./harness-schedules-page.js";
 
 export type {
   RendererConnectionAgentSnapshot,
@@ -44,8 +74,21 @@ import {
   runBoundedRendererUpdateRequest,
 } from "./update-request.js";
 
-export const CODEXHOST_GITHUB_REPOSITORY_URL = "https://github.com/BytePioneer-AI/codex-host";
-export const CODEXHOST_RELEASES_LATEST_URL = `${CODEXHOST_GITHUB_REPOSITORY_URL}/releases/latest`;
+import { createRendererUpdateStatusPoll } from "./update-status-poll.js";
+import { confirmUpdateWithRunningTasks } from "./update-confirmation.js";
+import { describeUpdateFailure } from "./update-failure-messages.js";
+import { RendererRequestTransportError } from "../renderer-request-sender.js";
+
+import {
+  CODEXHOST_GITHUB_REPOSITORY_URL,
+  createGitHubStarControl,
+  type GitHubStarClient,
+} from "./github-star-control.js";
+
+export { CODEXHOST_GITHUB_REPOSITORY_URL };
+export const CODEXHOST_RELEASES_URL = `${CODEXHOST_GITHUB_REPOSITORY_URL}/releases`;
+export const CODEXHOST_RELEASES_LATEST_URL = `${CODEXHOST_RELEASES_URL}/latest`;
+export const CODEXHOST_ISSUES_URL = `${CODEXHOST_GITHUB_REPOSITORY_URL}/issues`;
 export const CODEXHOST_NPM_MANUAL_UPDATE_COMMAND = "npm install -g @codexhost/cli@latest";
 
 interface RendererUserAgentData {
@@ -75,25 +118,39 @@ function windowsInstallerDownloadUrl(window: Window | null | undefined, version:
 
 export const DEFAULT_RENDERER_SETTINGS_PAGE_IDS = [
   "connections",
-  "agents",
-  "model-services",
+  "desktop-extensions",
+  "mobile-web",
+  "remote-connections",
+  "accounts",
+  "delegation",
   "session-import",
+  "usage-statistics",
+  "appearance",
   "updates",
   "about",
 ] as const;
 
 export type DefaultRendererSettingsPageId = (typeof DEFAULT_RENDERER_SETTINGS_PAGE_IDS)[number];
 
-export interface RendererUpdateClient {
-  checkUpdate(): Promise<UpdateCheckResult>;
+export interface RendererUpdateClient extends MacOsSigningClient, GitHubStarClient {
+  checkUpdate(): Promise<UpdateCheckResult | null>;
   startUpdate(): Promise<UpdateStartResult>;
   readUpdateStatus(): Promise<UpdateStatusResult>;
+  getReleaseAnnouncement?(
+    params?: ReleaseAnnouncementGetParams,
+  ): Promise<ReleaseAnnouncementGetResult | null>;
+  acknowledgeReleaseAnnouncement?(params: ReleaseAnnouncementAcknowledgeParams): Promise<void>;
+  /** Opens the local codexhost console; absent on Hosts that cannot. */
+  openConsole?(): Promise<unknown>;
+  openWeb?(): Promise<unknown>;
+  /** Opens or brings forward the CodexHost desktop window; local Host only. */
+  openDesktopShell?(): Promise<unknown>;
 }
 
 function panelIconName(view: string): RendererSettingsIconName {
   if (view === "failed" || view === "error") return "alert";
   if (view === "unavailable") return "unavailable";
-  if (view === "current") return "check";
+  if (view === "current" || view === "ready") return "check";
   return "updates";
 }
 
@@ -123,6 +180,7 @@ function installationLabel(
     return messages.updateInstallationWindowsInstaller;
   }
   if (installation === "macos-dmg") return messages.updateInstallationMacOsDmg;
+  if (installation === "linux-archive") return messages.updateInstallationLinuxArchive;
   return messages.updateInstallationUnknown;
 }
 
@@ -136,7 +194,7 @@ function statusMessage(
 ): string | null {
   if (!status) return null;
   if (status.phase === "succeeded") return messages.updateSucceeded;
-  if (status.phase === "failed") return status.error ?? messages.updateFailed;
+  if (status.phase === "failed") return describeUpdateFailure(status.error, messages);
   if (status.phase === "waiting-for-exit") return messages.updateWaitingForExit;
   if (status.phase === "installing") {
     return status.installation === "npm" ? messages.updateInstallingNpm : messages.updateInstalling;
@@ -159,25 +217,140 @@ function formatUpdateBytes(value: number): string {
   return `${scaled.toFixed(scaled >= 10 ? 0 : 1)} ${unit}`;
 }
 
-function aboutPage(messages: RendererSettingsMessages): RendererSettingsPageDefinition {
+function consoleSection(
+  document: Document,
+  messages: RendererSettingsMessages,
+  client: RendererUpdateClient | null,
+): HTMLElement | null {
+  if (!client?.openConsole) return null;
+  const openConsole = client.openConsole.bind(client);
+  const row = document.createElement("div");
+  row.className = "settings-about-link-row settings-about-link-row--action";
+  const text = document.createElement("div");
+  text.className = "settings-about-link-row__text";
+  const title = document.createElement("span");
+  title.className = "settings-about-link-row__title";
+  title.textContent = messages.aboutConsoleTitle;
+  const copy = document.createElement("p");
+  copy.className = "settings-about-link-row__desc";
+  copy.textContent = messages.aboutConsole;
+  const status = document.createElement("p");
+  status.className = "settings-update-error";
+  status.setAttribute("role", "status");
+  status.hidden = true;
+  text.append(title, copy, status);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "settings-command-button settings-command-button--secondary";
+  button.textContent = messages.aboutConsoleOpen;
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    button.textContent = messages.aboutConsoleOpening;
+    status.hidden = true;
+    void openConsole()
+      .catch((error: unknown) => {
+        status.textContent = `${messages.aboutConsoleFailed}: ${error instanceof Error ? error.message : String(error)}`;
+        status.hidden = false;
+      })
+      .finally(() => {
+        button.disabled = false;
+        button.textContent = messages.aboutConsoleOpen;
+      });
+  });
+  row.append(text, button);
+  return row;
+}
+
+function createAboutLinkRow(
+  document: Document,
+  options: {
+    title: string;
+    description: string;
+    href: string;
+    meta?: string;
+  },
+): HTMLElement {
+  const link = document.createElement("a");
+  link.className = "settings-about-link-row settings-about-link-row--interactive";
+  link.href = options.href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  const text = document.createElement("div");
+  text.className = "settings-about-link-row__text";
+  const title = document.createElement("span");
+  title.className = "settings-about-link-row__title";
+  title.textContent = options.title;
+  const desc = document.createElement("span");
+  desc.className = "settings-about-link-row__desc";
+  desc.textContent = options.description;
+  text.append(title, desc);
+  const trailing = document.createElement("span");
+  trailing.className = "settings-about-link-row__trailing";
+  if (options.meta) {
+    const code = document.createElement("code");
+    code.textContent = options.meta;
+    trailing.append(code);
+  }
+  trailing.append(createRendererSettingsIcon("external-link", 14));
+  link.append(text, trailing);
+  return link;
+}
+
+function aboutPage(
+  messages: RendererSettingsMessages,
+  getClient: () => RendererUpdateClient | null = () => null,
+): RendererSettingsPageDefinition {
   return Object.freeze({
     id: "about",
     label: messages.pageLabels.about,
     icon: "about",
     mount(context: RendererSettingsPageMountContext) {
       const document = context.content.ownerDocument;
-      const heading = document.createElement("div");
+      const page = document.createElement("div");
+      page.className = "settings-about-page";
+
+      const header = document.createElement("header");
+      header.className = "settings-about-header";
+      const headerCopy = document.createElement("div");
+      const heading = document.createElement("h1");
       heading.className = "settings-section-label";
       heading.textContent = messages.pageLabels.about;
+      const description = document.createElement("p");
+      description.className = "settings-page-description";
+      description.textContent = messages.aboutDescription;
+      headerCopy.append(heading, description);
+      header.append(headerCopy);
 
       const panel = document.createElement("section");
       panel.className = "settings-about-panel";
+
+      const brand = document.createElement("div");
+      brand.className = "settings-about-brand";
+      const mark = document.createElement("span");
+      mark.className = "settings-about-brand__mark";
+      mark.append(createRendererSettingsBrandGlyph(24));
+      const brandMeta = document.createElement("div");
+      brandMeta.className = "settings-about-brand__meta";
+      const titleRow = document.createElement("div");
+      titleRow.className = "settings-about-brand__title-row";
       const product = document.createElement("strong");
       product.className = "settings-about-product";
       product.textContent = "CodexHost";
-      const tagline = document.createElement("strong");
+      const versionBadge = document.createElement("span");
+      versionBadge.className = "settings-version-pill";
+      versionBadge.hidden = true;
+      titleRow.append(product, versionBadge);
+      const tagline = document.createElement("p");
       tagline.className = "settings-about-tagline";
       tagline.textContent = messages.aboutTagline;
+      brandMeta.append(titleRow, tagline);
+      const client = getClient();
+      brand.append(
+        mark,
+        brandMeta,
+        createGitHubStarControl(document, messages, client, context.signal, true),
+      );
+
       const introduction = document.createElement("div");
       introduction.className = "settings-about-copy";
       for (const paragraphText of messages.aboutParagraphs) {
@@ -188,28 +361,69 @@ function aboutPage(messages: RendererSettingsMessages): RendererSettingsPageDefi
       const starCallout = document.createElement("p");
       starCallout.className = "settings-about-star-callout";
       starCallout.textContent = messages.aboutStarCallout;
-      const repositorySection = document.createElement("div");
-      repositorySection.className = "settings-about-repository";
-      const openSource = document.createElement("p");
-      openSource.textContent = messages.aboutOpenSource;
-      const repository = document.createElement("a");
-      repository.className = "settings-about-repository-link";
-      repository.href = CODEXHOST_GITHUB_REPOSITORY_URL;
-      repository.target = "_blank";
-      repository.rel = "noopener noreferrer";
-      const repositoryUrl = document.createElement("code");
-      repositoryUrl.textContent = CODEXHOST_GITHUB_REPOSITORY_URL;
-      repository.append(
-        createRendererSettingsIcon("external-link", 14),
-        messages.aboutRepository,
-        repositoryUrl,
+      panel.append(brand, introduction, starCallout);
+
+      const linksGroup = document.createElement("section");
+      linksGroup.className = "settings-about-links-section";
+      const linksTitle = document.createElement("h2");
+      linksTitle.className = "settings-about-links-title";
+      linksTitle.textContent = messages.aboutLinksTitle;
+      const linksCard = document.createElement("div");
+      linksCard.className = "settings-about-links-card";
+      linksCard.append(
+        createAboutLinkRow(document, {
+          title: messages.aboutRepository,
+          description: messages.aboutRepositoryDescription,
+          href: CODEXHOST_GITHUB_REPOSITORY_URL,
+          meta: "BytePioneer-AI/codex-host",
+        }),
+        createAboutLinkRow(document, {
+          title: messages.aboutReleases,
+          description: messages.aboutReleasesDescription,
+          href: CODEXHOST_RELEASES_URL,
+        }),
+        createAboutLinkRow(document, {
+          title: messages.aboutIssues,
+          description: messages.aboutIssuesDescription,
+          href: CODEXHOST_ISSUES_URL,
+        }),
       );
-      repositorySection.append(openSource, repository);
-      panel.append(product, tagline, introduction, starCallout, repositorySection);
-      context.content.append(heading, panel);
+      const consoleEntry = consoleSection(document, messages, client);
+      if (consoleEntry) linksCard.append(consoleEntry);
+      linksGroup.append(linksTitle, linksCard);
+
+      page.append(header, panel, linksGroup);
+      context.content.append(page);
+
+      if (client) {
+        void runBoundedRendererUpdateRequest(() => client.checkUpdate(), context.signal)
+          .then((result) => {
+            if (context.signal.aborted || !result?.currentVersion) return;
+            versionBadge.textContent = `v${result.currentVersion}`;
+            versionBadge.hidden = false;
+          })
+          .catch(() => {
+            // Version badge is optional enhancement on About.
+          });
+      }
       return undefined;
     },
   });
+}
+
+function updateStarBanner(
+  context: RendererSettingsPageMountContext,
+  messages: RendererSettingsMessages,
+  client: RendererUpdateClient | null,
+): HTMLElement {
+  const document = context.content.ownerDocument;
+  const banner = document.createElement("div");
+  banner.className = "settings-update-star";
+  const copy = document.createElement("p");
+  copy.className = "settings-update-star__copy";
+  copy.textContent = messages.updateStarCallout;
+  banner.append(copy, createGitHubStarControl(document, messages, client, context.signal));
+  return banner;
 }
 
 function updatesPage(
@@ -223,32 +437,124 @@ function updatesPage(
     mount(context: RendererSettingsPageMountContext) {
       const document = context.content.ownerDocument;
       const windows = isWindowsRenderer(document.defaultView);
-      const heading = document.createElement("div");
+      const page = document.createElement("div");
+      page.className = "settings-update-page";
+
+      const header = document.createElement("header");
+      header.className = "settings-update-header";
+      const headerCopy = document.createElement("div");
+      const heading = document.createElement("h1");
       heading.className = "settings-section-label";
       heading.textContent = messages.pageLabels.updates;
+      const headerDescription = document.createElement("p");
+      headerDescription.className = "settings-page-description";
+      headerDescription.textContent = messages.updatesDescription;
+      headerCopy.append(heading, headerDescription);
+      const announcementButton = document.createElement("button");
+      announcementButton.type = "button";
+      announcementButton.className = "settings-command-button settings-command-button--secondary";
+      announcementButton.hidden = true;
+      announcementButton.append(
+        createRendererSettingsIcon("sparkles", 14),
+        messages.updateViewAnnouncement,
+      );
+      header.append(headerCopy, announcementButton);
 
-      // Version summary: current, latest, and installation sit side by side so the
-      // comparison is readable without scrolling.
+      let currentAnnouncement: ReleaseAnnouncement | null = null;
+      let announcementDialog: ReleaseAnnouncementDialogHandle | null = null;
+      announcementButton.addEventListener("click", () => {
+        if (!currentAnnouncement || context.signal.aborted) return;
+        const rootNode = context.content.getRootNode();
+        const hostScheme =
+          rootNode instanceof ShadowRoot && rootNode.host instanceof HTMLElement
+            ? rootNode.host.style.colorScheme
+            : "";
+        const colorScheme =
+          hostScheme === "light" || hostScheme === "dark" ? hostScheme : "inherit";
+        announcementDialog?.dispose();
+        announcementDialog = openReleaseAnnouncementDialog({
+          announcement: currentAnnouncement,
+          locale: messages.locale,
+          ownerDocument: document,
+          colorScheme,
+          onClose() {
+            announcementDialog = null;
+          },
+        });
+      });
+
+      // Single unified top version status card: brand mark, version capsule,
+      // installation tag, check button, and live status strip share one card.
+      const heroCard = document.createElement("div");
+      heroCard.className = "settings-update-card";
+
+      const heroTop = document.createElement("div");
+      heroTop.className = "settings-update-card__top";
+      const heroIdentity = document.createElement("div");
+      heroIdentity.className = "settings-update-card__identity";
+      const brandMark = document.createElement("span");
+      brandMark.className = "settings-update-card__mark";
+      brandMark.append(createRendererSettingsBrandGlyph(20));
+
+      const identityCopy = document.createElement("div");
+      identityCopy.className = "settings-update-card__copy";
+      const productName = document.createElement("strong");
+      productName.className = "settings-update-card__product";
+      productName.textContent = "CodexHost";
+
       const metadata = document.createElement("div");
       metadata.className = "settings-update-metadata";
-      const createMetadataItem = (label: string): HTMLElement => {
-        const item = document.createElement("div");
-        item.className = "settings-update-metadata__item";
-        const name = document.createElement("span");
-        name.textContent = label;
-        const value = document.createElement("strong");
-        value.textContent = "-";
-        item.append(name, value);
-        metadata.append(item);
-        return value;
+      const currentVersionValue = document.createElement("strong");
+      currentVersionValue.className = "settings-version-pill";
+      const installationValue = document.createElement("span");
+      installationValue.className = "settings-install-pill";
+      const latestVersionValue = document.createElement("strong");
+      latestVersionValue.className = "settings-version-pill settings-version-pill--latest";
+      latestVersionValue.hidden = true;
+      const versionSkeleton = document.createElement("span");
+      versionSkeleton.className = "settings-skeleton settings-skeleton--pill";
+      versionSkeleton.setAttribute("aria-hidden", "true");
+      const installSkeleton = document.createElement("span");
+      installSkeleton.className = "settings-skeleton settings-skeleton--pill-sm";
+      installSkeleton.setAttribute("aria-hidden", "true");
+      metadata.append(
+        versionSkeleton,
+        installSkeleton,
+        currentVersionValue,
+        installationValue,
+        latestVersionValue,
+      );
+      identityCopy.append(productName, metadata);
+      heroIdentity.append(brandMark, identityCopy);
+
+      const checkButton = document.createElement("button");
+      checkButton.type = "button";
+      checkButton.className = "settings-command-button settings-command-button--secondary";
+      checkButton.append(createRendererSettingsIcon("refresh", 14), messages.updateCheckAction);
+
+      heroTop.append(heroIdentity, checkButton);
+
+      const setMetadataLoading = (loadingState: boolean): void => {
+        versionSkeleton.hidden = !loadingState;
+        installSkeleton.hidden = !loadingState;
+        if (loadingState) {
+          currentVersionValue.hidden = true;
+          installationValue.hidden = true;
+          latestVersionValue.hidden = true;
+        }
+        checkButton.disabled = loadingState;
       };
-      const currentVersionValue = createMetadataItem(messages.updateCurrentVersion);
-      const latestVersionValue = createMetadataItem(messages.updateLatestVersion);
-      const installationValue = createMetadataItem(messages.updateInstallation);
+      const restoreMetadata = (): void => {
+        currentVersionValue.hidden = !currentVersionValue.textContent;
+        installationValue.hidden = !installationValue.textContent;
+        latestVersionValue.hidden = !latestVersionValue.textContent;
+      };
 
       const panel = document.createElement("section");
       panel.className = "settings-update-panel";
       panel.setAttribute("aria-live", "polite");
+
+      heroCard.append(heroTop, panel);
 
       // Manual update stays visible directly under the status panel: automatic
       // updates can fail for reasons local to the machine, and the fallback path
@@ -329,90 +635,121 @@ function updatesPage(
       controls.append(manualTitle, manualNpm, manualWindowsInstaller, actions);
 
       // Release notes render below the fold, in the page scroller rather than a
-      // nested one.
+      // nested one. The Star banner stays above them so it remains visible
+      // without scrolling past the notes.
       const notes = document.createElement("div");
       notes.className = "settings-update-notes-section";
+      const macosSigning = createMacOsSigningSection(document, messages, context.signal);
+      const starBanner = updateStarBanner(context, messages, getClient());
 
-      context.content.append(heading, metadata, panel, controls, notes);
+      page.append(header, heroCard, macosSigning.card, controls, starBanner, notes);
+      context.content.append(page);
 
       // Presentation-only: emphasise the manual path once the automatic one has
       // visibly failed.
       const setManualFallback = (fallback: boolean): void => {
-        manualNpmDescription.textContent = windows
-          ? messages.updateWindowsNpmDescription
-          : fallback
-            ? messages.updateManualFallbackDescription
-            : messages.updateManualNpmDescription;
+        // While automatic update works, manual download is a one-line escape hatch;
+        // once it fails, the section returns at full weight.
+        controls.className = fallback
+          ? "settings-update-controls"
+          : "settings-update-controls is-quiet";
+        manualNpmDescription.textContent = fallback
+          ? messages.updateManualFallbackDescription
+          : messages.updateManualNpmDescription;
         manualNpmDescription.className = fallback
           ? "settings-update-manual-description is-fallback"
           : "settings-update-manual-description";
       };
-      let pollTimer: number | undefined;
-      let pollAttempts = 0;
       let pending = false;
+      let checkedStatus: UpdateStatus | null = null;
+      const statusPoll = createRendererUpdateStatusPoll(context, {
+        status(status) {
+          const message = statusMessage(status, messages);
+          if (message) renderPendingStatus(status, message);
+          if (status?.phase === "succeeded") {
+            setMetadataLoading(false);
+            currentVersionValue.textContent = `v${status.version}`;
+            currentVersionValue.hidden = false;
+            latestVersionValue.textContent = "";
+            latestVersionValue.className = "settings-version-pill settings-version-pill--latest";
+            latestVersionValue.hidden = true;
+          }
+        },
+        reconnecting() {
+          renderPendingStatus(null, messages.updateReconnecting);
+        },
+        unavailable() {
+          renderPendingStatus(null, messages.updateResultUnavailable, "unavailable");
+        },
+      });
 
-      const clearPoll = (): void => {
-        if (pollTimer !== undefined) {
-          document.defaultView?.clearTimeout(pollTimer);
-          pollTimer = undefined;
-        }
-      };
-
+      // Unavailable can follow a rendered check (Retry after an error), so it
+      // restores the metadata and manual controls to their unchecked state.
       const renderUnavailable = (detail: string): void => {
+        setMetadataLoading(false);
+        currentVersionValue.textContent = "";
+        currentVersionValue.hidden = true;
+        latestVersionValue.textContent = "";
+        latestVersionValue.hidden = true;
+        installationValue.textContent = "";
+        installationValue.hidden = true;
+        checkButton.hidden = true;
+        manualTitle.hidden = false;
+        manualNpm.hidden = true;
+        manualWindowsInstaller.hidden = true;
+        manualWindowsInstallerLink.href = CODEXHOST_RELEASES_LATEST_URL;
+        releaseLink.hidden = false;
+        releaseLink.href = CODEXHOST_RELEASES_LATEST_URL;
+        controls.className = "settings-update-controls";
         panel.dataset.updateState = "unavailable";
+        delete panel.dataset.inline;
         panel.replaceChildren();
         const copy = document.createElement("p");
         copy.className = "settings-update-summary";
         copy.textContent = detail;
         panel.append(createPanelHead(document, "unavailable", messages.notAvailable), copy);
+        macosSigning.sync({ installation: null, client: null });
         notes.replaceChildren();
       };
 
+      // Failed requests point at the manual download without exposing internal
+      // detail. An interrupted start response cannot establish the outcome;
+      // status reads can recover it without submitting another update.
       const renderRequestFailure = (error: unknown): void => {
+        console.error("codexhost update request failed", error);
         renderPendingStatus(
           null,
           error instanceof RendererUpdateRequestTimeoutError
             ? messages.updateRequestTimeout
-            : error instanceof Error
-              ? error.message
-              : messages.updateFailed,
+            : messages.updateServiceUnavailable,
           "failed",
         );
       };
 
-      const scheduleStatusPoll = (client: RendererUpdateClient, resetAttempts = false): void => {
-        clearPoll();
-        if (resetAttempts) pollAttempts = 0;
-        if (pollAttempts >= 320) {
-          renderPendingStatus(null, messages.updateRequestTimeout, "failed");
-          return;
-        }
-        pollAttempts += 1;
-        pollTimer = document.defaultView?.setTimeout(() => {
-          void context.runLatest(
-            (signal) => runBoundedRendererUpdateRequest(() => client.readUpdateStatus(), signal),
-            {
-              success(result) {
-                const message = statusMessage(result.status, messages);
-                if (isPendingStatus(result.status)) scheduleStatusPoll(client);
-                if (message) renderPendingStatus(result.status, message);
-              },
-              failure(error) {
-                renderRequestFailure(error);
-              },
-            },
-          );
-        }, 750);
+      const appendServiceStopOutput = (status: UpdateStatus | null): void => {
+        if (status?.phase !== "failed" || !status.serviceStopOutput) return;
+        const output = document.createElement("pre");
+        output.className = "settings-update-service-stop-output";
+        output.textContent = status.serviceStopOutput;
+        panel.append(output);
       };
 
       const renderPendingStatus = (
         status: UpdateStatus | null,
         message: string,
-        viewPhase: UpdateStatus["phase"] | "pending" = status?.phase ?? "pending",
+        viewPhase: UpdateStatus["phase"] | "pending" | "unavailable" = status?.phase ?? "pending",
       ): void => {
         panel.dataset.updateState = viewPhase;
+        delete panel.dataset.inline;
         panel.replaceChildren();
         panel.append(createPanelHead(document, viewPhase, message));
+        appendServiceStopOutput(status);
+        if (status?.phase === "failed" && status.error) {
+          const error = document.createElement("p");
+          error.className = "settings-update-error";
+          error.textContent = status.error;
+          panel.append(error);
+        }
         setManualFallback(viewPhase === "failed");
         if (
           status?.phase === "downloading" &&
@@ -432,20 +769,66 @@ function updatesPage(
           );
           detail.textContent = `${percent}% · ${formatUpdateBytes(status.downloadedBytes)} / ${formatUpdateBytes(status.totalBytes)}`;
           panel.append(progress, detail);
+        } else if (status?.phase === "downloading" && status.npmDownload) {
+          const progress = document.createElement("progress");
+          progress.className = "settings-update-progress";
+          progress.max = status.npmDownload.total;
+          progress.value = Math.min(status.npmDownload.completed, status.npmDownload.total);
+          progress.setAttribute("aria-label", messages.updateDownloading);
+          const percent = Math.min(
+            100,
+            Math.round((status.npmDownload.completed / status.npmDownload.total) * 100),
+          );
+          const detail = document.createElement("span");
+          detail.className = "settings-update-progress-detail";
+          detail.textContent = messages.updateNpmDownloadProgress
+            .replace("{completed}", String(status.npmDownload.completed))
+            .replace("{total}", String(status.npmDownload.total))
+            .replace("{percent}", String(percent));
+          panel.append(progress, detail);
         }
-        if (viewPhase === "failed") {
-          const retry = document.createElement("button");
-          retry.type = "button";
-          retry.className = "settings-command-button";
-          retry.append(createRendererSettingsIcon("refresh", 16), messages.updateRetry);
-          retry.addEventListener("click", () => void load());
-          panel.append(createPanelActions(document, retry));
-        }
+      };
+
+      let confirming = false;
+      const requestStart = (
+        client: RendererUpdateClient,
+        fallbackRunningTaskCount: number,
+      ): void => {
+        if (pending || confirming) return;
+        confirming = true;
+        void (async () => {
+          try {
+            let latestRunningTaskCount = fallbackRunningTaskCount;
+            try {
+              const fresh = await runBoundedRendererUpdateRequest(
+                () => client.checkUpdate(),
+                context.signal,
+              );
+              if (context.signal.aborted) return;
+              if (fresh) latestRunningTaskCount = fresh.runningTaskCount ?? 0;
+            } catch {
+              if (context.signal.aborted) return;
+            }
+            if (latestRunningTaskCount > 0) {
+              const confirmed = await confirmUpdateWithRunningTasks(
+                context.content,
+                messages,
+                context.signal,
+                latestRunningTaskCount,
+              );
+              if (!confirmed || context.signal.aborted) return;
+            }
+            if (!context.signal.aborted) start(client);
+          } finally {
+            confirming = false;
+          }
+        })();
       };
 
       const start = (client: RendererUpdateClient): void => {
         if (pending) return;
         pending = true;
+        const previousStatus = checkedStatus;
         renderPendingStatus(null, messages.updatePreparing);
         void context.runLatest(
           (signal) => runBoundedRendererUpdateRequest(() => client.startUpdate(), signal),
@@ -456,23 +839,61 @@ function updatesPage(
                 result.status,
                 statusMessage(result.status, messages) ?? messages.updatePreparing,
               );
-              if (isPendingStatus(result.status)) scheduleStatusPoll(client, true);
+              if (isPendingStatus(result.status)) statusPoll.start(() => client.readUpdateStatus());
             },
             failure(error) {
               pending = false;
-              renderRequestFailure(error);
+              if (
+                error instanceof RendererUpdateRequestTimeoutError ||
+                error instanceof RendererRequestTransportError
+              ) {
+                renderPendingStatus(null, messages.updateReconnecting);
+                statusPoll.start(() => client.readUpdateStatus(), previousStatus);
+              } else {
+                renderRequestFailure(error);
+              }
             },
           },
         );
       };
 
-      const renderCheck = (result: UpdateCheckResult, client: RendererUpdateClient): void => {
+      const renderCheck = (
+        result: UpdateCheckResult | null,
+        client: RendererUpdateClient,
+      ): void => {
+        if (result === null) {
+          renderUnavailable(messages.runtimeCapabilityNotInstalled);
+          return;
+        }
+        setMetadataLoading(false);
+        checkButton.hidden = false;
+        checkedStatus = result.status;
         currentVersionValue.textContent = `v${result.currentVersion}`;
-        latestVersionValue.textContent = result.latestVersion ? `v${result.latestVersion}` : "-";
-        latestVersionValue.className = result.updateAvailable
-          ? "settings-update-metadata__value--newer"
-          : "";
-        installationValue.textContent = installationLabel(result.installation, messages);
+        currentVersionValue.hidden = false;
+        const installText = installationLabel(result.installation, messages);
+        installationValue.textContent = installText;
+        installationValue.hidden = !installText;
+        if (result.latestVersion && result.updateAvailable) {
+          latestVersionValue.textContent = messages.updateLatestBadge.replace(
+            "{version}",
+            result.latestVersion,
+          );
+          latestVersionValue.className =
+            "settings-version-pill settings-version-pill--latest settings-update-metadata__value--newer";
+          latestVersionValue.hidden = false;
+        } else if (result.latestVersion && result.error) {
+          latestVersionValue.textContent = `v${result.latestVersion}`;
+          latestVersionValue.className = "settings-version-pill";
+          latestVersionValue.hidden = false;
+        } else {
+          latestVersionValue.textContent = "";
+          latestVersionValue.className = "settings-version-pill settings-version-pill--latest";
+          latestVersionValue.hidden = true;
+        }
+        macosSigning.sync({
+          installation: result.installation,
+          client,
+        });
         manualNpm.hidden = result.installation !== "npm";
         manualWindowsInstaller.hidden = !windows || result.installation !== "windows-installer";
         releaseLink.hidden = windows;
@@ -484,41 +905,138 @@ function updatesPage(
             result.latestVersion,
           );
         }
-        if (result.releaseNotesUrl) releaseLink.href = result.releaseNotesUrl;
+        releaseLink.href = result.releaseNotesUrl || CODEXHOST_RELEASES_LATEST_URL;
         const operationMessage = statusMessage(result.status, messages);
         if (isPendingStatus(result.status)) {
           renderPendingStatus(result.status, operationMessage ?? messages.updatePreparing);
-          scheduleStatusPoll(client, true);
+          statusPoll.start(() => client.readUpdateStatus());
           return;
         }
         const actionableStatus =
           result.status?.phase === "failed" && result.status.version === result.latestVersion
             ? result.status
             : null;
-        const view = result.error ? "error" : result.updateAvailable ? "available" : "current";
+        const stagedReady =
+          !result.error &&
+          !actionableStatus &&
+          result.updateAvailable &&
+          result.installationAvailable &&
+          result.latestVersion !== null &&
+          result.stagedVersion === result.latestVersion &&
+          result.backgroundPhase === "ready";
+        const backgroundDownloading =
+          !result.error &&
+          !actionableStatus &&
+          result.updateAvailable &&
+          result.installationAvailable &&
+          result.backgroundPhase === "downloading";
+        const backgroundFailed =
+          !result.error &&
+          !actionableStatus &&
+          result.updateAvailable &&
+          result.backgroundPhase === "failed";
+        const runningTaskCount = result.runningTaskCount ?? 0;
+
+        const view = result.error
+          ? "error"
+          : backgroundFailed
+            ? "failed"
+            : stagedReady
+              ? "ready"
+              : backgroundDownloading
+                ? "downloading"
+                : result.updateAvailable
+                  ? "available"
+                  : "current";
         panel.dataset.updateState = view;
         panel.replaceChildren();
-        setManualFallback(Boolean(result.error) || actionableStatus !== null);
-        if (result.error || !result.updateAvailable || windows || actionableStatus) {
-          panel.append(
-            createPanelHead(
-              document,
-              view,
-              actionableStatus
-                ? (statusMessage(actionableStatus, messages) ?? messages.updateFailed)
-                : result.error
-                  ? messages.updateFailed
-                  : result.updateAvailable
-                    ? messages.updateWindowsManualRequired
-                    : messages.updateUpToDate,
-            ),
+        setManualFallback(Boolean(result.error) || actionableStatus !== null || backgroundFailed);
+        // Every state gets a status line; a bare button in an empty card reads as unfinished.
+        const inlineUpdate =
+          !result.error &&
+          !actionableStatus &&
+          !backgroundFailed &&
+          !stagedReady &&
+          !backgroundDownloading &&
+          !(result.status?.phase === "failed" && result.status.serviceStopOutput) &&
+          result.updateAvailable &&
+          result.installationAvailable;
+        if (inlineUpdate) panel.dataset.inline = "";
+        else delete panel.dataset.inline;
+        panel.append(
+          createPanelHead(
+            document,
+            view,
+            actionableStatus
+              ? (statusMessage(actionableStatus, messages) ?? messages.updateFailed)
+              : result.error
+                ? messages.updateFailed
+                : backgroundFailed
+                  ? messages.updateBackgroundFailedTitle.replace(
+                      "{version}",
+                      result.latestVersion ?? "",
+                    )
+                  : backgroundDownloading
+                    ? messages.updateBackgroundDownloading.replace(
+                        "{version}",
+                        result.latestVersion ?? "",
+                      )
+                    : result.updateAvailable
+                      ? // Not installable without an error: the npm registry has not synced it yet.
+                        result.installationAvailable
+                        ? messages.updateAvailable
+                        : messages.updateWaitingForRegistry
+                      : messages.updateUpToDate,
+          ),
+        );
+        appendServiceStopOutput(result.status);
+        if (stagedReady && result.latestVersion) {
+          const summary = document.createElement("p");
+          summary.className = "settings-update-summary";
+          summary.textContent = messages.updateReadyDetail.replace(
+            "{version}",
+            result.latestVersion,
           );
+          panel.append(summary);
+        }
+        if (backgroundDownloading && result.backgroundDownload) {
+          const progress = document.createElement("progress");
+          progress.className = "settings-update-progress";
+          progress.max = result.backgroundDownload.totalBytes;
+          progress.value = Math.min(
+            result.backgroundDownload.downloadedBytes,
+            result.backgroundDownload.totalBytes,
+          );
+          progress.setAttribute("aria-label", messages.updateDownloading);
+          const detail = document.createElement("span");
+          detail.className = "settings-update-progress-detail";
+          const percent = Math.min(
+            100,
+            Math.round(
+              (result.backgroundDownload.downloadedBytes / result.backgroundDownload.totalBytes) *
+                1000,
+            ) / 10,
+          );
+          detail.textContent = `${percent}% · ${formatUpdateBytes(result.backgroundDownload.downloadedBytes)} / ${formatUpdateBytes(result.backgroundDownload.totalBytes)}`;
+          panel.append(progress, detail);
         }
         if (actionableStatus?.error) {
           const error = document.createElement("p");
           error.className = "settings-update-error";
           error.textContent = actionableStatus.error;
           panel.append(error);
+        }
+        if (backgroundFailed) {
+          if (result.backgroundError) {
+            const error = document.createElement("p");
+            error.className = "settings-update-error";
+            error.textContent = result.backgroundError;
+            panel.append(error);
+          }
+          const hint = document.createElement("p");
+          hint.className = "settings-update-summary";
+          hint.textContent = messages.updateBackgroundFailedHint;
+          panel.append(hint);
         }
         if (result.error) {
           const error = document.createElement("p");
@@ -527,12 +1045,25 @@ function updatesPage(
           panel.append(error);
         }
         const buttons: HTMLElement[] = [];
-        if (!windows && result.updateAvailable && result.installationAvailable) {
+        if (backgroundFailed) {
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.className = "settings-command-button";
+          retry.append(createRendererSettingsIcon("refresh", 16), messages.updateRetry);
+          retry.addEventListener("click", () => {
+            if (result.installationAvailable) requestStart(client, runningTaskCount);
+            else void load();
+          });
+          buttons.push(retry);
+        } else if (result.updateAvailable && result.installationAvailable) {
           const update = document.createElement("button");
           update.type = "button";
           update.className = "settings-command-button";
-          update.append(createRendererSettingsIcon("updates", 16), messages.updateAndRestart);
-          update.addEventListener("click", () => start(client));
+          update.append(
+            createRendererSettingsIcon("updates", 16),
+            stagedReady ? messages.updateRestartToUpdate : messages.updateAndRestart,
+          );
+          update.addEventListener("click", () => requestStart(client, runningTaskCount));
           buttons.push(update);
         }
         if (result.error) {
@@ -550,31 +1081,73 @@ function updatesPage(
         }
       };
 
+      let loadToken = 0;
       const load = (): Promise<void> => {
         const client = getClient();
         if (!client) {
           renderUnavailable(messages.runtimeCapabilityNotInstalled);
           return Promise.resolve();
         }
+        statusPoll.stop();
+        const token = ++loadToken;
+        let settled = false;
         pending = true;
+        setMetadataLoading(true);
         renderPendingStatus(null, messages.updateChecking);
-        return context.runLatest(
-          (signal) => runBoundedRendererUpdateRequest(() => client.checkUpdate(), signal),
-          {
-            success(result) {
-              pending = false;
-              renderCheck(result, client);
+        return context
+          .runLatest(
+            (signal) => runBoundedRendererUpdateRequest(() => client.checkUpdate(), signal),
+            {
+              success(result) {
+                settled = true;
+                pending = false;
+                renderCheck(result, client);
+              },
+              failure(error) {
+                settled = true;
+                pending = false;
+                setMetadataLoading(false);
+                restoreMetadata();
+                renderRequestFailure(error);
+              },
             },
-            failure(error) {
+          )
+          .finally(() => {
+            if (!settled && loadToken === token) {
               pending = false;
-              renderRequestFailure(error);
-            },
-          },
-        );
+              setMetadataLoading(false);
+              restoreMetadata();
+            }
+          });
+      };
+
+      checkButton.addEventListener("click", () => {
+        if (pending) return;
+        void load();
+      });
+
+      const loadAnnouncement = (): void => {
+        const client = getClient();
+        if (!client?.getReleaseAnnouncement) return;
+        void client
+          .getReleaseAnnouncement({ manual: true })
+          .then((result) => {
+            if (context.signal.aborted || !result?.announcement) return;
+            currentAnnouncement = result.announcement;
+            announcementButton.hidden = false;
+          })
+          .catch(() => {
+            // Unimplemented RPC or missing release keeps the manual entry hidden.
+          });
       };
 
       void load();
-      return clearPoll;
+      loadAnnouncement();
+      return () => {
+        announcementDialog?.dispose();
+        announcementDialog = null;
+        statusPoll.dispose();
+      };
     },
   });
 }
@@ -583,18 +1156,49 @@ export function createDefaultRendererSettingsPages(
   messages: RendererSettingsMessages = DEFAULT_RENDERER_SETTINGS_MESSAGES,
   getUpdateClient: () => RendererUpdateClient | null = () => null,
   getDiagnostics: () => RendererConnectionDiagnostics | null = () => null,
-  getSessionImportClient: () => RendererDeepSeekSessionImportClient | null = () => null,
-  openImportedThread: RendererImportedThreadOpener = () =>
+  getAccountClient: () => RendererCodexAccountClient | null = () => null,
+  getSessionImportClient: (hostId?: string) => RendererSessionImportClient | null = () => null,
+  openImportedThread: RendererImportedThreadOpener | null = () =>
     Promise.reject(new Error("Imported Thread navigation is unavailable")),
-  getModelProviderClient: () => RendererModelProviderClient | null = () => null,
+  getLoadedSessionsClient: () => LoadedSessionsClient | null = () => null,
+  getRemoteConnections: () => RemoteConnectionsControl | null = () => null,
+  requestUsageStatistics: RendererUsageStatisticsRequest = () =>
+    Promise.reject(new Error("Local Host connection is unavailable")),
+  usageStatisticsHosts?: RendererUsageStatisticsHostsProvider,
+  harnessSchedules?: HarnessSchedulesPageOptions,
+  getDesktopExtensionsClient: () => RendererDesktopExtensionsClient | null = () => null,
+  pluginPages?: RendererSettingsPluginPagesSource,
+  getDelegationClient: () => RendererDelegationClient | null = () => null,
 ): readonly RendererSettingsPageDefinition[] {
   return Object.freeze([
-    createConnectionsSettingsPage(messages, getDiagnostics),
-    createAgentsSettingsPage(messages),
-    createModelServicesSettingsPage(messages, getModelProviderClient),
-    createDeepSeekSessionImportSettingsPage(messages, getSessionImportClient, openImportedThread),
+    createConnectionsSettingsPage(messages, getDiagnostics, undefined, getRemoteConnections),
+    createDesktopExtensionsSettingsPage(messages, getDesktopExtensionsClient, pluginPages),
+    createMobileWebPage(messages, () => {
+      const client = getUpdateClient();
+      return client?.openWeb?.bind(client);
+    }),
+    createRemoteConnectionsPage(messages, getRemoteConnections),
+    createAccountsSettingsPage(messages, getAccountClient),
+    createDelegationSettingsPage(messages, getDiagnostics, getDelegationClient),
+    ...(harnessSchedules ? [createHarnessSchedulesPage(messages, harnessSchedules)] : []),
+    createSessionImportSettingsPage(
+      messages,
+      getSessionImportClient,
+      openImportedThread,
+      getDiagnostics,
+    ),
+    createUsageStatisticsPage(
+      consoleMessages(messages.locale),
+      requestUsageStatistics,
+      messages.locale,
+      usageStatisticsHosts,
+    ),
+    createAppearanceSettingsPage(messages, getLoadedSessionsClient, () => {
+      const client = getUpdateClient();
+      return client?.openDesktopShell?.bind(client);
+    }),
     updatesPage(messages, getUpdateClient),
-    aboutPage(messages),
+    aboutPage(messages, getUpdateClient),
   ]);
 }
 
@@ -602,18 +1206,34 @@ export function createDefaultRendererSettingsRegistry(
   messages: RendererSettingsMessages = DEFAULT_RENDERER_SETTINGS_MESSAGES,
   getUpdateClient: () => RendererUpdateClient | null = () => null,
   getDiagnostics: () => RendererConnectionDiagnostics | null = () => null,
-  getSessionImportClient: () => RendererDeepSeekSessionImportClient | null = () => null,
+  getAccountClient: () => RendererCodexAccountClient | null = () => null,
+  getSessionImportClient: (hostId?: string) => RendererSessionImportClient | null = () => null,
   openImportedThread?: RendererImportedThreadOpener,
-  getModelProviderClient: () => RendererModelProviderClient | null = () => null,
+  requestUsageStatistics?: RendererUsageStatisticsRequest,
+  usageStatisticsHosts?: RendererUsageStatisticsHostsProvider,
+  getDesktopExtensionsClient?: () => RendererDesktopExtensionsClient | null,
+  getDelegationClient?: () => RendererDelegationClient | null,
 ): RendererSettingsPageRegistry {
   return createRendererSettingsPageRegistry(
     createDefaultRendererSettingsPages(
       messages,
       getUpdateClient,
       getDiagnostics,
+      getAccountClient,
       getSessionImportClient,
       openImportedThread,
-      getModelProviderClient,
+      undefined,
+      undefined,
+      requestUsageStatistics,
+      usageStatisticsHosts,
+      undefined,
+      getDesktopExtensionsClient,
+      undefined,
+      getDelegationClient,
     ),
   );
 }
+
+export type { RendererCodexAccountClient } from "./accounts-page.js";
+export type { RendererDelegationClient } from "./delegation-page.js";
+export type { RendererDesktopExtensionsClient } from "./desktop-extensions-page.js";

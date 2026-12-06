@@ -12,11 +12,7 @@ export type {
   SetCodexLocaleOverrideOptions,
 } from "./codex-locale-adapter.js";
 
-export {
-  DEFAULT_RENDERER_AGENTS,
-  DraftAgentController,
-  KNOWN_RENDERER_AGENTS,
-} from "./agent-selection-state.js";
+export { DEFAULT_RENDERER_AGENTS, DraftAgentController } from "./agent-selection-state.js";
 export type {
   ComposerAgentPhase,
   DraftAgentControllerOptions,
@@ -29,7 +25,9 @@ export type {
 export {
   HARNESS_INSPECT_METHOD,
   THREAD_FORK_METHOD,
+  THREAD_HANDOFF_METHOD,
   THREAD_INSPECT_METHOD,
+  HARNESS_COMMANDS_INSPECT_METHOD,
   THREAD_COMMANDS_INSPECT_METHOD,
   THREAD_COMMAND_EXECUTE_METHOD,
   THREAD_MODEL_SELECT_METHOD,
@@ -51,12 +49,19 @@ export {
 } from "./renderer-transcript-dom.js";
 export type { RendererTranscriptContractInspection } from "./renderer-transcript-dom.js";
 export {
+  REASONING_LIVE_OUTPUT_ATTRIBUTE,
+  REASONING_LIVE_OUTPUT_SELECTOR,
+  installReasoningTranscriptLiveOutput,
+} from "./renderer-reasoning-live-output.js";
+export type { ReasoningTranscriptLiveOutputOptions } from "./renderer-reasoning-live-output.js";
+export {
   inspectRendererComposerContract,
   isNativeContextUsageControlCandidate,
   nativeContextUsageControlForComposer,
 } from "./renderer-composer-dom.js";
 export type { RendererComposerContractInspection } from "./renderer-composer-dom.js";
 export {
+  formatRendererHandoffTurnsSummary,
   rendererHarnessCommandPresentation,
   rendererHarnessMessages,
   rendererPermissionModePresentation,
@@ -87,11 +92,27 @@ export type {
   RendererForkTarget,
 } from "./renderer-fork-control.js";
 export {
+  HANDOFF_CONTROL_ATTRIBUTE,
+  HANDOFF_DIVIDER_ATTRIBUTE,
+  HANDOFF_POPOVER_ATTRIBUTE,
+  createHandoffDividerElement,
+  ensureRendererHandoffStyle,
+  installRendererHandoffControl,
+  renderHandoffPopoverContent,
+} from "./renderer-handoff-control.js";
+export type {
+  HandoffDividerRenderOptions,
+  HandoffPopoverViewOptions,
+  RendererHandoffControl,
+  RendererHandoffControlOptions,
+} from "./renderer-handoff-control.js";
+export {
   draftPermissionMode,
   installRendererBindingProbe,
   isOwnershipSubmissionBlocked,
   permissionModeSelectionLocked,
   restoredThreadOwnership,
+  shouldRefreshCodexAccountsForAdapterState,
   shouldTransferComposerState,
 } from "./renderer-binding-probe.js";
 export type {
@@ -110,13 +131,10 @@ export {
   GROK_TRANSPORT_MODEL_PREFIX,
   OPENCODE_TRANSPORT_MODEL_ID,
   OPENCODE_TRANSPORT_MODEL_PREFIX,
-  antigravityTransportModelId,
-  claudeTransportModelId,
-  activeRendererDraftPrewarmPolicy,
+  hermesTransportModelId,
   decodeAntigravityTransportModelId,
   decodeClaudeTransportModelId,
   decodeDeepSeekHarnessTransportModelId,
-  deepSeekHarnessTransportModelId,
   decodeGrokTransportModelId,
   decodeOpenCodeTransportModelId,
   decodePiTransportModelId,
@@ -133,9 +151,6 @@ export {
   isOpenCodeTransportModelId,
   isPiTransportModelId,
   modelSelectionForAgent,
-  grokTransportModelId,
-  openCodeTransportModelId,
-  piTransportModelId,
   PI_TRANSPORT_MODEL_ID,
   PI_TRANSPORT_MODEL_PREFIX,
   DEEPSEEK_HARNESS_TRANSPORT_MODEL_ID,
@@ -208,6 +223,9 @@ export type {
   RendererConnectionDiagnostics,
   RendererConnectionHostSnapshot,
   RendererConnectionSnapshot,
+  RendererCodexAccountClient,
+  RendererDelegationClient,
+  RendererDesktopExtensionsClient,
   RendererUpdateClient,
 } from "./settings/pages.js";
 export {
@@ -227,25 +245,32 @@ export type {
   RendererSettingsWritableLanguageSelection,
 } from "./settings/localization.js";
 export {
+  RELEASE_ANNOUNCEMENT_DIALOG_ATTRIBUTE,
+  formatReleaseAnnouncementContributors,
+  formatReleaseAnnouncementDate,
+  openReleaseAnnouncementDialog,
+  selectReleaseAnnouncementContent,
+} from "./settings/release-announcement-dialog.js";
+export type {
+  ReleaseAnnouncementDialogHandle,
+  ReleaseAnnouncementDialogOptions,
+  SelectedReleaseAnnouncementContent,
+} from "./settings/release-announcement-dialog.js";
+export {
   SETTINGS_SHELL_ATTRIBUTE,
   installRendererSettingsShell,
-  isRendererSettingsDialogSupported,
   mountRendererSettingsShell,
 } from "./settings/shell.js";
 export type { RendererSettingsShell } from "./settings/shell.js";
 export {
-  SETTINGS_HEADER_SURFACE_SELECTOR,
   SETTINGS_TRIGGER_ATTRIBUTE,
   inspectRendererSettingsContract,
-  installRendererSettingsHeaderTrigger,
+  installRendererSettingsRailTrigger,
   mountRendererSettingsTrigger,
-  selectRendererSettingsHeaderSlot,
 } from "./settings/trigger.js";
 export type {
-  RendererSettingsBounds,
   RendererSettingsContractInspection,
-  RendererSettingsHeaderSlotCandidate,
-  RendererSettingsHeaderTriggerControl,
+  RendererSettingsRailTriggerControl,
   RendererSettingsTriggerControl,
 } from "./settings/trigger.js";
 export {

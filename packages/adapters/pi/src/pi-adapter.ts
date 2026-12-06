@@ -1,4 +1,13 @@
-import { createTwoFilesPatch, parsePatch } from "diff";
+import {
+  configureSubagentEvent,
+  configureSubagentSnapshot,
+  type SubagentConfiguration,
+} from "@codexhost/harness-adapter";
+import { createPiUsageStatistics } from "./pi-usage-statistics.js";
+import { fetchPiAccounts } from "./account-balance.js";
+import { createPiCredentialImports } from "./pi-credential-imports.js";
+import { PI_FAST_COMMAND, supportsPiFastModel } from "./pi-fast-mode.js";
+import { persistEmptyPiSession, readPiEmptySessionConfiguration } from "./pi-empty-session.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
@@ -6,6 +15,7 @@ import {
   HarnessOutputChannel,
   validateHostQuestionResponse,
   type HarnessAdapter,
+  type HarnessCredentialImports,
   type HarnessCommandAccepted,
   type HarnessCommandCapability,
   type HarnessCommandInvocation,
@@ -16,6 +26,8 @@ import {
   type HarnessResult,
   type HarnessSession,
   type HarnessSessionCapabilities,
+  type HarnessSessionImportCapability,
+  type HarnessSubagentCapability,
   type HarnessSessionState,
   type HarnessThinkingOptionId,
   type InspectHarnessInput,
@@ -24,7 +36,6 @@ import {
   type HostCommandExecutionItem,
   type HostContextCompactionItem,
   type HostEvent,
-  type HostFileChange,
   type HostItem,
   type HostItemOutcome,
   type HostQuestionInteraction,
@@ -38,19 +49,25 @@ import {
   type OpenSessionInput,
   type PermissionModeSelectCommand,
   type PermissionModeSelectCompleted,
+  type ReadThreadSnapshotInput,
   type HostThreadSnapshot,
   type HostUsage,
+  type HostUsageRequest,
   type ThinkingSelectCommand,
   type ThinkingSelectCompleted,
   type TurnCancelAccepted,
   type TurnCancelCommand,
   type TurnOutcome,
   type TurnStartAccepted,
+  type TurnSteerAccepted,
+  type TurnSteerCommand,
   type TurnStartCommand,
 } from "@codexhost/harness-adapter";
 import {
   harnessCommandCatalogSchema,
+  type HarnessCommandCatalog,
   harnessIdSchema,
+  harnessModelRefSchema,
   harnessThinkingOptionIdSchema,
   hostInteractionIdSchema,
   hostItemIdSchema,
@@ -58,6 +75,7 @@ import {
   nativeCheckpointRefSchema,
   nativeSessionRefSchema,
   nativeTurnRefSchema,
+  sameHarnessModelRef,
   type HarnessId,
   type HostInteractionId,
   type HostItemId,
@@ -68,36 +86,69 @@ import {
   type NativeTurnRef,
 } from "@codexhost/shared-contracts";
 
+import { piMessageItemId, type PiMessageIdentity } from "./pi-message-item-id.js";
+import { resolvePiInspectCwd } from "./command.js";
 import { mapPiSnapshot, resolvePiForkBoundary, type PiSessionHistory } from "./pi-history.js";
+import { readPiSessionHeader, readPiSessionHistory } from "./pi-session-file.js";
+import { piToolFileChanges } from "./pi-file-change.js";
+import { piToolCommand } from "./pi-tool-command.js";
+import {
+  PiSubagents,
+  parsePiSubagentId,
+  piSubagentSnapshot,
+  type PiSubagentInspection,
+  type PiSubagentNode,
+} from "./pi-subagents.js";
+import { parsePiWorkflowSubagentId } from "./pi-subagent-workflow.js";
+import { readPiWorkflowChild } from "./pi-workflow-child-history.js";
+import {
+  parseGotgenesId,
+  type GotgenesRecord,
+  type GotgenesObservationOwner,
+} from "./pi-gotgenes-subagents.js";
+import { readGotgenesChild } from "./pi-gotgenes-history.js";
+import { restorePiSubagents } from "./pi-subagent-history.js";
 import { rollbackPiLastTurn } from "./pi-last-turn-rollback.js";
+import { PiSessionImportIndex } from "./pi-session-import.js";
+import { SessionImportScope } from "@codexhost/harness-adapter/session-import";
 import {
   PiRpcFaultError,
+  PiRpcBusyError,
   PiRpcSession,
+  PiRpcSteerRejectedError,
+  PiRpcSteerTargetEndedError,
   PiRpcUnsupportedCommandError,
   type PiInteractionRequest,
   type PiInteractionResponse,
   type PiRpcSessionOptions,
   type PiSessionState,
   type PiAutonomousTurn,
+  type PiAutonomousTurnLifecycle,
   type PiCompactResult,
   type PiTurnEvent,
   type PiTurnResult,
 } from "./pi-rpc-session.js";
 import {
-  decodePiModelRef,
-  encodePiModelRef,
+  createPiModelIndex,
   normalizePiModelCatalog,
+  normalizeStoredPiModelRef,
+  resolvePiModelRef,
   normalizePiThinkingOptions,
   samePiModel,
   type PiNativeModel,
   type PiNativeModelRef,
 } from "./pi-model-catalog.js";
+import { piUsageHistory, piUsageRecord, type PiUsageObservation } from "./pi-usage.js";
+import {
+  piDynamicCommandPrompt,
+  piLiveCommandCatalog,
+  type PiNativeCommand,
+} from "./pi-slash-commands.js";
 
 export interface PiAdapterOptions {
   command?: string;
   environment?: NodeJS.ProcessEnv;
   commandTimeoutMs?: number;
-  compactionTimeoutMs?: number;
   cancelTimeoutMs?: number;
   closeTimeoutMs?: number;
   toolOutputLimit?: number;
@@ -106,22 +157,36 @@ export interface PiAdapterOptions {
 export interface PiTurnTransport {
   readonly state: PiSessionState;
   readonly stderrTail?: string;
+  readonly isBusy?: boolean;
+  setGotgenesStatusHandler?(
+    handler: (records: GotgenesRecord[], owner: GotgenesObservationOwner) => void,
+  ): void;
+  setSubagentStatusHandler?(handler: (runs: PiSubagentNode[]) => void): void;
+  inspectSubagent?(id: string): Promise<PiSubagentInspection>;
   setAutonomousTurnHandler(handler: (turn: PiAutonomousTurn) => void): void;
+  setAutonomousTurnLifecycleHandler?(handler: (update: PiAutonomousTurnLifecycle) => void): void;
+  /** Finished assistant messages, for Host usage metering; absent on transports without it. */
+  setUsageHandler?(handler: (observation: PiUsageObservation) => void): void;
   start(): Promise<unknown>;
   getAvailableModels(): Promise<PiNativeModel[]>;
   getAvailableThinkingLevels(): Promise<HarnessThinkingOptionId[] | null>;
   getEntries(): Promise<PiSessionHistory>;
+  /** Live commands of the running Session; absent on transports without RPC listing. */
+  getCommands?(): Promise<PiNativeCommand[]>;
   getSessionUsage(): Promise<HostUsage | null>;
   fork(entryId: string): Promise<PiSessionState>;
   clone(): Promise<PiSessionState>;
   verifySessionCwd(expectedCwd: string): Promise<void>;
   selectModel(model: PiNativeModelRef): Promise<PiSessionState>;
+  supportsFastMode?(): Promise<boolean>;
+  selectFastMode?(enabled: boolean): Promise<PiSessionState>;
   selectThinkingOption(thinkingOptionId: HarnessThinkingOptionId): Promise<PiSessionState>;
   compact(
     customInstructions: string | undefined,
     onEvent: (event: PiTurnEvent) => void,
   ): Promise<PiCompactResult>;
   runTurn(text: string, onEvent: (event: PiTurnEvent) => void): Promise<PiTurnResult>;
+  steer(message: string): Promise<void>;
   respondToInteraction(response: PiInteractionResponse): Promise<void>;
   abort(): Promise<void>;
   close(): Promise<void>;
@@ -144,16 +209,23 @@ interface ActiveInteraction {
 
 interface ActiveTurn {
   command: TurnStartCommand;
+  autonomousRunId?: string;
   agentItem: HostAgentMessageItem | null;
   agentMessageId: string | null;
   compactionItem: HostContextCompactionItem | null;
   sawAssistantMessage: boolean;
+  acceptedSteerCount: number;
+  acceptingSteers: boolean;
+  pendingSteers: Set<Promise<void>>;
+  steerFailure?: PiRpcSteerTargetEndedError;
   reasoningItem: HostReasoningItem | null;
   tools: Map<string, ActiveTool>;
   interactions: Map<HostInteractionId, ActiveInteraction>;
   interactionByNativeId: Map<string, HostInteractionId>;
   cancellationRequested: boolean;
+  settling: boolean;
   beforeNativeTurnKeys: Set<string>;
+  progressItems: Set<HostItemId>;
   completion: Promise<void>;
   resolveCompletion(): void;
 }
@@ -166,6 +238,7 @@ const piCommandCatalog = harnessCommandCatalogSchema.parse({
     {
       id: "pi.compact",
       invocation: "/compact",
+      localizations: { "zh-CN": { label: "压缩上下文", description: "压缩当前对话上下文" } },
       label: "Compact context",
       description: "Compact the current conversation context",
       argumentMode: "text",
@@ -190,6 +263,8 @@ class PiAdapterFaultError extends Error {
 }
 
 function normalizedError(error: unknown, fallbackCode: HarnessError["code"]): HarnessError {
+  if (error instanceof PiRpcBusyError)
+    return { code: "sessionBusy", message: error.message, retryable: true };
   if (isRecord(error) && error.code === "ENOENT") {
     return { code: "notInstalled", message: errorMessage(error), retryable: false };
   }
@@ -228,16 +303,31 @@ function nativeModelFromState(state: PiSessionState): PiNativeModelRef | null {
   return { provider: state.provider, id: state.modelId };
 }
 
-function effectiveModelFromState(state: PiSessionState): HarnessModelRef | undefined {
-  const model = nativeModelFromState(state);
-  return model ? encodePiModelRef(model) : undefined;
+function livePiModelIndex(models: readonly PiNativeModel[], state: PiSessionState) {
+  const current = nativeModelFromState(state);
+  return createPiModelIndex(current ? [...models, current] : models);
+}
+
+async function isFastSupported(
+  model: PiNativeModelRef,
+  models: readonly PiNativeModel[],
+  transport: PiTurnTransport,
+): Promise<boolean> {
+  return (
+    models.some((entry) => samePiModel(entry, model) && supportsPiFastModel(entry)) &&
+    (await transport.supportsFastMode?.()) === true
+  );
 }
 
 function harnessStateFromPi(
   state: PiSessionState,
   thinkingLevels: readonly HarnessThinkingOptionId[] | null,
+  index: ReturnType<typeof createPiModelIndex>,
 ): HarnessSessionState {
-  const effectiveModel = effectiveModelFromState(state);
+  const model = nativeModelFromState(state);
+  const effectiveModel = model
+    ? index.ref({ ...model, ...(state.fast ? { fast: true } : {}) })
+    : undefined;
   const availableThinkingOptions = thinkingLevels
     ? normalizePiThinkingOptions(thinkingLevels)
     : undefined;
@@ -321,221 +411,10 @@ function outputText(output: HostToolOutput | undefined): string {
   );
 }
 
-function stringField(value: JsonValue, key: string): string | undefined {
-  if (!isRecord(value)) return undefined;
-  const field = value[key];
-  if (typeof field === "string" && field.length > 0) return field;
-  if (isRecord(value.input)) {
-    const nested = value.input[key];
-    if (typeof nested === "string" && nested.length > 0) return nested;
-  }
-  if (isRecord(value.arguments)) {
-    const nested = value.arguments[key];
-    if (typeof nested === "string" && nested.length > 0) return nested;
-  }
-  return undefined;
-}
-
 function numberField(value: JsonValue, key: string): number | null | undefined {
   if (!isRecord(value)) return undefined;
   const field = value[key];
   return typeof field === "number" || field === null ? field : undefined;
-}
-
-function stripDiffPrefix(pathString: string | undefined): string {
-  if (typeof pathString !== "string" || pathString.length === 0) return "";
-  return pathString.startsWith("a/") || pathString.startsWith("b/")
-    ? pathString.slice(2)
-    : pathString;
-}
-
-function displayPath(nativePath: string, cwd: string): { path: string; absolute: boolean } | null {
-  const resolvedCwd = path.resolve(cwd);
-  const resolvedPath = path.isAbsolute(nativePath)
-    ? path.resolve(nativePath)
-    : path.resolve(cwd, nativePath);
-  const relative = path.relative(resolvedCwd, resolvedPath);
-  const inside = relative.length > 0 && relative !== ".." && !relative.startsWith(`..${path.sep}`);
-  const selected = inside ? relative : resolvedPath;
-  const normalized = selected.replaceAll("\\", "/");
-  if (normalized.length === 0 || normalized === ".") return null;
-  return { path: normalized, absolute: !inside };
-}
-
-function normalizeToolName(name: string): string {
-  const lower = name.toLowerCase();
-  switch (lower) {
-    case "bash":
-    case "exec":
-    case "terminal":
-    case "run":
-      return "bash";
-    case "read":
-    case "read_file":
-    case "fileread":
-      return "Read";
-    case "edit":
-    case "edit_file":
-    case "fileedit":
-      return "Edit";
-    case "write":
-    case "write_file":
-    case "filewrite":
-      return "Write";
-    case "grep":
-    case "grep_search":
-      return "Grep";
-    case "find":
-    case "glob":
-    case "find_files":
-      return "Glob";
-    case "todo":
-      return "Todo";
-    case "web_search":
-    case "websearch":
-      return "WebSearch";
-    default:
-      return name.length > 0 ? `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}` : name;
-  }
-}
-
-function fileMutatingKind(toolName: string): "edit" | "write" | null {
-  const lower = toolName.toLowerCase().replaceAll(/[_-]/g, "");
-  if (
-    [
-      "edit",
-      "editfile",
-      "fileedit",
-      "strreplace",
-      "searchreplace",
-      "applypatch",
-      "replace",
-    ].includes(lower)
-  ) {
-    return "edit";
-  }
-  if (["write", "writefile", "filewrite", "create", "createfile"].includes(lower)) return "write";
-  return null;
-}
-
-function nestedToolString(value: unknown, keys: readonly string[]): string | undefined {
-  if (!isRecord(value)) return undefined;
-  for (const key of keys) {
-    const field = value[key];
-    if (typeof field === "string" && field.length > 0) return field;
-  }
-  for (const wrapper of ["input", "arguments", "params", "details"] as const) {
-    const nested = nestedToolString(value[wrapper], keys);
-    if (nested) return nested;
-  }
-  return undefined;
-}
-
-function patchFromResult(result: JsonValue): string | undefined {
-  if (!isRecord(result)) return undefined;
-  for (const key of ["patch", "diff", "unifiedDiff"] as const) {
-    const field = result[key];
-    if (typeof field === "string" && field.length > 0) return field;
-  }
-  if (isRecord(result.details)) {
-    for (const key of ["patch", "diff", "unifiedDiff"] as const) {
-      const field = result.details[key];
-      if (typeof field === "string" && field.length > 0) return field;
-    }
-  }
-  return undefined;
-}
-
-function fileChangeFromPatch(patch: string, cwd: string): HostFileChange[] | null {
-  let parsed: ReturnType<typeof parsePatch>;
-  try {
-    parsed = parsePatch(patch);
-  } catch {
-    return null;
-  }
-  const file = parsed[0];
-  if (parsed.length !== 1 || !file) return null;
-  const oldFile = typeof file.oldFileName === "string" ? file.oldFileName : undefined;
-  const newFile = typeof file.newFileName === "string" ? file.newFileName : undefined;
-  if (!oldFile && !newFile) return null;
-  const kind =
-    oldFile === "/dev/null" || !oldFile
-      ? "add"
-      : newFile === "/dev/null" || !newFile
-        ? "delete"
-        : "update";
-  const candidate = kind === "delete" ? oldFile : (newFile ?? oldFile);
-  const rawPath = stripDiffPrefix(candidate);
-  if (!rawPath || rawPath === "/dev/null") return null;
-  const displayed = displayPath(rawPath, cwd);
-  if (!displayed) return null;
-  return [{ path: displayed.path, kind, unifiedDiff: patch }];
-}
-
-function synthesizeFileChange(
-  kind: "edit" | "write",
-  args: unknown,
-  cwd: string,
-): HostFileChange[] | null {
-  const filePath = nestedToolString(args, ["path", "file_path", "filePath", "file"]);
-  if (!filePath) return null;
-  const displayed = displayPath(filePath, cwd);
-  if (!displayed) return null;
-  if (kind === "write") {
-    const content = nestedToolString(args, [
-      "content",
-      "new_string",
-      "newString",
-      "newText",
-      "text",
-    ]);
-    if (content === undefined) return null;
-    const oldHeader = "/dev/null";
-    const newHeader = displayed.absolute ? displayed.path : `b/${displayed.path}`;
-    return [
-      {
-        path: displayed.path,
-        kind: "add",
-        unifiedDiff: createTwoFilesPatch(oldHeader, newHeader, "", content, "", "", { context: 3 }),
-      },
-    ];
-  }
-  const oldText = nestedToolString(args, ["old_string", "oldString", "oldText", "old_text"]);
-  const newText = nestedToolString(args, [
-    "new_string",
-    "newString",
-    "newText",
-    "new_text",
-    "content",
-  ]);
-  if (oldText === undefined || newText === undefined) return null;
-  const oldHeader = displayed.absolute ? displayed.path : `a/${displayed.path}`;
-  const newHeader = displayed.absolute ? displayed.path : `b/${displayed.path}`;
-  return [
-    {
-      path: displayed.path,
-      kind: "update",
-      unifiedDiff: createTwoFilesPatch(oldHeader, newHeader, oldText, newText, "", "", {
-        context: 3,
-      }),
-    },
-  ];
-}
-
-function reliableFileChange(
-  toolName: string,
-  args: unknown,
-  result: JsonValue,
-  cwd: string,
-): HostFileChange[] | null {
-  const kind = fileMutatingKind(toolName);
-  if (!kind) return null;
-  const patch = patchFromResult(result);
-  if (patch) {
-    const fromPatch = fileChangeFromPatch(patch, cwd);
-    if (fromPatch) return fromPatch;
-  }
-  return synthesizeFileChange(kind, args, cwd) ?? synthesizeFileChange(kind, result, cwd);
 }
 
 function delay(milliseconds: number): Promise<void> {
@@ -550,6 +429,8 @@ class PiHarnessSession implements HarnessSession {
   readonly initialUsage: HostUsage | null;
   readonly outputs: AsyncIterable<HarnessOutput>;
   readonly #channel = new HarnessOutputChannel<HarnessOutput>();
+  readonly #subagents = new PiSubagents((event) => this.#event(event));
+  #pendingSubagentStatus: PiSubagentNode[] | null = null;
   readonly #closeTimeoutMs: number;
   readonly #createTransport: PiAdapterDependencies["createTransport"];
   readonly #cwd: string;
@@ -557,15 +438,23 @@ class PiHarnessSession implements HarnessSession {
   readonly #requestedModel: HarnessModelRef | undefined;
   readonly #requestedThinkingOptionId: HarnessThinkingOptionId | undefined;
   readonly #toolOutputLimit: number;
+  #modelIndex: ReturnType<typeof createPiModelIndex>;
   #acceptingTurn = false;
   #active: ActiveTurn | null = null;
   #closePromise: Promise<void> | null = null;
   #configuring = false;
   #phase: SessionPhase = "open";
   #pendingAutonomousTurns: Array<{ transport: PiTurnTransport; turn: PiAutonomousTurn }> = [];
+  #pendingAutonomousLifecycle: Array<{
+    transport: PiTurnTransport;
+    update: PiAutonomousTurnLifecycle;
+    bytes: number;
+  }> = [];
+  #pendingAutonomousLifecycleBytes = 0;
   #starting: Promise<PiTurnTransport> | null = null;
   #state: HarnessSessionState = {};
   #transport: PiTurnTransport | null = null;
+  #liveCommands: HarnessCommandCatalog = piCommandCatalog;
   #usage: HostUsage | null;
   #usageGeneration = 0;
   #usageRefreshSequence = 0;
@@ -581,8 +470,10 @@ class PiHarnessSession implements HarnessSession {
       toolOutputLimit: number;
       supportsThinkingSelection: boolean;
       startedTransport?: PiTurnTransport;
+      startedModels?: readonly PiNativeModel[];
       startedThinkingLevels?: HarnessThinkingOptionId[] | null;
       initialUsage?: HostUsage | null;
+      usageHistory?: { requests: HostUsageRequest[]; complete: boolean };
     },
   ) {
     this.#cwd = cwd;
@@ -592,36 +483,107 @@ class PiHarnessSession implements HarnessSession {
     this.#requestedModel = options.model;
     this.#requestedThinkingOptionId = options.thinkingOptionId;
     this.#toolOutputLimit = options.toolOutputLimit;
-    this.capabilities = {
+    this.capabilities = ((session) => ({
       configuration: {
         selectModel: true,
         selectThinkingOption: options.supportsThinkingSelection,
         selectPermissionMode: false,
-        permissionModeScope: "live",
+        permissionModeScope: "live" as const,
       },
       history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: true },
       autonomousTurns: { observe: true },
-    };
+      subagents: { observe: true, readTranscript: true },
+      // Root Tools provide an admission window; the transport also checks native receipt order.
+      get steer(): boolean {
+        return session.#canSteerActiveTurn();
+      },
+    }))(this);
     this.commands = {
-      list: async () => ({ ok: true, value: piCommandCatalog }),
+      list: async () => ({ ok: true, value: await this.#refreshLiveCommands() }),
       execute: (command) => this.#executeHarnessCommand(command),
     };
     this.#transport = options.startedTransport ?? null;
-    this.initialState = options.startedTransport
-      ? harnessStateFromPi(options.startedTransport.state, options.startedThinkingLevels ?? null)
+    this.#modelIndex = this.#transport
+      ? livePiModelIndex(options.startedModels ?? [], this.#transport.state)
+      : createPiModelIndex([]);
+    this.initialState = this.#transport
+      ? harnessStateFromPi(
+          this.#transport.state,
+          options.startedThinkingLevels ?? null,
+          this.#modelIndex,
+        )
       : {};
     this.initialUsage = options.initialUsage ?? null;
     this.#usage = this.initialUsage;
     this.#state = this.initialState;
     this.outputs = this.#channel.outputs;
+    // A created Session has no native history yet; an opened one replays it for Host metering.
+    const usageHistory =
+      options.usageHistory ??
+      (options.startedTransport
+        ? { requests: [], complete: false }
+        : { requests: [], complete: true });
+    for (const request of usageHistory.requests) this.#event({ type: "usage.request", request });
+    this.#event({ type: "usage.history", complete: usageHistory.complete });
     if (this.#transport) this.#bindAutonomousTurnHandler(this.#transport);
+  }
+
+  ownsNativeSession(id: string): boolean {
+    return this.#transport?.state.sessionId === id;
+  }
+
+  async readSubagentHistory(cwd: string): Promise<PiSessionHistory> {
+    if (this.#phase !== "open" || path.resolve(cwd) !== path.resolve(this.#cwd)) {
+      throw new Error("Pi Subagent parent workspace or Session is unavailable");
+    }
+    return (await this.#ensureTransport()).getEntries();
+  }
+
+  async readGotgenesChild(id: string, cwd: string): Promise<HarnessResult<HostThreadSnapshot>> {
+    const history = await this.readSubagentHistory(cwd);
+    const transport = this.#transport;
+    if (!transport) throw new Error("Pi parent Session is closed");
+    return readGotgenesChild(
+      history,
+      transport.state.sessionId,
+      id,
+      this.#subagents.gotgenes.records.get(id),
+    );
+  }
+
+  async inspectSubagent(id: string, cwd: string): Promise<PiSubagentInspection> {
+    if (this.#phase !== "open" || path.resolve(cwd) !== path.resolve(this.#cwd)) {
+      throw new Error("Pi Subagent parent workspace or Session is unavailable");
+    }
+    const transport = await this.#ensureTransport();
+    if (!transport.inspectSubagent)
+      throw new Error("Pi transport does not support Subagent inspection");
+    return transport.inspectSubagent(id);
   }
 
   handleTransportFault(error: PiRpcFaultError): void {
     queueMicrotask(() => this.#fault(error));
   }
 
+  #subagentConfiguration(): SubagentConfiguration {
+    const state = this.#state;
+    const model = this.#transport?.state.modelId;
+    return {
+      ...(model ? { model } : {}),
+      ...(state.effectiveThinkingOptionId
+        ? { reasoningEffort: state.effectiveThinkingOptionId }
+        : {}),
+    };
+  }
+
   async readSnapshot(): Promise<HarnessResult<HostThreadSnapshot>> {
+    const result = await this.#readSnapshot();
+    return result.ok
+      ? { ok: true, value: configureSubagentSnapshot(result.value, this.#subagentConfiguration()) }
+      : result;
+  }
+
+  async #readSnapshot(): Promise<HarnessResult<HostThreadSnapshot>> {
     if (this.#phase !== "open") {
       return { ok: false, error: invalidState("Pi Session is not open") };
     }
@@ -638,13 +600,25 @@ class PiHarnessSession implements HarnessSession {
     try {
       const transport = await this.#ensureTransport();
       const history = await transport.getEntries();
+      const { sessionId, sessionFile } = transport.state;
+      await restorePiSubagents(
+        history,
+        new Set(sessionFile ? [sessionId, sessionFile] : [sessionId]),
+        this.#subagents,
+      );
       return {
         ok: true,
         value: {
-          ...mapPiSnapshot(history, {
-            sessionId: transport.state.sessionId,
-            model: nativeModelForHistory(transport.state),
-          }),
+          ...mapPiSnapshot(
+            history,
+            {
+              sessionId: transport.state.sessionId,
+              model: nativeModelForHistory(transport.state),
+              models: this.#modelIndex.models,
+              cwd: this.#cwd,
+            },
+            this.#subagents,
+          ),
           state: this.#state,
         },
       };
@@ -654,6 +628,7 @@ class PiHarnessSession implements HarnessSession {
   }
 
   execute(command: TurnStartCommand): Promise<HarnessResult<TurnStartAccepted>>;
+  execute(command: TurnSteerCommand): Promise<HarnessResult<TurnSteerAccepted>>;
   execute(command: TurnCancelCommand): Promise<HarnessResult<TurnCancelAccepted>>;
   execute(command: InteractionRespondCommand): Promise<HarnessResult<InteractionRespondAccepted>>;
   execute(command: ModelSelectCommand): Promise<HarnessResult<ModelSelectCompleted>>;
@@ -666,6 +641,7 @@ class PiHarnessSession implements HarnessSession {
   ): Promise<
     HarnessResult<
       | TurnStartAccepted
+      | TurnSteerAccepted
       | TurnCancelAccepted
       | InteractionRespondAccepted
       | ModelSelectCompleted
@@ -690,7 +666,8 @@ class PiHarnessSession implements HarnessSession {
         },
       };
     }
-    if (this.#acceptingTurn || this.#active || this.#configuring) {
+    if (command.type === "turn.steer") return this.#steer(command);
+    if (this.#acceptingTurn || this.#active || this.#configuring || this.#transport?.isBusy) {
       return {
         ok: false,
         error: {
@@ -734,6 +711,17 @@ class PiHarnessSession implements HarnessSession {
         return { ok: false, error: normalizedError(error, "protocolError") };
       }
 
+      // A native autonomous run can begin while startup/history preflight is awaiting RPC.
+      // Reject before publishing acceptance; do not resend the user's input behind that run.
+      if (
+        this.#active ||
+        transport.isBusy ||
+        this.#pendingAutonomousLifecycle.length > 0 ||
+        this.#pendingAutonomousTurns.length > 0
+      ) {
+        return { ok: false, error: normalizedError(new PiRpcBusyError(), "sessionBusy") };
+      }
+
       let resolveCompletion = (): void => undefined;
       const completion = new Promise<void>((resolve) => {
         resolveCompletion = resolve;
@@ -749,14 +737,19 @@ class PiHarnessSession implements HarnessSession {
         agentMessageId: null,
         compactionItem: null,
         sawAssistantMessage: false,
+        acceptedSteerCount: 0,
+        acceptingSteers: true,
+        pendingSteers: new Set(),
         reasoningItem: null,
         tools: new Map(),
         interactions: new Map(),
         interactionByNativeId: new Map(),
         cancellationRequested: false,
+        settling: false,
         beforeNativeTurnKeys: new Set(
           beforeHistory.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey),
         ),
+        progressItems: new Set(),
         completion,
         resolveCompletion,
       };
@@ -767,6 +760,7 @@ class PiHarnessSession implements HarnessSession {
       void transport
         .runTurn(text, (event) => this.#handleTurnEvent(active, event))
         .then(async (result) => {
+          active.settling = true;
           try {
             const identity = await this.#completedTurnIdentity(active, transport);
             this.#completeTurn(
@@ -775,9 +769,12 @@ class PiHarnessSession implements HarnessSession {
                 ? {
                     status: "cancelled",
                     reason: "Cancelled by user",
-                    checkpoint: identity.checkpoint,
+                    ...(identity.checkpoint ? { checkpoint: identity.checkpoint } : {}),
                   }
-                : { status: "succeeded", checkpoint: identity.checkpoint },
+                : {
+                    status: "succeeded",
+                    ...(identity.checkpoint ? { checkpoint: identity.checkpoint } : {}),
+                  },
               result.text,
               identity.nativeTurnRef,
             );
@@ -789,8 +786,9 @@ class PiHarnessSession implements HarnessSession {
           }
         })
         .catch(async (error: unknown) => {
+          active.settling = true;
           let identity:
-            { nativeTurnRef: NativeTurnRef; checkpoint: NativeCheckpointRef } | undefined;
+            { nativeTurnRef: NativeTurnRef; checkpoint?: NativeCheckpointRef } | undefined;
           try {
             identity = await this.#completedTurnIdentity(active, transport);
           } catch {
@@ -798,11 +796,17 @@ class PiHarnessSession implements HarnessSession {
           }
           this.#completeTurn(
             active,
-            {
-              status: "failed",
-              error: normalizedError(error, "nativeFailure"),
-              ...(identity ? { checkpoint: identity.checkpoint } : {}),
-            },
+            active.cancellationRequested
+              ? {
+                  status: "cancelled",
+                  reason: "Cancelled by user",
+                  ...(identity?.checkpoint ? { checkpoint: identity.checkpoint } : {}),
+                }
+              : {
+                  status: "failed",
+                  error: normalizedError(error, "nativeFailure"),
+                  ...(identity?.checkpoint ? { checkpoint: identity.checkpoint } : {}),
+                },
             undefined,
             identity?.nativeTurnRef,
           );
@@ -811,6 +815,7 @@ class PiHarnessSession implements HarnessSession {
       return { ok: true, value: { turnId: command.turnId } };
     } finally {
       this.#acceptingTurn = false;
+      if (this.#transport) this.#drainPendingAutonomousTurns(this.#transport);
     }
   }
 
@@ -878,7 +883,7 @@ class PiHarnessSession implements HarnessSession {
   }
 
   async #selectModel(command: ModelSelectCommand): Promise<HarnessResult<ModelSelectCompleted>> {
-    if (this.#acceptingTurn || this.#active || this.#configuring) {
+    if (this.#acceptingTurn || this.#configuring) {
       return {
         ok: false,
         error: {
@@ -895,29 +900,39 @@ class PiHarnessSession implements HarnessSession {
         error: invalidState("Pi Model selection requires a started Native Session"),
       };
     }
-    let requested: PiNativeModelRef;
-    try {
-      requested = decodePiModelRef(command.model);
-    } catch (error) {
-      return { ok: false, error: normalizedError(error, "invalidRequest") };
-    }
-
     const previousModel = this.#state.effectiveModel;
     this.#configuring = true;
     try {
+      let requested: PiNativeModelRef;
+      try {
+        const models = await transport.getAvailableModels();
+        const index = livePiModelIndex(models, transport.state);
+        requested = resolvePiModelRef(harnessModelRefSchema.parse(command.model), index);
+        if (requested.fast && !(await isFastSupported(requested, models, transport)))
+          throw new Error("Fast is unavailable for this Pi Model");
+        this.#modelIndex = index;
+      } catch (error) {
+        return { ok: false, error: normalizedError(error, "invalidRequest") };
+      }
       let state: PiSessionState;
       let thinkingLevels: HarnessThinkingOptionId[] | null;
       try {
-        state = await transport.selectModel(requested);
+        state = samePiModel(nativeModelFromState(transport.state), requested)
+          ? transport.state
+          : await transport.selectModel(requested);
+        // Complete fallible discovery before changing request policy, then publish immediately.
         thinkingLevels = await transport.getAvailableThinkingLevels();
+        if (requested.fast || state.fast) {
+          if (!transport.selectFastMode) throw new Error("Pi Fast extension is unavailable");
+          state = await transport.selectFastMode(requested.fast === true);
+        }
         this.#publishTransportState(state, thinkingLevels);
       } catch (error) {
         if (error instanceof PiRpcFaultError) this.#fault(error);
         return { ok: false, error: normalizedError(error, "nativeFailure") };
       }
       const actual = nativeModelFromState(state);
-      const nextModel = effectiveModelFromState(state);
-      if (previousModel?.id !== nextModel?.id) {
+      if (!sameHarnessModelRef(previousModel, this.#state.effectiveModel)) {
         this.#invalidateUsage();
         void this.#refreshUsage();
       }
@@ -934,6 +949,7 @@ class PiHarnessSession implements HarnessSession {
       return { ok: true, value: { completed: true } };
     } finally {
       this.#configuring = false;
+      if (this.#transport) this.#drainPendingAutonomousTurns(this.#transport);
     }
   }
 
@@ -950,7 +966,7 @@ class PiHarnessSession implements HarnessSession {
         },
       };
     }
-    if (this.#acceptingTurn || this.#active || this.#configuring) {
+    if (this.#acceptingTurn || this.#configuring) {
       return {
         ok: false,
         error: {
@@ -1011,6 +1027,61 @@ class PiHarnessSession implements HarnessSession {
       return { ok: true, value: { completed: true } };
     } finally {
       this.#configuring = false;
+      if (this.#transport) this.#drainPendingAutonomousTurns(this.#transport);
+    }
+  }
+
+  #canSteerActiveTurn(): boolean {
+    const active = this.#active;
+    return Boolean(
+      this.#phase === "open" &&
+      active &&
+      !active.cancellationRequested &&
+      active.acceptingSteers &&
+      active.tools.size > 0 &&
+      this.#transport,
+    );
+  }
+
+  async #steer(command: TurnSteerCommand): Promise<HarnessResult<TurnSteerAccepted>> {
+    const text = command.input.map((input) => input.text).join("\n");
+    if (text.length === 0) {
+      return {
+        ok: false,
+        error: {
+          code: "invalidRequest",
+          message: "Pi steer text must not be empty",
+          retryable: false,
+        },
+      };
+    }
+    const active = this.#active;
+    const transport = this.#transport;
+    if (
+      !active ||
+      !transport ||
+      active.command.turnId !== command.turnId ||
+      !this.#canSteerActiveTurn()
+    ) {
+      return { ok: false, error: invalidState("Pi Turn is not accepting native input") };
+    }
+    let accepted: Promise<void> | undefined;
+    try {
+      accepted = transport.steer(text).then(() => {
+        active.acceptedSteerCount += 1;
+      });
+      active.pendingSteers.add(accepted);
+      await accepted;
+      return { ok: true, value: { accepted: true } };
+    } catch (error) {
+      if (error instanceof PiRpcSteerRejectedError) {
+        return { ok: false, error: invalidState(error.message) };
+      }
+      if (error instanceof PiRpcSteerTargetEndedError) active.steerFailure = error;
+      // A missing acknowledgement may follow native acceptance; never invite stop-and-resend.
+      throw error;
+    } finally {
+      if (accepted) active.pendingSteers.delete(accepted);
     }
   }
 
@@ -1020,6 +1091,15 @@ class PiHarnessSession implements HarnessSession {
       return {
         ok: false,
         error: invalidState("Pi Turn Cancel must reference the active Turn"),
+      };
+    }
+    if (active.settling) {
+      // Native execution has ended; abort may now target a deferred autonomous successor.
+      return {
+        ok: false,
+        error: invalidState(
+          "Pi Turn has finished native execution and is recording its completion",
+        ),
       };
     }
     if (active.cancellationRequested) {
@@ -1041,9 +1121,43 @@ class PiHarnessSession implements HarnessSession {
     }
   }
 
+  /**
+   * Built-ins plus the running Session's commands. Never starts the process
+   * just to list commands; an unstarted Session reports the built-ins.
+   */
+  async #refreshLiveCommands(): Promise<HarnessCommandCatalog> {
+    const transport = this.#transport;
+    if (this.#phase === "open" && transport?.getCommands) {
+      try {
+        this.#liveCommands = piLiveCommandCatalog(
+          piCommandCatalog,
+          (await transport.getCommands()).filter((command) => command.name !== PI_FAST_COMMAND),
+        );
+      } catch {
+        // Keep the last known catalog.
+      }
+    }
+    return this.#liveCommands;
+  }
+
   async #executeHarnessCommand(
     command: HarnessCommandInvocation,
   ): Promise<HarnessResult<HarnessCommandAccepted>> {
+    const argumentText = command.arguments?.text;
+    const dynamicPrompt = piDynamicCommandPrompt(
+      this.#liveCommands,
+      command.commandId,
+      typeof argumentText === "string" ? argumentText : undefined,
+    );
+    if (dynamicPrompt !== null) {
+      // Pi expands extension commands, prompt templates and skills from prompt text.
+      const started = await this.execute({
+        type: "turn.start",
+        turnId: command.turnId,
+        input: [{ type: "text", text: dynamicPrompt }],
+      });
+      return started.ok ? { ok: true, value: { turnId: command.turnId } } : started;
+    }
     if (command.commandId !== "pi.compact") {
       return {
         ok: false,
@@ -1110,12 +1224,17 @@ class PiHarnessSession implements HarnessSession {
         agentMessageId: null,
         compactionItem: null,
         sawAssistantMessage: false,
+        acceptedSteerCount: 0,
+        acceptingSteers: false,
+        pendingSteers: new Set(),
         reasoningItem: null,
         tools: new Map(),
         interactions: new Map(),
         interactionByNativeId: new Map(),
         cancellationRequested: false,
+        settling: false,
         beforeNativeTurnKeys: new Set(),
+        progressItems: new Set(),
         completion,
         resolveCompletion,
       };
@@ -1151,6 +1270,7 @@ class PiHarnessSession implements HarnessSession {
       return { ok: true, value: { turnId: command.turnId } };
     } finally {
       this.#acceptingTurn = false;
+      if (this.#transport) this.#drainPendingAutonomousTurns(this.#transport);
     }
   }
 
@@ -1167,15 +1287,24 @@ class PiHarnessSession implements HarnessSession {
       .then(async () => {
         if (this.#phase !== "open") throw new Error("Pi Session closed during startup");
         let state = transport.state;
+        const models = await transport.getAvailableModels();
+        this.#modelIndex = livePiModelIndex(models, state);
         let thinkingLevels = await transport.getAvailableThinkingLevels();
         if (this.#requestedModel) {
-          const requested = decodePiModelRef(this.#requestedModel);
+          const requested = resolvePiModelRef(this.#requestedModel, this.#modelIndex);
+          if (requested.fast && !(await isFastSupported(requested, models, transport))) {
+            throw new Error("Fast is unavailable for this Pi Model");
+          }
           const current = nativeModelFromState(state);
           if (!samePiModel(current, requested)) state = await transport.selectModel(requested);
           thinkingLevels = await transport.getAvailableThinkingLevels();
           if (!samePiModel(nativeModelFromState(state), requested)) {
             this.#publishTransportState(state, thinkingLevels);
             throw new Error("Pi did not activate the requested create Model");
+          }
+          if (requested.fast) {
+            if (!transport.selectFastMode) throw new Error("Pi Fast extension is unavailable");
+            state = await transport.selectFastMode(true);
           }
         }
         if (this.#requestedThinkingOptionId) {
@@ -1198,6 +1327,13 @@ class PiHarnessSession implements HarnessSession {
         this.#pendingAutonomousTurns = this.#pendingAutonomousTurns.filter(
           (pending) => pending.transport !== transport,
         );
+        this.#pendingAutonomousLifecycle = this.#pendingAutonomousLifecycle.filter(
+          (pending) => pending.transport !== transport,
+        );
+        this.#pendingAutonomousLifecycleBytes = this.#pendingAutonomousLifecycle.reduce(
+          (total, pending) => total + pending.bytes,
+          0,
+        );
         await transport.close().catch(() => undefined);
         if (this.#phase === "open") this.#fault(error);
         throw error;
@@ -1210,6 +1346,33 @@ class PiHarnessSession implements HarnessSession {
   }
 
   #bindAutonomousTurnHandler(transport: PiTurnTransport): void {
+    transport.setGotgenesStatusHandler?.((records, owner) => {
+      if (this.#phase !== "open") return;
+      this.#subagents.observeGotgenes(
+        records,
+        owner === "requested" && this.#active && !this.#active.settling
+          ? { turnId: this.#active.command.turnId, nextItemId: () => this.#newItemId() }
+          : undefined,
+      );
+    });
+    transport.setSubagentStatusHandler?.((runs) => {
+      if (this.#phase !== "open") return;
+      if (this.#transport !== transport) this.#pendingSubagentStatus = runs;
+      else this.#subagents.observe(runs);
+    });
+    transport.setUsageHandler?.((observation) => {
+      if (this.#phase !== "open") return;
+      const record = piUsageRecord(observation.message, observation);
+      if (record?.kind === "request")
+        this.#event({ type: "usage.request", request: record.request });
+      else if (record?.kind === "missing") this.#event({ type: "usage.history", complete: false });
+    });
+    if (transport.setAutonomousTurnLifecycleHandler) {
+      transport.setAutonomousTurnLifecycleHandler((update) =>
+        this.#handleAutonomousLifecycle(transport, update),
+      );
+      return;
+    }
     transport.setAutonomousTurnHandler((turn) => {
       if (this.#phase !== "open") return;
       if (this.#transport !== transport) {
@@ -1221,6 +1384,25 @@ class PiHarnessSession implements HarnessSession {
   }
 
   #drainPendingAutonomousTurns(transport: PiTurnTransport): void {
+    if (this.#phase !== "open" || this.#acceptingTurn || this.#configuring) return;
+    for (;;) {
+      const pending = this.#pendingAutonomousLifecycle[0];
+      if (
+        !pending ||
+        pending.transport !== transport ||
+        (this.#active && this.#active.autonomousRunId !== pending.update.runId)
+      )
+        break;
+      this.#pendingAutonomousLifecycle.shift();
+      this.#pendingAutonomousLifecycleBytes -= pending.bytes;
+      this.#applyAutonomousLifecycle(transport, pending.update);
+      if (this.#phase !== "open") return;
+    }
+    if (this.#active) return;
+    if (this.#pendingSubagentStatus) {
+      this.#subagents.observe(this.#pendingSubagentStatus);
+      this.#pendingSubagentStatus = null;
+    }
     const pending = this.#pendingAutonomousTurns.filter(
       (candidate) => candidate.transport === transport,
     );
@@ -1230,6 +1412,67 @@ class PiHarnessSession implements HarnessSession {
     for (const candidate of pending) {
       if (this.#phase !== "open") return;
       this.#handleAutonomousTurn(transport, candidate.turn);
+    }
+  }
+
+  #handleAutonomousLifecycle(transport: PiTurnTransport, update: PiAutonomousTurnLifecycle): void {
+    if (
+      this.#phase === "closing" &&
+      this.#transport === transport &&
+      update.type !== "started" &&
+      this.#active?.autonomousRunId === update.runId
+    ) {
+      // Closing stops admission, but the current native run still owes its cancellation terminal.
+      this.#applyAutonomousLifecycle(transport, update);
+      return;
+    }
+    if (this.#phase !== "open") return;
+    if (
+      this.#transport !== transport ||
+      this.#acceptingTurn ||
+      this.#configuring ||
+      this.#pendingAutonomousLifecycle.length > 0 ||
+      (this.#active && this.#active.autonomousRunId !== update.runId)
+    ) {
+      const bytes = Buffer.byteLength(JSON.stringify(update));
+      if (this.#pendingAutonomousLifecycleBytes + bytes > 8 * 1024 * 1024) {
+        this.#fault(
+          new PiAdapterFaultError({
+            code: "protocolError",
+            message: "Pi autonomous lifecycle exceeded its ordered event buffer bound",
+            retryable: false,
+          }),
+        );
+        return;
+      }
+      this.#pendingAutonomousLifecycle.push({ transport, update, bytes });
+      this.#pendingAutonomousLifecycleBytes += bytes;
+      if (this.#transport === transport) this.#drainPendingAutonomousTurns(transport);
+      return;
+    }
+    this.#applyAutonomousLifecycle(transport, update);
+  }
+
+  #applyAutonomousLifecycle(transport: PiTurnTransport, update: PiAutonomousTurnLifecycle): void {
+    if (update.type === "started" && !this.#active) {
+      this.#startAutonomousHostTurn(update.runId);
+      return;
+    }
+    const active = this.#active;
+    if (!active || active.autonomousRunId !== update.runId || update.type === "started") {
+      this.#fault(
+        new PiAdapterFaultError({
+          code: "protocolError",
+          message: "Pi autonomous event has no matching active run",
+          retryable: false,
+        }),
+      );
+      return;
+    }
+    if (update.type === "event") this.#handleTurnEvent(active, update.event);
+    else {
+      active.settling = true;
+      this.#finishAutonomousHostTurn(transport, active, update.turn);
     }
   }
 
@@ -1245,7 +1488,7 @@ class PiHarnessSession implements HarnessSession {
       );
       return;
     }
-    if (this.#active || this.#acceptingTurn || this.#configuring) {
+    if (this.#active && !this.#active.settling) {
       this.#fault(
         new PiAdapterFaultError({
           code: "protocolError",
@@ -1255,7 +1498,26 @@ class PiHarnessSession implements HarnessSession {
       );
       return;
     }
+    if (this.#active || this.#acceptingTurn || this.#configuring) {
+      // Native deferred actions may finish while the prior requested Turn reads its identity.
+      // Preserve their own boundary and publish only after that Host operation has ended.
+      if (this.#pendingAutonomousTurns.length >= 128) {
+        this.#fault(
+          new PiAdapterFaultError({
+            code: "protocolError",
+            message: "Pi autonomous completion queue exceeded its bound",
+            retryable: false,
+          }),
+        );
+      } else this.#pendingAutonomousTurns.push({ transport, turn });
+      return;
+    }
 
+    const active = this.#startAutonomousHostTurn();
+    this.#finishAutonomousHostTurn(transport, active, turn);
+  }
+
+  #startAutonomousHostTurn(runId?: string): ActiveTurn {
     const turnId = hostTurnIdSchema.parse(randomUUID());
     let resolveCompletion = (): void => undefined;
     const completion = new Promise<void>((resolve) => {
@@ -1268,45 +1530,84 @@ class PiHarnessSession implements HarnessSession {
     };
     const active: ActiveTurn = {
       command: { type: "turn.start", turnId, input: [] },
+      ...(runId ? { autonomousRunId: runId } : {}),
       agentItem: item,
       agentMessageId: null,
       compactionItem: null,
       sawAssistantMessage: false,
+      acceptedSteerCount: 0,
+      acceptingSteers: false,
+      pendingSteers: new Set(),
       reasoningItem: null,
       tools: new Map(),
       interactions: new Map(),
       interactionByNativeId: new Map(),
       cancellationRequested: false,
+      settling: false,
       beforeNativeTurnKeys: new Set(),
+      progressItems: new Set(),
       completion,
       resolveCompletion,
     };
-    const nativeTurnRef = nativeTurnRefSchema.parse({
-      harnessId: this.harnessId,
-      nativeSessionId: transport.state.sessionId,
-      nativeTurnKey: turn.nativeTurnKey,
-      formatVersion: 1,
-    });
     this.#active = active;
     this.#event({ type: "turn.autonomous.started", turnId, input: [] });
     this.#event({ type: "turn.started", turnId });
     this.#event({ type: "item.started", turnId, item });
 
+    return active;
+  }
+
+  #finishAutonomousHostTurn(
+    transport: PiTurnTransport,
+    active: ActiveTurn,
+    turn: PiAutonomousTurn,
+  ): void {
+    const nativeTurnRef = turn.nativeTurnKey
+      ? nativeTurnRefSchema.parse({
+          harnessId: this.harnessId,
+          nativeSessionId: transport.state.sessionId,
+          nativeTurnKey: turn.nativeTurnKey,
+          formatVersion: 1,
+        })
+      : undefined;
+    const checkpoint = nativeTurnRef
+      ? nativeCheckpointRefSchema.parse({
+          harnessId: this.harnessId,
+          nativeSessionId: transport.state.sessionId,
+          checkpointId: nativeTurnRef.nativeTurnKey,
+          formatVersion: 1,
+        })
+      : undefined;
+
     try {
       for (const event of turn.events) this.#handleTurnEvent(active, event);
       if (turn.result.status === "succeeded") {
-        this.#completeTurn(active, { status: "succeeded" }, turn.result.text, nativeTurnRef);
+        if (!nativeTurnRef) throw new Error("Pi autonomous Turn has no native identity");
+        this.#completeTurn(
+          active,
+          { status: "succeeded", ...(checkpoint ? { checkpoint } : {}) },
+          turn.result.text,
+          nativeTurnRef,
+        );
       } else if (turn.result.status === "cancelled") {
         this.#completeTurn(
           active,
-          { status: "cancelled", reason: turn.result.reason },
+          {
+            status: "cancelled",
+            reason: turn.result.reason,
+            ...(checkpoint ? { checkpoint } : {}),
+          },
           turn.result.text,
           nativeTurnRef,
         );
       } else {
         this.#completeTurn(
           active,
-          { status: "failed", error: normalizedError(turn.result.error, "nativeFailure") },
+          {
+            status: "failed",
+            error: normalizedError(turn.result.error, "nativeFailure"),
+            ...(checkpoint ? { checkpoint } : {}),
+          },
           turn.result.text,
           nativeTurnRef,
         );
@@ -1329,7 +1630,7 @@ class PiHarnessSession implements HarnessSession {
     state: PiSessionState,
     thinkingLevels: readonly HarnessThinkingOptionId[] | null,
   ): void {
-    this.#state = harnessStateFromPi(state, thinkingLevels);
+    this.#state = harnessStateFromPi(state, thinkingLevels, this.#modelIndex);
     this.#event({ type: "session.state.changed", state: this.#state });
   }
 
@@ -1376,17 +1677,34 @@ class PiHarnessSession implements HarnessSession {
   #handleTurnEvent(active: ActiveTurn, event: PiTurnEvent): void {
     if (this.#active !== active || this.#phase === "closed" || this.#phase === "faulted") return;
     switch (event.type) {
+      case "progress.message": {
+        if (active.progressItems.has(event.itemId)) return;
+        active.progressItems.add(event.itemId);
+        const item: HostAgentMessageItem = {
+          type: "agentMessage",
+          itemId: event.itemId,
+          text: event.text,
+          phase: "commentary",
+        };
+        this.#event({ type: "item.started", turnId: active.command.turnId, item });
+        this.#completeItem(active, item, { status: "succeeded" });
+        return;
+      }
       case "text.delta":
-        this.#activateAgentMessage(active, event.messageId);
+        this.#activateAgentMessage(active, event.messageId, event.nativeMessageIdentity);
+        active.sawAssistantMessage = true;
         this.#appendText(active, event.delta);
         return;
       case "reasoning.delta":
-        this.#appendReasoning(active, event.delta);
+        this.#activateAgentMessage(active, event.messageId, event.nativeMessageIdentity);
+        this.#appendReasoning(active, event.delta, event.nativeMessageIdentity);
         return;
       case "reasoning.completed":
         this.#completeReasoning(active, { status: "succeeded" });
         return;
       case "message.completed":
+        if (event.phase && active.agentMessageId === event.messageId && active.agentItem)
+          active.agentItem = { ...active.agentItem, phase: event.phase };
         void this.#refreshUsage(active.command.turnId);
         return;
       case "compaction.started":
@@ -1496,7 +1814,9 @@ class PiHarnessSession implements HarnessSession {
       type: "question",
       interactionId,
       turnId: active.command.turnId,
-      ...(associatedTool ? { itemId: associatedTool.item.itemId } : {}),
+      ...(associatedTool?.item.type === "toolExecution"
+        ? { itemId: associatedTool.item.itemId }
+        : {}),
       title: "Pi",
       questions: [question],
       ...(request.timeoutMs !== undefined
@@ -1525,16 +1845,25 @@ class PiHarnessSession implements HarnessSession {
     });
   }
 
-  #activateAgentMessage(active: ActiveTurn, messageId: string): void {
+  #activateAgentMessage(
+    active: ActiveTurn,
+    messageId: string,
+    nativeMessageIdentity?: PiMessageIdentity,
+  ): void {
     if (active.agentMessageId === messageId) return;
+    const nativeItemId = piMessageItemId(nativeMessageIdentity, "assistant");
+    if (nativeItemId && active.agentMessageId === null && active.agentItem?.text === "") {
+      // The projector has not put this empty placeholder on the wire.
+      this.#completeAgentItem(active, { status: "succeeded" }, true);
+    }
     if (active.agentMessageId !== null) {
       this.#completeReasoning(active, { status: "succeeded" });
-      this.#completeAgentItem(active, { status: "succeeded" }, false);
+      this.#completeAgentItem(active, { status: "succeeded" }, true);
     }
     if (!active.agentItem) {
       active.agentItem = {
         type: "agentMessage",
-        itemId: this.#newItemId(),
+        itemId: nativeItemId ?? this.#newItemId(),
         text: "",
       };
       this.#event({
@@ -1544,7 +1873,6 @@ class PiHarnessSession implements HarnessSession {
       });
     }
     active.agentMessageId = messageId;
-    active.sawAssistantMessage = true;
   }
 
   #appendText(active: ActiveTurn, text: string): void {
@@ -1568,12 +1896,16 @@ class PiHarnessSession implements HarnessSession {
     this.#completeItem(active, item, outcome);
   }
 
-  #appendReasoning(active: ActiveTurn, text: string): void {
+  #appendReasoning(
+    active: ActiveTurn,
+    text: string,
+    nativeMessageIdentity?: PiMessageIdentity,
+  ): void {
     if (text.length === 0) return;
     if (!active.reasoningItem) {
       active.reasoningItem = {
         type: "reasoning",
-        itemId: this.#newItemId(),
+        itemId: piMessageItemId(nativeMessageIdentity, "reasoning") ?? this.#newItemId(),
         text: "",
       };
       this.#event({
@@ -1603,21 +1935,13 @@ class PiHarnessSession implements HarnessSession {
 
   #startTool(active: ActiveTurn, event: Extract<PiTurnEvent, { type: "tool.started" }>): void {
     if (active.tools.has(event.callId)) throw new Error("Pi Tool started more than once");
-    const normalizedName = normalizeToolName(event.toolName);
-    const command =
-      normalizedName === "bash"
-        ? (stringField(event.arguments, "command") ??
-          stringField(event.arguments, "cmd") ??
-          stringField(event.arguments, "script") ??
-          stringField(event.arguments, "commandLine") ??
-          stringField(event.arguments, "command_line"))
-        : undefined;
-    const item: HostCommandExecutionItem | HostToolExecutionItem = command
+    const shell = piToolCommand(event.toolName, event.arguments);
+    const item: HostCommandExecutionItem | HostToolExecutionItem = shell
       ? {
           type: "commandExecution",
           itemId: this.#newItemId(),
-          command,
-          cwd: stringField(event.arguments, "cwd") ?? this.#cwd,
+          command: shell.command,
+          cwd: shell.cwd ?? this.#cwd,
         }
       : {
           type: "toolExecution",
@@ -1636,6 +1960,13 @@ class PiHarnessSession implements HarnessSession {
   #updateTool(active: ActiveTurn, event: Extract<PiTurnEvent, { type: "tool.updated" }>): void {
     const tool = active.tools.get(event.callId);
     if (!tool) throw new Error("Pi Tool update references an unknown Tool Call");
+    this.#subagents.start(
+      active.command.turnId,
+      tool.nativeName,
+      event.output,
+      this.#newItemId(),
+      event.callId,
+    );
     const output = boundedOutput(event.output, this.#toolOutputLimit);
     if (!output) return;
     if (tool.item.type === "commandExecution") {
@@ -1698,17 +2029,25 @@ class PiHarnessSession implements HarnessSession {
         ? { status: "failed", error: toolFailure(event.toolName) }
         : { status: "succeeded" };
     this.#completeItem(active, tool.item, outcome);
+    this.#subagents.start(
+      active.command.turnId,
+      event.toolName,
+      event.result,
+      this.#newItemId(),
+      event.callId,
+    );
 
     if (!event.isError) {
       try {
-        const kind = fileMutatingKind(event.toolName);
         const args = tool.item.type === "toolExecution" ? tool.item.arguments : {};
-        if (kind && synthesizeFileChange(kind, args, this.#cwd)) {
-          return;
-        }
-        const changes = reliableFileChange(event.toolName, args, event.result, this.#cwd);
+        const changes = piToolFileChanges(event.toolName, args, event.result, this.#cwd);
         if (changes) {
-          const fileItem: HostItem = { type: "fileChange", itemId: this.#newItemId(), changes };
+          const fileItem: HostItem = {
+            type: "fileChange",
+            itemId: this.#newItemId(),
+            sourceItemIds: [tool.item.itemId],
+            changes,
+          };
           this.#event({ type: "item.started", turnId: active.command.turnId, item: fileItem });
           this.#completeItem(active, fileItem, { status: "succeeded" });
         }
@@ -1746,22 +2085,29 @@ class PiHarnessSession implements HarnessSession {
   async #completedTurnIdentity(
     active: ActiveTurn,
     transport: PiTurnTransport,
-  ): Promise<{ nativeTurnRef: NativeTurnRef; checkpoint: NativeCheckpointRef }> {
-    const snapshot = mapPiSnapshot(await transport.getEntries(), {
+  ): Promise<{ nativeTurnRef: NativeTurnRef; checkpoint?: NativeCheckpointRef }> {
+    active.acceptingSteers = false;
+    await Promise.allSettled([...active.pendingSteers]);
+    const snapshot = mapPiSnapshot(active.steerFailure?.history ?? (await transport.getEntries()), {
       sessionId: transport.state.sessionId,
       model: nativeModelForHistory(transport.state),
     });
     const created = snapshot.turns.filter(
-      (turn) => !active.beforeNativeTurnKeys.has(turn.nativeTurnRef.nativeTurnKey),
+      (turn) =>
+        turn.input.length > 0 && !active.beforeNativeTurnKeys.has(turn.nativeTurnRef.nativeTurnKey),
     );
-    if (created.length !== 1) {
+    const expected = 1 + active.acceptedSteerCount;
+    if (created.length !== expected) {
       throw new Error(
-        `Pi Turn persisted ${created.length} new User Entries; exactly one is required`,
+        `Pi Turn persisted ${created.length} new User Entries; exactly ${expected} is required`,
       );
     }
     const turn = created[0];
-    if (!turn?.checkpoint) throw new Error("Pi Turn has no terminal Checkpoint identity");
-    return { nativeTurnRef: turn.nativeTurnRef, checkpoint: turn.checkpoint };
+    if (!turn) throw new Error("Pi Turn has no persisted User identity");
+    return {
+      nativeTurnRef: turn.nativeTurnRef,
+      ...(turn.checkpoint ? { checkpoint: turn.checkpoint } : {}),
+    };
   }
 
   #completeTurn(
@@ -1789,6 +2135,7 @@ class PiHarnessSession implements HarnessSession {
     }
     for (const tool of active.tools.values()) this.#completeItem(active, tool.item, itemOutcome);
     active.tools.clear();
+    this.#subagents.finish(active.command.turnId);
     if (!active.sawAssistantMessage && finalText !== undefined && active.agentItem) {
       active.agentItem = { ...active.agentItem, text: finalText };
     }
@@ -1800,14 +2147,24 @@ class PiHarnessSession implements HarnessSession {
       ...(nativeTurnRef ? { nativeTurnRef } : {}),
     });
     active.resolveCompletion();
+    if (active.steerFailure) {
+      // The completed Turn keeps its real outcome; Host recovery reopens the same history.
+      this.#fault(active.steerFailure);
+      return;
+    }
     queueMicrotask(() => {
-      if (this.#phase === "open") void this.#refreshUsage(active.command.turnId);
+      if (this.#phase !== "open") return;
+      if (this.#transport) this.#drainPendingAutonomousTurns(this.#transport);
+      void this.#refreshUsage(active.command.turnId);
     });
   }
 
   #fault(error: unknown): void {
     if (this.#phase === "closed" || this.#phase === "faulted") return;
     const normalized = normalizedError(error, "internalError");
+    this.#pendingAutonomousTurns = [];
+    this.#pendingAutonomousLifecycle = [];
+    this.#pendingAutonomousLifecycleBytes = 0;
     if (this.#active) {
       this.#completeTurn(this.#active, { status: "failed", error: normalized });
     }
@@ -1817,6 +2174,9 @@ class PiHarnessSession implements HarnessSession {
   }
 
   async #close(): Promise<void> {
+    this.#pendingAutonomousTurns = [];
+    this.#pendingAutonomousLifecycle = [];
+    this.#pendingAutonomousLifecycleBytes = 0;
     if (this.#phase === "closed") return;
     const wasFaulted = this.#phase === "faulted";
     if (!wasFaulted) this.#phase = "closing";
@@ -1845,6 +2205,7 @@ class PiHarnessSession implements HarnessSession {
   }
 
   #event(event: HostEvent): void {
+    event = configureSubagentEvent(event, this.#subagentConfiguration());
     this.#channel.emit({ kind: "event", event });
   }
 
@@ -1854,7 +2215,104 @@ class PiHarnessSession implements HarnessSession {
 }
 
 export class PiAdapter implements HarnessAdapter {
+  readonly normalizeStoredModelRef = normalizeStoredPiModelRef;
+  readonly credentialImports: HarnessCredentialImports;
+  readonly commandCatalog = piCommandCatalog;
+  readonly liveCommandCatalog = true;
   readonly harnessId: HarnessId = piHarnessId;
+  readonly subagents: HarnessSubagentCapability = {
+    readSnapshot: async ({ parent, nativeSubagentId, cwd }) => {
+      let transport: PiTurnTransport | undefined;
+      try {
+        if (this.#closePromise || parent.harnessId !== this.harnessId) {
+          return { ok: false, error: invalidState("Pi Subagent parent is unavailable") };
+        }
+        const gotgenes = parseGotgenesId(nativeSubagentId);
+        const workflow = parsePiWorkflowSubagentId(nativeSubagentId);
+        if (!workflow && !gotgenes) parsePiSubagentId(nativeSubagentId);
+        const live = [...this.#sessions].find((session) =>
+          session.ownsNativeSession(parent.nativeSessionId),
+        );
+        let reply: PiSubagentInspection;
+        if (live) {
+          if (gotgenes) return await live.readGotgenesChild(gotgenes, cwd);
+          if (workflow)
+            return await readPiWorkflowChild(
+              await live.readSubagentHistory(cwd),
+              parent.nativeSessionId,
+              workflow,
+            );
+          reply = await live.inspectSubagent(nativeSubagentId, cwd);
+        } else {
+          const sessionFile = sessionFileFromRef(parent);
+          transport = this.#createTransport({ cwd, sessionFile });
+          this.#inspections.add(transport);
+          await transport.start();
+          if (transport.state.sessionId !== parent.nativeSessionId)
+            throw new Error("Pi Subagent parent identity mismatch");
+          await transport.verifySessionCwd(cwd);
+          if (gotgenes)
+            return await readGotgenesChild(
+              await transport.getEntries(),
+              parent.nativeSessionId,
+              gotgenes,
+            );
+          if (workflow)
+            return await readPiWorkflowChild(
+              await transport.getEntries(),
+              parent.nativeSessionId,
+              workflow,
+            );
+          if (!transport.inspectSubagent)
+            throw new Error("Pi transport does not support Subagent inspection");
+          reply = await transport.inspectSubagent(nativeSubagentId);
+        }
+        if (reply.error)
+          return {
+            ok: false,
+            error: {
+              code:
+                reply.error.code === "foreign_session"
+                  ? "invalidRequest"
+                  : ["not_found", "stale"].includes(reply.error.code)
+                    ? "sessionNotFound"
+                    : "unavailable",
+              message: reply.error.message,
+              retryable: false,
+            },
+          };
+        return {
+          ok: true,
+          value: piSubagentSnapshot(parent.nativeSessionId, nativeSubagentId, reply),
+        };
+      } catch (error) {
+        return { ok: false, error: normalizedError(error, "unavailable") };
+      } finally {
+        if (transport) {
+          this.#inspections.delete(transport);
+          await transport.close();
+        }
+      }
+    },
+  };
+  readonly usageStatistics: ReturnType<typeof createPiUsageStatistics>;
+  readonly sessionImport = Object.freeze({
+    listCandidates: async () => {
+      const result = await this.#importScope.read((signal) => this.#importIndex.list(signal));
+      return result.ok
+        ? { ok: true as const, value: result.value.map(({ candidate }) => candidate) }
+        : result;
+    },
+    resolveCandidate: (nativeSessionId: string) =>
+      this.#importScope.resolve((signal) => this.#importIndex.resolve(nativeSessionId, signal)),
+  } satisfies HarnessSessionImportCapability);
+  readonly #importIndex: PiSessionImportIndex;
+  readonly #importScope = new SessionImportScope({
+    closedMessage: "Pi Adapter is closed",
+    unavailableMessage:
+      "Pi Session discovery failed; check storage access and duplicate Session identities, then retry after closing native clients",
+    notFoundMessage: "Pi Session is no longer importable",
+  });
   readonly #closeTimeoutMs: number;
   readonly #createTransport: PiAdapterDependencies["createTransport"];
   readonly #inspectionCache = new Map<string, Extract<HarnessInspection, { status: "ready" }>>();
@@ -1862,6 +2320,7 @@ export class PiAdapter implements HarnessAdapter {
   readonly #inspections = new Set<PiTurnTransport>();
   readonly #sessions = new Set<PiHarnessSession>();
   readonly #toolOutputLimit: number;
+  readonly #environment: NodeJS.ProcessEnv;
   #closePromise: Promise<void> | null = null;
   #thinkingSelectionSupported: boolean | null = null;
 
@@ -1871,9 +2330,37 @@ export class PiAdapter implements HarnessAdapter {
       createTransport: (sessionOptions) => new PiRpcSession({ ...options, ...sessionOptions }),
     },
   ) {
+    const imports = createPiCredentialImports(options);
+    const updateCatalog = async (operation: Promise<void>): Promise<void> => {
+      await operation;
+      this.#inspectionCache.clear();
+      this.#inspectionInFlight.clear();
+    };
+    this.credentialImports = {
+      providers: imports.providers,
+      list: () => imports.list(),
+      listOthers: () => imports.listOthers?.() ?? Promise.resolve([]),
+      add: (name, credential) => updateCatalog(imports.add(name, credential)),
+      reimport: (name, credential) => updateCatalog(imports.reimport(name, credential)),
+      remove: (name) => updateCatalog(imports.remove(name)),
+    };
     this.#createTransport = dependencies.createTransport;
+    this.#environment = options.environment ?? process.env;
+    this.#importIndex = new PiSessionImportIndex({ ...process.env, ...options.environment });
+    this.usageStatistics = createPiUsageStatistics({ ...process.env, ...options.environment });
     this.#closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
     this.#toolOutputLimit = options.toolOutputLimit ?? DEFAULT_TOOL_OUTPUT_LIMIT;
+  }
+
+  /** Pi itself holds no Account; this reports configured Provider balances. */
+  async inspectAccounts() {
+    if (this.#closePromise) return [];
+    return fetchPiAccounts({ environment: this.#environment });
+  }
+
+  async inspectAccount() {
+    const accounts = await this.inspectAccounts();
+    return accounts[0] ?? null;
   }
 
   async inspect(input: InspectHarnessInput = {}): Promise<HarnessInspection> {
@@ -1887,16 +2374,22 @@ export class PiAdapter implements HarnessAdapter {
         },
       };
     }
-    const cwd = input.cwd ?? process.cwd();
+    const cwd = resolvePiInspectCwd(input.cwd);
     const inFlight = this.#inspectionInFlight.get(cwd);
-    if (inFlight) return inFlight;
-    if (!input.refresh) {
-      const cached = this.#inspectionCache.get(cwd);
-      if (cached) return cached;
+    if (input.refresh) {
+      this.#inspectionCache.clear();
+      this.#inspectionInFlight.clear();
+      if (inFlight) this.#inspectionInFlight.set(cwd, inFlight);
     }
+    if (inFlight) return inFlight;
+    const cached = this.#inspectionCache.get(cwd);
+    if (cached) return cached;
 
     const inspection = this.#inspectCwd(cwd).then((result) => {
-      if (result.status === "ready") this.#inspectionCache.set(cwd, result);
+      if (result.status === "ready" && this.#inspectionInFlight.get(cwd) === inspection) {
+        this.#inspectionCache.set(cwd, result);
+        this.#thinkingSelectionSupported = result.capabilities.configuration.selectThinkingOption;
+      }
       return result;
     });
     this.#inspectionInFlight.set(cwd, inspection);
@@ -1919,12 +2412,13 @@ export class PiAdapter implements HarnessAdapter {
       const models = await transport.getAvailableModels();
       stage = "capabilities";
       const thinkingLevels = await transport.getAvailableThinkingLevels();
-      this.#thinkingSelectionSupported = thinkingLevels !== null;
       const catalog = normalizePiModelCatalog(
         models,
         nativeModelFromState(transport.state),
         thinkingLevels,
         transport.state.thinkingLevel,
+        transport.state.modelReasoning ?? null,
+        await transport.supportsFastMode?.(),
       );
       await transport.close();
       return {
@@ -1939,6 +2433,7 @@ export class PiAdapter implements HarnessAdapter {
           },
           history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: true },
           autonomousTurns: { observe: true },
+          subagents: { observe: true, readTranscript: true },
         },
       };
     } catch (error) {
@@ -1986,10 +2481,30 @@ export class PiAdapter implements HarnessAdapter {
         };
       }
       if (input.model) {
-        try {
-          decodePiModelRef(input.model);
-        } catch (error) {
-          return { ok: false, error: normalizedError(error, "invalidRequest") };
+        const parsed = harnessModelRefSchema.safeParse(input.model);
+        if (!parsed.success || parsed.data.serviceTier === "ultrafast") {
+          return {
+            ok: false,
+            error: { code: "invalidRequest", message: "Invalid Pi Model Ref", retryable: false },
+          };
+        }
+        if (parsed.data.serviceTier === "priority") {
+          const inspection = await this.inspect({ cwd: input.cwd });
+          if (
+            inspection.status !== "ready" ||
+            !inspection.catalog.models.some(({ fastModel }) =>
+              sameHarnessModelRef(fastModel, parsed.data),
+            )
+          ) {
+            return {
+              ok: false,
+              error: {
+                code: "unsupported",
+                message: "Fast is unavailable for this Pi Model",
+                retryable: false,
+              },
+            };
+          }
         }
       }
       const thinkingOptionId = input.thinkingOptionId
@@ -2046,8 +2561,14 @@ export class PiAdapter implements HarnessAdapter {
           });
         }
       }
+      const emptySessionConfiguration =
+        input.kind === "resume"
+          ? await readPiEmptySessionConfiguration(sourceSessionFile)
+          : undefined;
       transport = this.#createTransport({
         cwd: input.cwd,
+        ...(input.environment ? { environment: input.environment } : {}),
+        ...(emptySessionConfiguration ? { emptySessionConfiguration } : {}),
         ...(input.kind === "resume"
           ? { sessionFile: sourceSessionFile }
           : { forkSessionFile: sourceSessionFile }),
@@ -2109,19 +2630,86 @@ export class PiAdapter implements HarnessAdapter {
         );
         if (!rolledBack.ok) {
           throw new PiAdapterFaultError({
-            code: "invalidState",
-            message: "Pi Native Session has no Turn to roll back",
+            code: rolledBack.reason === "unsupported" ? "unsupported" : "invalidState",
+            message:
+              rolledBack.reason === "unsupported"
+                ? "Pi cannot roll back a custom-triggered Turn at an exact native boundary"
+                : "Pi Native Session has no Turn to roll back",
             retryable: false,
           });
         }
+        if (rolledBack.unpersisted) {
+          const state = transport.state;
+          const history = await transport.getEntries();
+          // Pi defers writing an empty fork until its first Assistant message. Stop this writer
+          // before publishing native history, then resume so Pi observes the already flushed file.
+          await transport.close();
+          await persistEmptyPiSession({
+            state,
+            history,
+            sourceSessionFile,
+            sourceSessionId: sourceRef.nativeSessionId,
+            cwd: input.cwd,
+          });
+          if (!state.sessionFile) throw new Error("Pi empty fork has no Session file");
+          const configuration = await readPiEmptySessionConfiguration(state.sessionFile);
+          if (!configuration) throw new Error("Pi empty fork has no restorable configuration");
+          transport = this.#createTransport({
+            cwd: input.cwd,
+            ...(input.environment ? { environment: input.environment } : {}),
+            sessionFile: state.sessionFile,
+            emptySessionConfiguration: configuration,
+            onFault: (error) => session?.handleTransportFault(error),
+          });
+          await transport.start();
+          if (transport.state.sessionId !== state.sessionId) {
+            throw new Error("Pi empty fork resumed with a different identity");
+          }
+          const model = nativeModelFromState(state);
+          if (model && !samePiModel(nativeModelFromState(transport.state), model)) {
+            await transport.selectModel(model);
+          }
+          if (state.thinkingLevel && transport.state.thinkingLevel !== state.thinkingLevel) {
+            await transport.selectThinkingOption(state.thinkingLevel);
+          }
+          if (
+            !samePiModel(nativeModelFromState(transport.state), model) ||
+            transport.state.thinkingLevel !== state.thinkingLevel
+          ) {
+            throw new Error("Pi empty fork could not restore its configuration");
+          }
+          await transport.verifySessionCwd(input.cwd);
+        }
       }
 
+      const startedModels = await transport.getAvailableModels();
+      const current = nativeModelFromState(transport.state);
+      // Native history restores Model/Thinking; the stored Ref restores only Fast.
+      if (
+        input.kind === "resume" &&
+        input.model &&
+        current &&
+        sameHarnessModelRef(
+          input.model,
+          livePiModelIndex(startedModels, transport.state).ref({ ...current, fast: true }),
+        ) &&
+        (await isFastSupported(current, startedModels, transport))
+      ) {
+        if (!transport.selectFastMode) throw new Error("Pi Fast extension is unavailable");
+        await transport.selectFastMode(true);
+      }
       const startedThinkingLevels = await transport.getAvailableThinkingLevels();
       this.#thinkingSelectionSupported = startedThinkingLevels !== null;
       const initialUsage = await transport.getSessionUsage().catch(() => null);
+      const usageHistory = await transport
+        .getEntries()
+        .then(piUsageHistory)
+        .catch(() => ({ requests: [], complete: false }));
       session = this.#trackSession(input.cwd, {
+        usageHistory,
         ...(input.environment ? { environment: input.environment } : {}),
         startedTransport: transport,
+        startedModels,
         startedThinkingLevels,
         initialUsage,
         supportsThinkingSelection: startedThinkingLevels !== null,
@@ -2129,6 +2717,80 @@ export class PiAdapter implements HarnessAdapter {
       return { ok: true, value: session };
     } catch (error) {
       await transport?.close().catch(() => undefined);
+      return { ok: false, error: normalizedError(error, "nativeFailure") };
+    }
+  }
+
+  async readSnapshot(input: ReadThreadSnapshotInput): Promise<HarnessResult<HostThreadSnapshot>> {
+    if (this.#closePromise) {
+      return { ok: false, error: invalidState("Pi Adapter is closed") };
+    }
+    const parsedRef = nativeSessionRefSchema.safeParse(input.nativeRef);
+    if (!parsedRef.success || parsedRef.data.harnessId !== this.harnessId) {
+      return {
+        ok: false,
+        error: {
+          code: "invalidRequest",
+          message: "Pi Native Session reference is invalid",
+          retryable: false,
+        },
+      };
+    }
+    const sourceRef = parsedRef.data as NativeSessionRef;
+    if (
+      !isRecord(sourceRef.locator) ||
+      typeof sourceRef.locator.sessionFile !== "string" ||
+      sourceRef.locator.sessionFile.length === 0
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "unsupported",
+          message: "Pi Native Session Ref has no resumable Session file",
+          retryable: false,
+        },
+      };
+    }
+    try {
+      const sessionFile = sourceRef.locator.sessionFile;
+      const header = await readPiSessionHeader(sessionFile);
+      if (header.id !== sourceRef.nativeSessionId) {
+        throw new PiAdapterFaultError({
+          code: "sessionNotFound",
+          message: "Pi Session header identity does not match the persisted Native Session Ref",
+          retryable: false,
+        });
+      }
+      const history = await readPiSessionHistory(sessionFile);
+      const subagents = new PiSubagents(() => undefined);
+      await restorePiSubagents(
+        history,
+        new Set([sourceRef.nativeSessionId, sessionFile]),
+        subagents,
+      );
+      return {
+        ok: true,
+        value: mapPiSnapshot(
+          history,
+          {
+            sessionId: sourceRef.nativeSessionId,
+            model: null,
+            cwd: input.cwd,
+          },
+          subagents,
+        ),
+      };
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") {
+        return {
+          ok: false,
+          error: {
+            code: "sessionNotFound",
+            message: errorMessage(error),
+            retryable: false,
+          },
+        };
+      }
       return { ok: false, error: normalizedError(error, "nativeFailure") };
     }
   }
@@ -2141,8 +2803,10 @@ export class PiAdapter implements HarnessAdapter {
       thinkingOptionId?: HarnessThinkingOptionId;
       supportsThinkingSelection: boolean;
       startedTransport?: PiTurnTransport;
+      startedModels?: readonly PiNativeModel[];
       startedThinkingLevels?: HarnessThinkingOptionId[] | null;
       initialUsage?: HostUsage | null;
+      usageHistory?: { requests: HostUsageRequest[]; complete: boolean };
     },
   ): PiHarnessSession {
     const environment = options.environment;
@@ -2162,10 +2826,12 @@ export class PiAdapter implements HarnessAdapter {
         toolOutputLimit: this.#toolOutputLimit,
         supportsThinkingSelection: options.supportsThinkingSelection,
         ...(options.startedTransport ? { startedTransport: options.startedTransport } : {}),
+        ...(options.startedModels ? { startedModels: options.startedModels } : {}),
         ...(options.startedThinkingLevels !== undefined
           ? { startedThinkingLevels: options.startedThinkingLevels }
           : {}),
         ...(options.initialUsage !== undefined ? { initialUsage: options.initialUsage } : {}),
+        ...(options.usageHistory ? { usageHistory: options.usageHistory } : {}),
       },
     );
     this.#sessions.add(session);
@@ -2175,6 +2841,7 @@ export class PiAdapter implements HarnessAdapter {
   close(): Promise<void> {
     if (!this.#closePromise) {
       this.#closePromise = Promise.all([
+        this.#importScope.close(),
         ...[...this.#inspections].map((transport) => transport.close()),
         ...[...this.#sessions].map((session) => session.close()),
       ]).then(() => undefined);

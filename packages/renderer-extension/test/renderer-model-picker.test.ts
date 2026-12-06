@@ -1,21 +1,30 @@
+// @vitest-environment jsdom
 import {
   harnessModelCatalogSchema,
   harnessModelRefSchema,
   harnessThinkingOptionIdSchema,
 } from "@codexhost/shared-contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   rendererModelPickerMainMenuPlacement,
   rendererModelPickerModelMenuPlacement,
   rendererModelPickerStandaloneModelMenuPlacement,
+  rendererModelSelectionNoticePlacement,
 } from "../src/renderer-model-picker-positioning.js";
 
 import {
+  canRetryRendererModelCatalog,
   isRendererModelPickerDisabled,
+  mountRendererModelPicker,
+  renderRendererModelPicker,
   rendererModelPickerPresentation,
+  rendererModelSelectionFailed,
+  rendererModelSelectionNoticeContent,
   shouldCloseRendererModelPicker,
+  shouldOpenRendererModelSelectionNotice,
   syncRendererLabelText,
+  type RendererModelControlView,
 } from "../src/renderer-model-picker.js";
 
 const model = harnessModelRefSchema.parse({ id: "pi-model-v1.synthetic" });
@@ -39,31 +48,159 @@ function catalog(levels: readonly string[]) {
   });
 }
 
-function claudeCatalog(
-  options: readonly { id: string; label: string }[],
-  defaultThinkingOptionId?: string,
-) {
-  const thinkingOptions = options.map((option) => ({
-    id: harnessThinkingOptionIdSchema.parse(option.id),
-    label: option.label,
-  }));
-  return harnessModelCatalogSchema.parse({
-    models: [
-      {
-        ref: model,
-        label: "provider / model",
-        supportedThinkingOptionIds: thinkingOptions.map(({ id }) => id),
-      },
-    ],
-    defaultModel: model,
-    thinkingOptions,
-    ...((defaultThinkingOptionId ?? thinkingOptions[0]?.id)
-      ? { defaultThinkingOptionId: defaultThinkingOptionId ?? thinkingOptions[0]?.id }
-      : {}),
+describe("Renderer Model picker refresh", () => {
+  it.each([false, true])(
+    "keeps the localized refresh icon visible and the menu open (search=%s)",
+    (search) => {
+      const initial = catalog([]);
+      const extraModels = Array.from({ length: search ? 4 : 0 }, (_, index) => ({
+        ref: harnessModelRefSchema.parse({ id: `other-${index}` }),
+        label: `Other ${index}`,
+      }));
+      const view: RendererModelControlView = {
+        status: "ready",
+        catalog: { ...initial, models: [...initial.models, ...extraModels] },
+        selected: model,
+      };
+      const onRefresh = vi.fn(() =>
+        renderRendererModelPicker(control, { ...view, refreshing: true }, true, "pi", "zh-CN"),
+      );
+      const control = mountRendererModelPicker("refresh", vi.fn(), vi.fn(), onRefresh);
+      // Model top-layer state explicitly; jsdom otherwise keeps the mocked popover unfocusable.
+      control.modelMenu.removeAttribute("popover");
+      let open = false;
+      const matches = control.modelMenu.matches.bind(control.modelMenu);
+      control.modelMenu.matches = ((selector: string) =>
+        selector === ":popover-open"
+          ? open
+          : matches(selector)) as typeof control.modelMenu.matches;
+      control.modelMenu.showPopover = () => {
+        open = true;
+      };
+      control.modelMenu.hidePopover = () => {
+        open = false;
+      };
+      try {
+        renderRendererModelPicker(control, view, true, "pi", "zh-CN");
+        control.trigger.click();
+        expect(open).toBe(true);
+        expect(control.searchInput.hidden).toBe(!search);
+        expect(control.modelMenu.textContent).toContain("模型");
+        const button = control.modelMenu.querySelector<HTMLButtonElement>(
+          'button[aria-label="刷新模型列表"]',
+        );
+        expect(button?.title).toBe("刷新模型列表");
+        expect(button?.querySelector("svg")).not.toBeNull();
+        if (search) {
+          control.searchInput.focus();
+          expect(document.activeElement).toBe(control.searchInput);
+        }
+        button?.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        button?.focus();
+        expect(document.activeElement).toBe(button);
+        button?.click();
+        button?.click();
+        expect(open).toBe(true);
+        expect(onRefresh).toHaveBeenCalledOnce();
+        expect(button?.getAttribute("aria-disabled")).toBe("true");
+        expect(button?.hasAttribute("data-refreshing")).toBe(true);
+        const next = catalog(["high"]);
+        renderRendererModelPicker(
+          control,
+          {
+            ...view,
+            catalog: { ...next, models: [...next.models, ...readyExtraModel()] },
+          },
+          true,
+          "pi",
+          "en",
+        );
+        expect(open).toBe(true);
+        expect(document.activeElement).toBe(button);
+        expect(button?.title).toBe("Refresh models");
+        expect(button?.hasAttribute("data-refreshing")).toBe(false);
+        expect(control.modelMenu.textContent).toContain("New model");
+        expect(control.menu.textContent).toContain("High");
+      } finally {
+        control.dispose();
+      }
+    },
+  );
+
+  it("retries a failed first catalog load from the trigger", () => {
+    const onRefresh = vi.fn();
+    const control = mountRendererModelPicker("retry", vi.fn(), vi.fn(), onRefresh);
+    const failed: RendererModelControlView = { status: "error", error: "request timed out" };
+    try {
+      expect(canRetryRendererModelCatalog(failed)).toBe(true);
+      expect(canRetryRendererModelCatalog({ ...failed, refreshing: true })).toBe(false);
+      expect(
+        canRetryRendererModelCatalog({ ...failed, catalog: catalog([]), selected: model }),
+      ).toBe(false);
+      renderRendererModelPicker(control, failed, true, "antigravity");
+      expect(control.trigger.disabled).toBe(false);
+      expect(control.trigger.title).toBe("request timed out\nRefresh models");
+      expect(control.modelButton.disabled).toBe(true);
+      control.trigger.click();
+      expect(onRefresh).toHaveBeenCalledOnce();
+      expect(control.menu.matches(":popover-open")).toBe(false);
+
+      renderRendererModelPicker(control, { status: "loading" }, true, "antigravity");
+      expect(control.trigger.disabled).toBe(true);
+      expect(control.trigger.hasAttribute("data-codexhost-retry-models")).toBe(false);
+    } finally {
+      control.dispose();
+    }
   });
+
+  it("keeps a failed first catalog load disabled without a refresh callback", () => {
+    const control = mountRendererModelPicker("no-retry", vi.fn(), vi.fn());
+    try {
+      renderRendererModelPicker(control, { status: "error", error: "failed" }, true, "pi");
+      expect(control.trigger.disabled).toBe(true);
+    } finally {
+      control.dispose();
+    }
+  });
+
+  it("does not render the refresh action without a callback", () => {
+    const control = mountRendererModelPicker("read-only", vi.fn(), vi.fn());
+    try {
+      renderRendererModelPicker(
+        control,
+        { status: "ready", catalog: catalog([]), selected: model },
+        true,
+        "pi",
+      );
+      expect(control.modelMenu.firstElementChild?.textContent).toBe("Model");
+      expect(control.modelMenu.querySelector('button[aria-label="Refresh models"]')).toBeNull();
+    } finally {
+      control.dispose();
+    }
+  });
+});
+
+function readyExtraModel() {
+  return [{ ref: harnessModelRefSchema.parse({ id: "new-model" }), label: "New model" }];
 }
 
 describe("Renderer combined Model and Thinking picker presentation", () => {
+  it("uses the same label and Thinking options for a Fast selection", () => {
+    const fast = harnessModelRefSchema.parse({ id: "priority" });
+    const normal = catalog(["off", "high"]);
+    const withFast = harnessModelCatalogSchema.parse({
+      ...normal,
+      models: normal.models.map((entry) => ({ ...entry, fastModel: fast })),
+    });
+    expect(
+      rendererModelPickerPresentation({
+        status: "ready",
+        catalog: withFast,
+        selected: fast,
+        selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
+      }),
+    ).toMatchObject({ modelLabel: "provider / model", thinkingLabel: "High" });
+  });
   it("anchors the main menu's right edge to the model trigger", () => {
     expect(
       rendererModelPickerMainMenuPlacement(
@@ -131,7 +268,7 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
     expect(writes).toBe(1);
   });
 
-  it("projects DeepSeek-style (off/low/high) onto 低/高 plus the off row", () => {
+  it("shows only Adapter-reported Thinking options and the confirmed label", () => {
     const view = rendererModelPickerPresentation({
       status: "ready",
       catalog: catalog(["off", "low", "high"]),
@@ -141,29 +278,20 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
 
     expect(view).toEqual({
       modelLabel: "provider / model",
-      thinkingLabel: "高",
-      strengthTiers: [
-        {
-          tier: expect.objectContaining({ key: "low", label: "低" }),
-          option: { id: "low", label: "Low" },
-        },
-        {
-          tier: expect.objectContaining({ key: "high", label: "高" }),
-          option: { id: "high", label: "High" },
-        },
+      thinkingLabel: "High",
+      thinkingOptions: [
+        { id: "off", label: "Off" },
+        { id: "low", label: "Low" },
+        { id: "high", label: "High" },
       ],
-      otherOptions: [{ id: "off", label: "Off" }],
-      defaultCaption: "默认 · Off",
-      isUsingDefault: false,
       showThinkingSection: true,
       thinkingSelectionEnabled: true,
     });
-    expect(view.strengthTiers.map(({ tier }) => tier.key)).toEqual(["low", "high"]);
-    expect(view.strengthTiers.map(({ tier }) => tier.key)).not.toContain("xhigh");
-    expect(view.strengthTiers.map(({ tier }) => tier.key)).not.toContain("max");
+    expect(view.thinkingOptions.map(({ id }) => id)).not.toContain("xhigh");
+    expect(view.thinkingOptions.map(({ id }) => id)).not.toContain("max");
   });
 
-  it("shows Claude runtime-resolved Model display without exposing Thinking controls", () => {
+  it("shows a runtime-resolved Model label after the selected Model", () => {
     const claudeModel = harnessModelRefSchema.parse({ id: "claude-model-v1.c29ubmV0" });
     const claudeCatalog = harnessModelCatalogSchema.parse({
       models: [
@@ -191,88 +319,46 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
     ).toEqual({
       modelLabel: "Family alias",
       resolvedModelLabel: "runtime-custom",
-      strengthTiers: [],
-      otherOptions: [],
-      isUsingDefault: true,
+      thinkingOptions: [],
       showThinkingSection: false,
       thinkingSelectionEnabled: false,
     });
   });
 
-  it("projects Claude-style (off/auto/high) with the default row selected", () => {
+  it("shows Claude Thinking options through the shared picker when selection is enabled", () => {
+    const claudeModel = harnessModelRefSchema.parse({ id: "claude-model-v1.c29ubmV0" });
+    const claudeCatalog = harnessModelCatalogSchema.parse({
+      models: [
+        {
+          ref: claudeModel,
+          label: "Family alias",
+          supportedThinkingOptionIds: ["off", "auto", "high"],
+        },
+      ],
+      defaultModel: claudeModel,
+      thinkingOptions: [
+        { id: "off", label: "Off" },
+        { id: "auto", label: "Auto" },
+        { id: "high", label: "High" },
+      ],
+      defaultThinkingOptionId: "auto",
+    });
+
     expect(
       rendererModelPickerPresentation({
         status: "ready",
-        catalog: claudeCatalog(
-          [
-            { id: "off", label: "Off" },
-            { id: "auto", label: "Auto" },
-            { id: "high", label: "High" },
-          ],
-          "auto",
-        ),
-        selected: model,
+        catalog: claudeCatalog,
+        selected: claudeModel,
         selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("auto"),
         thinkingSelectionSupported: true,
       }),
     ).toMatchObject({
-      thinkingLabel: "默认",
-      strengthTiers: [
-        {
-          tier: expect.objectContaining({ key: "high", label: "高" }),
-          option: { id: "high", label: "High" },
-        },
-      ],
-      otherOptions: [
+      thinkingLabel: "Auto",
+      thinkingOptions: [
         { id: "off", label: "Off" },
         { id: "auto", label: "Auto" },
+        { id: "high", label: "High" },
       ],
-      defaultCaption: "默认 · Auto",
-      isUsingDefault: true,
-      showThinkingSection: true,
-      thinkingSelectionEnabled: true,
-    });
-  });
-
-  it("projects a full Claude-style seven-option list onto all five tiers", () => {
-    expect(
-      rendererModelPickerPresentation({
-        status: "ready",
-        catalog: claudeCatalog([
-          { id: "off", label: "Off" },
-          { id: "auto", label: "Auto" },
-          { id: "low", label: "Low" },
-          { id: "medium", label: "Medium" },
-          { id: "high", label: "High" },
-          { id: "xhigh", label: "Extra High" },
-          { id: "max", label: "Maximum" },
-        ]),
-        selected: model,
-        selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("max"),
-        thinkingSelectionSupported: true,
-      }),
-    ).toEqual({
-      modelLabel: "provider / model",
-      thinkingLabel: "最高",
-      strengthTiers: [
-        { tier: expect.objectContaining({ key: "low" }), option: { id: "low", label: "Low" } },
-        {
-          tier: expect.objectContaining({ key: "medium" }),
-          option: { id: "medium", label: "Medium" },
-        },
-        { tier: expect.objectContaining({ key: "high" }), option: { id: "high", label: "High" } },
-        {
-          tier: expect.objectContaining({ key: "xhigh" }),
-          option: { id: "xhigh", label: "Extra High" },
-        },
-        { tier: expect.objectContaining({ key: "max" }), option: { id: "max", label: "Maximum" } },
-      ],
-      otherOptions: [
-        { id: "off", label: "Off" },
-        { id: "auto", label: "Auto" },
-      ],
-      defaultCaption: "默认 · Off",
-      isUsingDefault: false,
       showThinkingSection: true,
       thinkingSelectionEnabled: true,
     });
@@ -298,9 +384,7 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
       }),
     ).toEqual({
       modelLabel: "provider / model",
-      strengthTiers: [],
-      otherOptions: [],
-      isUsingDefault: true,
+      thinkingOptions: [],
       showThinkingSection: false,
       thinkingSelectionEnabled: false,
     });
@@ -316,15 +400,13 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
       }),
     ).toEqual({
       modelLabel: "provider / model",
-      strengthTiers: [],
-      otherOptions: [{ id: "off", label: "Off" }],
-      isUsingDefault: true,
+      thinkingOptions: [{ id: "off", label: "Off" }],
       showThinkingSection: false,
       thinkingSelectionEnabled: false,
     });
   });
 
-  it("shows one non-off Thinking option as read-only with the default row", () => {
+  it("shows one non-off Thinking option as read-only", () => {
     expect(
       rendererModelPickerPresentation({
         status: "ready",
@@ -333,69 +415,10 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
         selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("minimal"),
       }),
     ).toMatchObject({
-      thinkingLabel: "默认",
-      defaultCaption: "默认 · Minimal",
-      isUsingDefault: true,
+      thinkingLabel: "Minimal",
       showThinkingSection: true,
       thinkingSelectionEnabled: false,
     });
-  });
-
-  it("pushes OpenCode model variants entirely into the more-options group", () => {
-    const openCodeModel = harnessModelRefSchema.parse({ id: "oc-model-v1.synthetic" });
-    const openCodeCatalog = harnessModelCatalogSchema.parse({
-      models: [
-        {
-          ref: openCodeModel,
-          label: "provider / oc-model",
-          supportedThinkingOptionIds: [
-            "ocv.default",
-            "b3BlbmNvZGUvY29kZS1tb2RlbHMvaGFja2VyL2dwdC01LjYtc29s",
-          ],
-        },
-      ],
-      defaultModel: openCodeModel,
-      thinkingOptions: [
-        { id: "ocv.default", label: "ocv.default" },
-        { id: "b3BlbmNvZGUvY29kZS1tb2RlbHMvaGFja2VyL2dwdC01LjYtc29s", label: "gpt-5.6-sol" },
-      ],
-      defaultThinkingOptionId: "ocv.default",
-    });
-
-    expect(
-      rendererModelPickerPresentation({
-        status: "ready",
-        catalog: openCodeCatalog,
-        selected: openCodeModel,
-        selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("ocv.default"),
-        thinkingSelectionSupported: true,
-      }),
-    ).toEqual({
-      modelLabel: "provider / oc-model",
-      thinkingLabel: "默认",
-      strengthTiers: [],
-      otherOptions: [
-        { id: "ocv.default", label: "ocv.default" },
-        { id: "b3BlbmNvZGUvY29kZS1tb2RlbHMvaGFja2VyL2dwdC01LjYtc29s", label: "gpt-5.6-sol" },
-      ],
-      defaultCaption: "默认 · ocv.default",
-      isUsingDefault: true,
-      showThinkingSection: true,
-      thinkingSelectionEnabled: true,
-    });
-  });
-
-  it("surfaces a linkage hint when the previous tier is unavailable", () => {
-    const view = rendererModelPickerPresentation({
-      status: "ready",
-      catalog: catalog(["off", "low", "high"]),
-      selected: model,
-      selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("low"),
-      thinkingSelectionSupported: true,
-      linkageHint: "Low 在此模型不可用，已使用默认",
-    });
-
-    expect(view.linkageHint).toBe("Low 在此模型不可用，已使用默认");
   });
 
   it("disables the combined control for loading and selection, but permits retry", () => {
@@ -427,9 +450,7 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
       expect(isRendererModelPickerDisabled({ status })).toBe(true);
       expect(rendererModelPickerPresentation({ status })).toEqual({
         modelLabel: "Loading models...",
-        strengthTiers: [],
-        otherOptions: [],
-        isUsingDefault: true,
+        thinkingOptions: [],
         showThinkingSection: false,
         thinkingSelectionEnabled: false,
       });
@@ -442,11 +463,112 @@ describe("Renderer combined Model and Thinking picker presentation", () => {
       }),
     ).toEqual({
       modelLabel: "provider / model",
-      strengthTiers: [],
-      otherOptions: [],
-      isUsingDefault: true,
+      thinkingOptions: [],
       showThinkingSection: false,
       thinkingSelectionEnabled: false,
     });
+  });
+});
+
+describe("Renderer Model selection rejection notice", () => {
+  const ultracodeRejection =
+    "Claude Code reports Ultracode is unavailable for the selected Model; choose another Model or Thinking option";
+  const rejectedCatalog = catalog(["high", "ultracode"]);
+  const rejected: RendererModelControlView = {
+    status: "error",
+    catalog: rejectedCatalog,
+    selected: model,
+    selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
+    error: ultracodeRejection,
+    selectionRejected: "model",
+    selectionErrorId: 3,
+  };
+
+  it("marks only rejected user selections, not catalog or inspection failures", () => {
+    expect(rendererModelSelectionFailed(rejected)).toBe(true);
+    expect(rendererModelSelectionFailed({ ...rejected, selectionRejected: "thinking" })).toBe(true);
+    const catalogFailure: RendererModelControlView = {
+      status: "error",
+      catalog: rejectedCatalog,
+      selected: model,
+      error: "Existing Thread Model is absent from the current Catalog",
+    };
+    expect(rendererModelSelectionFailed(catalogFailure)).toBe(false);
+    expect(rendererModelSelectionFailed({ status: "error", error: "inspection failed" })).toBe(
+      false,
+    );
+    // A later selection or reload replaces the view, which clears the trigger mark.
+    expect(rendererModelSelectionFailed({ ...rejected, status: "selecting" })).toBe(false);
+    expect(rendererModelSelectionFailed({ ...rejected, status: "ready" })).toBe(false);
+    expect(rendererModelSelectionFailed({ ...rejected, error: "" })).toBe(false);
+  });
+
+  it("opens the notice once per rejection id, so re-renders never replay it", () => {
+    expect(shouldOpenRendererModelSelectionNotice(rejected, 0)).toBe(true);
+    expect(shouldOpenRendererModelSelectionNotice(rejected, 2)).toBe(true);
+    expect(shouldOpenRendererModelSelectionNotice(rejected, 3)).toBe(false);
+    // A remounted Composer starts from the newest presented id and skips older ones.
+    expect(shouldOpenRendererModelSelectionNotice(rejected, 5)).toBe(false);
+    // Repeating the same rejected choice gets a new id and shows the notice again.
+    expect(shouldOpenRendererModelSelectionNotice({ ...rejected, selectionErrorId: 4 }, 3)).toBe(
+      true,
+    );
+    const withoutId: RendererModelControlView = { ...rejected };
+    delete withoutId.selectionErrorId;
+    expect(shouldOpenRendererModelSelectionNotice(withoutId, 0)).toBe(false);
+    expect(
+      shouldOpenRendererModelSelectionNotice(
+        {
+          status: "error",
+          catalog: rejectedCatalog,
+          error: "External configuration control is unavailable",
+          selectionErrorId: 9,
+        },
+        0,
+      ),
+    ).toBe(false);
+  });
+
+  it("titles the notice by the rejected choice and keeps the Host message", () => {
+    expect(rendererModelSelectionNoticeContent(rejected)).toEqual({
+      heading: "Couldn't switch Model",
+      message: ultracodeRejection,
+    });
+    expect(rendererModelSelectionNoticeContent(rejected, "zh-CN")).toEqual({
+      heading: "无法切换模型",
+      message: ultracodeRejection,
+    });
+    expect(
+      rendererModelSelectionNoticeContent({ ...rejected, selectionRejected: "thinking" }, "en"),
+    ).toEqual({ heading: "Couldn't switch Thinking option", message: ultracodeRejection });
+    expect(
+      rendererModelSelectionNoticeContent({ ...rejected, selectionRejected: "thinking" }, "zh-CN")
+        .heading,
+    ).toBe("无法切换思考选项");
+  });
+
+  it("places the notice just above the Model trigger with right edges aligned", () => {
+    expect(
+      rendererModelSelectionNoticePlacement(
+        { left: 700, right: 900, top: 820 },
+        { width: 1200, height: 900 },
+      ),
+    ).toEqual({ right: 300, bottom: 88, maxWidth: 320, maxHeight: 804 });
+  });
+
+  it("keeps the notice inside a narrow viewport whatever its text width", () => {
+    const placement = rendererModelSelectionNoticePlacement(
+      { left: 0, right: 50, top: 820 },
+      { width: 240, height: 900 },
+    );
+    expect(placement).toEqual({ right: 8, bottom: 88, maxWidth: 224, maxHeight: 804 });
+    // Widest possible notice still starts at the left collision padding.
+    expect(240 - placement.right - placement.maxWidth).toBe(8);
+    expect(
+      rendererModelSelectionNoticePlacement(
+        { left: 1150, right: 1199, top: 820 },
+        { width: 1200, height: 900 },
+      ).right,
+    ).toBe(8);
   });
 });

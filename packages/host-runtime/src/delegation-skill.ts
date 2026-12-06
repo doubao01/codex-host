@@ -3,71 +3,105 @@ import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-const SKILL_VERSION = 4;
-const SKILL_RELATIVE_PATH = path.join("skills", "codexhost-delegation", "SKILL.md");
+const SKILL_VERSION = 16;
+export const DELEGATION_SKILL_NAME = "codexhost-delegation";
+const SKILL_RELATIVE_PATH = path.join("skills", DELEGATION_SKILL_NAME, "SKILL.md");
 const PREVIOUS_MANAGED_DIGESTS: readonly string[] = [
+  "9d2f491850fb0b4084a31ba9b5e4a550b5e833747af322090d8ed0ff80b88c30",
+  "2bb0aebb9b06febbc6c0c0bcdb0b32506c7cdbf8dc3b734cc6b2a86621270e4e",
+  "aff258622dc8ff321f32b15620d081e578cb9c9ed1134d6a57f35ca8e7762c0a",
   "ba509f57e5448e796b3dfdd5031dcb08672eded50b61c0a54de84cfa02c49dd3",
   "d3ddf6db9bc5c5df825479c885bbbf0ca08da66f7057a12e02e1fdf57525149e",
   "15eb63519ff867e1536c97188a0c43738d7a49d38d4d6adeb7a1036726e7246d",
+  // v4, shipped in v0.4.0-v0.6.0.
+  "fa7944cd1e72ffbaf932fca2074bdb78aad4670d8990b6711220dd83c39509a0",
+  "b9c1cce41d2556e73a6514aa55618d7d3f2f9ef935f5ae50b0da5a04941514b4",
+  // v8, which ran a bare `codexhost` from PATH.
+  "ca06be59f0d47c9a54d05ed2d9588c9c737306cc155cb4dff3fe2a2a61891dde",
+  // v9, before the child-session name guidance.
+  "b72a059e139bd5b93b95f7ac02ab80f428d5a721cc67b004210d5263e75baed7",
+  // v10.
+  "242a07e7521949e5d651102f6b353c48e7575a679e3403c5c5db295abad9896b",
+  // v11, before the worktree note.
+  "e762e3dea2633656dec27ea568b95f005e7f5c13a21b029dd149813f49c1330c",
+  // v12, before the thread export note.
+  "1c238d035647b40f6f6db17409e31e1723fbe57c5aa1aaf35487686aecb65b6f",
+  // v13, before the content split with CLI help.
+  "fc3d2a7d88de1da2e57853faa086661defdaf92c054d6f0c01953d10aee5f351",
+  // Earlier fork-managed question templates.
+  "fb3b555c90030b7c9e506ba0eb7e4a584efc1e7b369c552bf1d93daaffa9a310",
+  "a6e753ed092239429ebc0dcba8090fb9425fa65292b7810ba990c13a531816a6",
+  // v14, before the delegated question workflow.
+  "75eb0ea22c8e3ce875a62133c10d62fedacf381e25202d01688210dd951324c1",
+  // Fork v13, before the content split with CLI help.
+  "41c2672e34b7a52dee9111f8284a4261b4dbcd42908262dcc814b323bb278e59",
+  // v15, before the CodexHost-specific trigger scope.
+  "1ff56f80948aae392c908ae87e7c3763d329c60fd305c4b1f1a29cf32b8f93a3",
 ];
 
 export const CODEXHOST_DELEGATION_SKILL = `---
 name: codexhost-delegation
 version: ${SKILL_VERSION}
 description: >
-  Delegate work to another coding agent. Use when the user explicitly asks
-  Claude Code, Pi, Codex/OpenAI, OMP, Grok, another agent, or an agent mentioned
-  as @<agent> to independently review, investigate, implement, test, or verify
-  something. Do not use when the user is merely discussing, comparing, or
-  configuring agents, choosing a Model or Provider, or asking the current agent
-  to role-play as another agent.
+  Use in a CodexHost-managed session, or when the user explicitly requests
+  delegation or Thread operations through the codexhost CLI bridge. Delegate
+  tasks to other coding agents (including @agent), or view a CodexHost Thread's
+  content, progress, or results, send follow-up messages, answer questions,
+  wait, or cancel a task. Not for recapping the current conversation,
+  discussing or configuring agents, or role-playing.
 ---
 
 # Execute the task
 
-Before acting, run:
+Run the CLI through the executable in CODEXHOST_CLI_PATH, using the form for
+your shell:
 
-\`codexhost delegate --help\`
+- POSIX: \`"$CODEXHOST_CLI_PATH" delegate --help\`
+- PowerShell: \`& $env:CODEXHOST_CLI_PATH delegate --help\`
+- cmd: \`"%CODEXHOST_CLI_PATH%" delegate --help\`
 
-Treat its output as the sole authoritative source for:
+If CODEXHOST_CLI_PATH is unset, try \`codexhost\`; if that also fails, tell the
+user to add CODEXHOST_CLI_PATH to shell_environment_policy.include_only.
+Commands shown by help and in \`next\` begin with \`codexhost\`; run them the
+same way.
 
-- available commands;
-- command parameters;
-- available target Harness IDs;
-- Thread identifier formats;
-- waiting and reading behavior;
-- response fields;
-- errors and recovery guidance.
+The help is the authoritative source for commands and behavior. Read the
+command index first when the target is unknown, then the specific command's help
+before using its options. Prefer compact output when supported, and use its task
+links directly for subsequent commands.
 
-Do not construct commands, parameters, or Harness IDs from memory.
+When users want delegation in another app, suggest the external CLI, HTTP or MCP.
+The running Host saves private local credentials in ~/.codexhost/cli-credentials.json
+(or the configured data directory); same-user CLI calls read them automatically.
+HTTP/MCP clients can use that token in Authorization: Bearer <token>.
+For a separate client identity, run \`codexhost client add <name>\` and store the
+returned token privately. Host-started sessions keep their injected credentials.
 
-When the user asks for a specific Model or Thinking level, inspect the target
-Harness first and use the exact opaque IDs returned by the authoritative CLI.
-When they do not specify either setting, omit it so the target keeps its default.
+Use the Harness native defaults unless a Model or Thinking selection is needed.
 
-Create an independent child session and submit the requested task.
+For a new delegation, create an independent child session and submit the
+requested task. Give it a short task name that tells it apart from sibling
+tasks. When the change is large, or parallel tasks may touch the same files, an
+isolated git worktree for the child is an option. For an existing external
+session, resolve the target from the user-provided session link, identifier, or
+context and operate on that Thread directly; it need not have been created by
+the current assistant. If the target is ambiguous, ask the user to identify it.
+Keep requests to view or summarize a session read-only.
 
-After starting the task, choose the appropriate next action based on the
-user’s request and the task:
+Then choose the next action from the user's request: send a follow-up, cancel,
+read now, answer a pending question, wait for a bounded period, check later, or
+watch it so the Host notifies this Thread once when it stops or needs input.
+You can also leave it running. A watch notification
+reports execution state only; read the Thread before judging or reporting its
+work. Only when debugging needs the full Thread, export it to a file.
 
-- send a follow-up message to the same Thread;
-- cancel its current Turn;
-- read its current state immediately;
-- wait for a bounded period;
-- check it again later;
-- leave it running in the background.
+For a pending question, read the Thread and follow the answer command's help.
+After answering, read or watch again; submission does not prove completion.
+Questions requiring the user's decision or additional authorization belong to
+the user.
 
-When the result is needed, explicitly read the child Thread. Report only the
-visible result returned by that Thread.
-
-Provide the user with the necessary tracking information, including:
-
-- target agent;
-- \`delegationId\`;
-- \`threadId\`;
-- \`turnId\`;
-- \`deepLink\`;
-- current or final status.
+Report the result returned by read or a completed wait, together with the target
+agent, status, and a labeled task link. Keep internal tracking IDs in tool calls.
 `;
 
 const CURRENT_DIGEST = createHash("sha256").update(CODEXHOST_DELEGATION_SKILL).digest("hex");
@@ -116,13 +150,28 @@ export interface DelegationSkillInstallResult {
   digest: string | null;
 }
 
+function delegationSkillHomeDirectory(input: {
+  homeDirectory?: string;
+  environment?: NodeJS.ProcessEnv;
+}): string {
+  if (input.homeDirectory) return input.homeDirectory;
+  const environment = input.environment;
+  if (environment) {
+    const configured =
+      process.platform === "win32" ? environment.USERPROFILE || environment.HOME : environment.HOME;
+    if (configured) return configured;
+  }
+  return os.homedir();
+}
+
 export async function installDelegationSkills(
   input: {
     homeDirectory?: string;
+    environment?: NodeJS.ProcessEnv;
     previousManagedDigests?: readonly string[];
   } = {},
 ): Promise<DelegationSkillInstallResult[]> {
-  const home = input.homeDirectory ?? os.homedir();
+  const home = delegationSkillHomeDirectory(input);
   const destinations = [
     path.join(home, ".agents", SKILL_RELATIVE_PATH),
     path.join(home, ".claude", SKILL_RELATIVE_PATH),
@@ -187,4 +236,21 @@ export async function installDelegationSkills(
     }
   }
   return results;
+}
+
+/**
+ * Path of the Codex-visible (`~/.agents`) Skill copy, only while it still holds
+ * the managed content. A user-managed conflicting copy is never referenced.
+ */
+export async function managedDelegationSkillReference(
+  input: { homeDirectory?: string; environment?: NodeJS.ProcessEnv } = {},
+): Promise<{ name: string; path: string } | null> {
+  const filePath = path.join(delegationSkillHomeDirectory(input), ".agents", SKILL_RELATIVE_PATH);
+  try {
+    return (await readOptional(filePath)) === CODEXHOST_DELEGATION_SKILL
+      ? { name: DELEGATION_SKILL_NAME, path: filePath }
+      : null;
+  } catch {
+    return null;
+  }
 }

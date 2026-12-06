@@ -1,27 +1,61 @@
+import { sharedNativeBackend } from "./native-relay.js";
+import { RuntimeMaintenance } from "./runtime-maintenance.js";
 import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
 import path from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { UPDATE_RUNTIME_ENV } from "@codexhost/update-manager";
-import { isOpenAiWireFormat } from "@codexhost/shared-contracts";
 
-import {
-  createExternalHarnessAdapters,
-  prefetchAntigravityModelCatalog,
-  prefetchClaudeCodeModelCatalog,
-} from "./adapter-composition.js";
-import { AppServerHost, officialEnvironment, type ModelProviderHost } from "./app-server-host.js";
-import { defaultCodexConfigPath, syncCodexGatewayProvider } from "./codex-config-writer.js";
+import { AppServerHost, officialEnvironment } from "./app-server-host.js";
+import { prepareLocalCodex } from "./native-account-host.js";
+import { SingleNativeCodexAccount } from "./account/codex-account-control.js";
+import { OfficialRuntimeScope } from "./codex-runtime/official-runtime-scope.js";
+import { createOwnedUnixBackend } from "./codex-runtime/owned-official-backends.js";
 import { DelegationControlRegistry } from "./delegation-control-registry.js";
+import {
+  FileDelegationWatchStore,
+  defaultDelegationWatchDirectory,
+} from "./delegation-watch-store.js";
+import { installedHarnessPluginOptions } from "./installed-harness-plugins.js";
 import { startDelegationControlServer } from "./delegation-control-server.js";
+import {
+  ExternalClientRegistry,
+  codexhostDataDirectory,
+  defaultExternalClientsPath,
+} from "./external-clients.js";
+import { ClientEventLog, eventRetentionDays } from "./external-client-events.js";
+import { cliCredentialsPath } from "./cli-credentials.js";
+import { externalClientMcp } from "./external-client-mcp.js";
+import { externalClientEventStream, externalClientRouter } from "./external-client-routes.js";
+import { HostInventory } from "./host-inventory.js";
+import { FileThreadRefsStore } from "./thread-refs.js";
+import {
+  externalClientDescriptorPath,
+  externalClientPort,
+  startExternalClientServer,
+  type ExternalClientServer,
+} from "./external-client-server.js";
 import { installDelegationSkills } from "./delegation-skill.js";
 import type { DelegationControlRegistration } from "./delegation-types.js";
+import { readRemoteDelegationThread } from "./remote-delegation-read.js";
+import { createRemotePeerDelegationClient } from "./remote-peer-delegation.js";
+import { FilePeerStartIdempotencyStore } from "./peer-start-idempotency-store.js";
 import {
+  DELEGATION_CLI_NODE_PATH_ENV,
   DELEGATION_CLI_PATH_ENV,
   DELEGATION_RUNTIME_ENDPOINT_ENV,
   DELEGATION_RUNTIME_TOKEN_ENV,
 } from "./delegation-types.js";
 import { createProductionExternalThreadStore } from "./external-thread-repository.js";
+import { SharedThreadOwner } from "./shared-thread-owner.js";
+import { startClientChannelServer } from "./client-channel-server.js";
+import {
+  SharedThreadBridge,
+  connectSharedThreads,
+  sharedThreadSocketPath,
+} from "./shared-thread-bridge.js";
 import {
   createRemoteControlAppServerPlan,
   publishRemoteControlAppServerDescriptor,
@@ -29,29 +63,30 @@ import {
 import {
   createRemoteAppServerWebSocketListener,
   isRemoteUnixListenerInvocation,
-  officialLoopbackListenerArguments,
   officialListenerArgumentsForRemoteListener,
   prepareRemoteAppServerSocketDirectory,
   remoteAppServerSocketPath,
   remoteUnixListenerUrl,
 } from "./remote-app-server.js";
-import {
-  createLoopbackOfficialAppServerListener,
-  createRemoteOfficialAppServerListener,
-  remoteOfficialAppServerSocketPath,
-  type RemoteOfficialAppServerExit,
-} from "./remote-official-app-server.js";
-import { createRemoteOfficialAppServerConnection } from "./remote-official-connection.js";
+import { watchRemoteListenerSupervisor } from "./remote-listener-supervisor.js";
+import { remoteOfficialAppServerSocketPath } from "./remote-official-app-server.js";
+import { startConsoleControlServer } from "./console-control-server.js";
+import { consoleEntrypoint, createHostConsoleOpener } from "./console-opener.js";
+import { createHostDesktopShellOpener } from "./desktop-shell-opener.js";
+import { createHostWebOpener } from "./web-opener.js";
 import { createHostUpdateCoordinator, type HostUpdateCoordinator } from "./update-coordinator.js";
+import { HostReleaseAnnouncement } from "./release-announcement.js";
+import { HostProductTelemetry } from "./product-telemetry.js";
+import { ModelPriceCatalog, defaultModelPriceDirectory } from "./model-prices.js";
+import { UsageStatistics } from "./usage-statistics.js";
 import {
-  MODEL_GATEWAY_ENDPOINT_ENV,
-  MODEL_GATEWAY_TOKEN_ENV,
-  startModelGateway,
-} from "./model-gateway-server.js";
-import { createProductionModelProviderRegistry } from "./model-provider-registry.js";
+  runLocalDesktopBridge,
+  connectLocalSharedExternalHost,
+  sharedHostLauncherPath,
+  sharedHostDataDirectory,
+} from "./local-shared-host.js";
 
 const STOCK_CODEX_PATH_ENV = "CODEXHOST_STOCK_CODEX_PATH";
-const DEFAULT_AGENT_ENV = "CODEXHOST_DEFAULT_AGENT";
 export const MANAGED_REMOTE_APP_SERVER_PROCESS_TITLE = "codexhost remote app-server listener";
 
 export function createRemoteOfficialAppServerPlan(
@@ -69,12 +104,6 @@ export function createRemoteOfficialAppServerPlan(
   };
 }
 
-export function createRemoteControlOfficialAppServerPlan(arguments_: readonly string[]): {
-  listenerArguments: string[];
-} {
-  return { listenerArguments: officialLoopbackListenerArguments(arguments_) };
-}
-
 export function hasLauncherManagedUpdateRuntime(
   environment: NodeJS.ProcessEnv,
   hostRuntimePath?: string,
@@ -82,66 +111,170 @@ export function hasLauncherManagedUpdateRuntime(
   if (!environment[UPDATE_RUNTIME_ENV.launcherPid]) return false;
   const npmPackageRoot = environment[UPDATE_RUNTIME_ENV.npmPackageRoot];
   if (!npmPackageRoot || !hostRuntimePath) return true;
-  if (!path.isAbsolute(npmPackageRoot) || !path.isAbsolute(hostRuntimePath)) return false;
-  const runtimePackageRoot = path.dirname(path.dirname(path.normalize(hostRuntimePath)));
-  return path.relative(path.normalize(npmPackageRoot), runtimePackageRoot) === "";
+  const extendedPrefix = "\\\\?\\";
+  const windows =
+    process.platform === "win32" ||
+    npmPackageRoot.startsWith(extendedPrefix) ||
+    hostRuntimePath.startsWith(extendedPrefix);
+  const paths = windows ? path.win32 : path;
+  const packageRoot = windows ? ordinaryWindowsUpdatePath(npmPackageRoot) : npmPackageRoot;
+  const runtime = windows ? ordinaryWindowsUpdatePath(hostRuntimePath) : hostRuntimePath;
+  if (!paths.isAbsolute(packageRoot) || !paths.isAbsolute(runtime)) return false;
+  const runtimePackageRoot = paths.dirname(paths.dirname(paths.normalize(runtime)));
+  return paths.relative(packageRoot, runtimePackageRoot) === "";
+}
+
+function ordinaryWindowsUpdatePath(value: string): string {
+  return value.replace(/^\\\\\?\\UNC\\/iu, "\\\\").replace(/^\\\\\?\\(?=[a-z]:[\\/])/iu, "");
+}
+
+/**
+ * Only a packaged entry passes its own URL, so only it has distribution metadata
+ * for application updates. Runtime maintenance also works from a source launch,
+ * where the Launcher exports the path instead.
+ */
+export function resolveHostRuntimePaths(input: {
+  environment: NodeJS.ProcessEnv;
+  hostRuntimeUrl?: string;
+}): { packaged: string | undefined; maintenance: string | undefined } {
+  const packaged = input.hostRuntimeUrl ? fileURLToPath(input.hostRuntimeUrl) : undefined;
+  return {
+    packaged,
+    maintenance: packaged ?? input.environment.CODEXHOST_HOST_RUNTIME_PATH,
+  };
+}
+
+/** New SSH external Threads always require the independent owner, including source launches. */
+export function createRemoteSharedExternalBridge(
+  runtime: string | undefined,
+  environment: NodeJS.ProcessEnv,
+  stockCodex: string,
+): SharedThreadBridge {
+  return new SharedThreadBridge({
+    connect: async () => {
+      if (!runtime) throw new Error("Shared external Host runtime path is unavailable");
+      return connectLocalSharedExternalHost({
+        launcher: sharedHostLauncherPath(runtime, environment),
+        runtime,
+        stockCodex,
+        dataDirectory: sharedHostDataDirectory(environment),
+        ...(environment.CODEX_HOME ? { codexHome: environment.CODEX_HOME } : {}),
+      });
+    },
+    delegateCreates: true,
+    diagnose: (error) => process.stderr.write(`codexhost shared external Host: ${String(error)}\n`),
+  });
 }
 
 function requiredRuntimeConfiguration(environment: NodeJS.ProcessEnv): {
   stockCodexPath: string;
-  defaultAgent: "codex" | "pi";
 } {
   const stockCodexPath = environment[STOCK_CODEX_PATH_ENV];
   if (!stockCodexPath) throw new Error(`${STOCK_CODEX_PATH_ENV} is required`);
-  const defaultAgent = environment[DEFAULT_AGENT_ENV];
-  if (defaultAgent !== "codex" && defaultAgent !== "pi") {
-    throw new Error(`${DEFAULT_AGENT_ENV} must be 'codex' or 'pi'`);
+  return { stockCodexPath };
+}
+
+/**
+ * The CLI stays the native Launcher. npm packages ship no Node, so the Launcher
+ * runs the delegation CLI with the Node that started this npm installation.
+ */
+export function delegationCliEnvironment(
+  environment: NodeJS.ProcessEnv,
+  hostRuntimePath?: string,
+): Record<string, string> {
+  let packagedCli: string | undefined;
+  if (hostRuntimePath && path.isAbsolute(hostRuntimePath)) {
+    const candidate = path.resolve(
+      path.dirname(hostRuntimePath),
+      "../bin",
+      process.platform === "win32" ? "codexhost.exe" : "codexhost",
+    );
+    try {
+      if (statSync(candidate).isFile()) packagedCli = candidate;
+    } catch {
+      /* Source-only runtimes may have no packaged Launcher. */
+    }
   }
-  return { stockCodexPath, defaultAgent };
+  const cliPath =
+    environment[DELEGATION_CLI_PATH_ENV] ??
+    environment[UPDATE_RUNTIME_ENV.launcherExecutable] ??
+    packagedCli;
+  const nodePath =
+    environment[DELEGATION_CLI_NODE_PATH_ENV] ??
+    environment[UPDATE_RUNTIME_ENV.npmNodePath] ??
+    (packagedCli && cliPath === packagedCli ? process.execPath : undefined);
+  return {
+    ...(cliPath ? { [DELEGATION_CLI_PATH_ENV]: cliPath } : {}),
+    ...(nodePath && path.isAbsolute(nodePath) ? { [DELEGATION_CLI_NODE_PATH_ENV]: nodePath } : {}),
+  };
 }
 
-function delegationCliPath(environment: NodeJS.ProcessEnv): string | undefined {
-  return environment[DELEGATION_CLI_PATH_ENV] ?? environment.CODEXHOST_LAUNCHER_EXECUTABLE;
-}
-
-async function prepareDelegationRuntime(input: {
+export async function prepareDelegationRuntime(input: {
   environment: NodeJS.ProcessEnv;
+  hostRuntimePath?: string;
   createHost(
     environment: NodeJS.ProcessEnv,
     onDelegationApi: (api: DelegationControlRegistration) => (() => void) | undefined,
     registry: DelegationControlRegistry,
-    modelProviders: ModelProviderHost,
   ): Promise<number>;
 }): Promise<number> {
-  const registry = new DelegationControlRegistry();
-  const token = randomBytes(32).toString("hex");
-  const server = await startDelegationControlServer({ token, api: registry });
-  const cliPath = delegationCliPath(input.environment);
-  const modelProviderRegistry = await createProductionModelProviderRegistry(input.environment);
-  const modelGateway = await startModelGateway({ providers: modelProviderRegistry });
-  // Point the Codex native provider at the fresh (random-port) gateway, and
-  // drop it when no OpenAI-compatible source remains configured.
-  const configPath = defaultCodexConfigPath(input.environment);
-  const hasOpenAiProvider = modelProviderRegistry
-    .snapshot()
-    .providers.some((provider) => isOpenAiWireFormat(provider.wireFormat));
-  await syncCodexGatewayProvider({
-    configPath,
-    hasOpenAiProvider,
-    endpoint: modelGateway.endpoint,
-    token: modelGateway.token,
-  }).catch((error) => {
-    process.stderr.write(`codexhost Codex config sync failed: ${String(error)}\n`);
+  const diagnoseWatch = (error: unknown) =>
+    process.stderr.write(
+      `codexhost delegation watch: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+    );
+  const events = new ClientEventLog({
+    directory: path.join(codexhostDataDirectory(input.environment), "client-events"),
+    retentionDays: eventRetentionDays(input.environment),
   });
+  const registry = new DelegationControlRegistry({
+    remoteRead: (request) => readRemoteDelegationThread(input.environment, request),
+    remotePeer: createRemotePeerDelegationClient(input.environment),
+    peerStartStore: new FilePeerStartIdempotencyStore(
+      path.join(codexhostDataDirectory(input.environment), "peer-delegation-requests"),
+    ),
+    diagnose: diagnoseWatch,
+    watchStore: new FileDelegationWatchStore(
+      defaultDelegationWatchDirectory(input.environment),
+      diagnoseWatch,
+    ),
+    refs: new FileThreadRefsStore(
+      path.join(codexhostDataDirectory(input.environment), "thread-refs"),
+    ),
+    clientEvents: events,
+    environment: input.environment,
+  });
+  const token = randomBytes(32).toString("hex");
+  const inventory = new HostInventory(input.environment);
+  const server = await startDelegationControlServer({
+    token,
+    api: registry,
+    watchApi: registry,
+    inventory,
+    environment: input.environment,
+  });
+  const externalServer = await startExternalClients(
+    input.environment,
+    registry,
+    events,
+    inventory,
+  ).then(
+    (started) => {
+      if (started)
+        process.stderr.write(`codexhost external clients: listening on ${started.endpoint}\n`);
+      return started;
+    },
+    (error: unknown) => {
+      process.stderr.write(`codexhost external clients: ${String(error)}\n`);
+      return undefined;
+    },
+  );
   const environment = {
     ...input.environment,
-    ...(cliPath ? { [DELEGATION_CLI_PATH_ENV]: cliPath } : {}),
+    ...delegationCliEnvironment(input.environment, input.hostRuntimePath),
     [DELEGATION_RUNTIME_ENDPOINT_ENV]: server.endpoint,
     [DELEGATION_RUNTIME_TOKEN_ENV]: token,
-    [MODEL_GATEWAY_ENDPOINT_ENV]: modelGateway.endpoint,
-    [MODEL_GATEWAY_TOKEN_ENV]: modelGateway.token,
   };
-  await installDelegationSkills()
+  await installDelegationSkills({ environment: input.environment })
     .then((results) => {
       for (const result of results) {
         if (result.status === "conflict") {
@@ -155,12 +288,81 @@ async function prepareDelegationRuntime(input: {
       process.stderr.write(`codexhost delegation Skill installation failed: ${String(error)}\n`);
     });
   try {
-    return await input.createHost(environment, (value) => registry.register(value), registry, {
-      registry: modelProviderRegistry,
-      gateway: modelGateway,
-    });
+    return await input.createHost(environment, (value) => registry.register(value), registry);
   } finally {
-    await Promise.allSettled([server.close(), modelGateway.close()]);
+    registry.close();
+    await externalServer?.close();
+    await server.close();
+  }
+}
+
+async function startExternalClients(
+  environment: NodeJS.ProcessEnv,
+  registry: DelegationControlRegistry,
+  events: ClientEventLog,
+  inventory: HostInventory,
+): Promise<ExternalClientServer | undefined> {
+  const port = externalClientPort(environment);
+  if (port === undefined) return undefined;
+  const cliToken = `chc_${randomBytes(32).toString("base64url")}`;
+  const clients = new ExternalClientRegistry(defaultExternalClientsPath(environment), cliToken);
+  const route = externalClientRouter({
+    api: registry,
+    watchApi: registry,
+    events,
+    inventory,
+    environment,
+  });
+  return startExternalClientServer({
+    port,
+    clients,
+    route,
+    streams: {
+      "/v1/events": externalClientEventStream(events, clients),
+      "/mcp": externalClientMcp(route),
+    },
+    descriptorPath: externalClientDescriptorPath(environment),
+    cliCredentials: { path: cliCredentialsPath(environment), token: cliToken },
+    diagnose: (message) => process.stderr.write(`codexhost external clients: ${message}\n`),
+  });
+}
+
+/**
+ * Exposes the Desktop-facing Host to the local console while it runs. Only the
+ * Launcher-started local Host does; the channel is best effort.
+ */
+async function runWithConsoleControl(
+  host: AppServerHost,
+  enabled: boolean,
+  environment: NodeJS.ProcessEnv,
+  registry: DelegationControlRegistry,
+): Promise<number> {
+  const control = enabled
+    ? await startConsoleControlServer({ target: host, environment }).catch((error: unknown) => {
+        process.stderr.write(
+          `codexhost Host Runtime: console channel unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        return undefined;
+      })
+    : undefined;
+  const clients = enabled
+    ? await startClientChannelServer({
+        target: host,
+        peerDelegation: (params) => registry.handlePeerDelegationChannelRequest(params),
+        peerWatchNudge: (params) => registry.handlePeerWatchNudgeChannelRequest(params),
+        environment,
+      }).catch((error: unknown) => {
+        process.stderr.write(
+          `codexhost Host Runtime: client channel unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        return undefined;
+      })
+    : undefined;
+  try {
+    return await host.run();
+  } finally {
+    await clients?.close().catch(() => undefined);
+    await control?.close().catch(() => undefined);
   }
 }
 
@@ -170,219 +372,403 @@ export async function runHostRuntime(input: {
   hostRuntimeUrl?: string;
   updateCoordinator?: HostUpdateCoordinator;
 }): Promise<number> {
-  const { stockCodexPath, defaultAgent } = requiredRuntimeConfiguration(input.environment);
-  const hostRuntimePath = input.hostRuntimeUrl ? fileURLToPath(input.hostRuntimeUrl) : undefined;
-  const updateCoordinator =
-    input.updateCoordinator ??
-    (hostRuntimePath && hasLauncherManagedUpdateRuntime(input.environment, hostRuntimePath)
+  const { stockCodexPath } = requiredRuntimeConfiguration(input.environment);
+  const { packaged: hostRuntimePath, maintenance: maintenanceRuntimePath } =
+    resolveHostRuntimePaths(input);
+  if (
+    maintenanceRuntimePath &&
+    input.environment.CODEXHOST_LAUNCHER_EXECUTABLE &&
+    input.environment.CODEXHOST_REMOTE_SSH_MANAGED !== "1" &&
+    !isRemoteUnixListenerInvocation(input.arguments)
+  ) {
+    return runLocalDesktopBridge(
+      input.environment,
+      maintenanceRuntimePath,
+      stockCodexPath,
+      input.arguments,
+    );
+  }
+  const runtimeMaintenance = maintenanceRuntimePath
+    ? new RuntimeMaintenance({
+        runtimePath: maintenanceRuntimePath,
+        remote: isRemoteUnixListenerInvocation(input.arguments),
+        environment: input.environment,
+      })
+    : undefined;
+  // One price table per runtime; it refreshes in the background and never blocks startup.
+  const modelPrices = new ModelPriceCatalog({
+    directory: defaultModelPriceDirectory(input.environment),
+    diagnose: (message) => process.stderr.write(`codexhost Host Runtime: ${message}\n`),
+  });
+  void modelPrices.start();
+  const usageStatistics = new UsageStatistics({
+    directory: path.join(defaultModelPriceDirectory(input.environment), "usage-statistics"),
+    prices: modelPrices,
+    diagnose: (message) => process.stderr.write(`codexhost Host Runtime: ${message}\n`),
+  });
+  const ownedUpdateCoordinator =
+    !input.updateCoordinator &&
+    hostRuntimePath &&
+    hasLauncherManagedUpdateRuntime(input.environment, hostRuntimePath)
       ? createHostUpdateCoordinator({
           hostRuntimePath,
           environment: input.environment,
+          background: { enabled: true },
         })
-      : undefined);
+      : undefined;
+  const updateCoordinator = input.updateCoordinator ?? ownedUpdateCoordinator;
+  const releaseAnnouncement = maintenanceRuntimePath
+    ? new HostReleaseAnnouncement(maintenanceRuntimePath, input.environment)
+    : undefined;
+  const productTelemetry = new HostProductTelemetry({
+    runtimePath: maintenanceRuntimePath,
+    environment: input.environment,
+  });
+  productTelemetry.recordSurface(
+    isRemoteUnixListenerInvocation(input.arguments) ||
+      input.environment.CODEXHOST_REMOTE_SSH_MANAGED === "1"
+      ? "ssh-remote"
+      : "codex-desktop",
+  );
+  productTelemetry.start();
+  const announcementOptions = {
+    ...(releaseAnnouncement ? { releaseAnnouncement } : {}),
+    productTelemetry,
+  };
+  // Only a Launcher-started local Host can open the console on this machine.
+  // The development entry does not pass its URL; the Launcher still exports the path.
+  const consoleHostRuntimePath = hostRuntimePath ?? input.environment.CODEXHOST_HOST_RUNTIME_PATH;
+  const consoleEntry =
+    consoleHostRuntimePath &&
+    path.isAbsolute(consoleHostRuntimePath) &&
+    input.environment.CODEXHOST_LAUNCHER_EXECUTABLE &&
+    input.environment.CODEXHOST_REMOTE_SSH_MANAGED !== "1"
+      ? consoleEntrypoint(consoleHostRuntimePath)
+      : null;
+  const consoleOpener = consoleEntry
+    ? createHostConsoleOpener({ entrypoint: consoleEntry, environment: input.environment })
+    : undefined;
 
-  if (!isRemoteUnixListenerInvocation(input.arguments)) {
-    const remoteControlPlan = createRemoteControlAppServerPlan({
-      arguments: input.arguments,
-      environment: input.environment,
-      ...(hostRuntimePath ? { hostRuntimePath } : {}),
-    });
-    const environment = remoteControlPlan?.environment ?? input.environment;
-    if (!remoteControlPlan) {
+  const runBody = async (): Promise<number> => {
+    if (!isRemoteUnixListenerInvocation(input.arguments)) {
+      const webOpener = createHostWebOpener(input.environment);
+      const desktopShellOpener = createHostDesktopShellOpener(input.environment);
+      const remoteControlPlan = createRemoteControlAppServerPlan({
+        arguments: input.arguments,
+        environment: input.environment,
+        ...(hostRuntimePath ? { hostRuntimePath } : {}),
+      });
+      const environment = remoteControlPlan?.environment ?? input.environment;
       return prepareDelegationRuntime({
         environment,
-        createHost: async (delegationEnvironment, onDelegationApi, _registry, modelProviders) => {
-          const externalAdapters = createExternalHarnessAdapters(delegationEnvironment);
-          const host = new AppServerHost({
+        ...(hostRuntimePath ? { hostRuntimePath } : {}),
+        createHost: async (delegationEnvironment, onDelegationApi, registry) => {
+          const official = await prepareLocalCodex({
             stockCodexPath,
-            arguments: input.arguments,
-            defaultAgent,
+            arguments: remoteControlPlan?.officialArguments ?? input.arguments,
             environment: delegationEnvironment,
-            externalAdapters,
-            onDelegationApi,
-            modelProviders,
-            ...(updateCoordinator ? { updateCoordinator } : {}),
+            diagnosticOutput: process.stderr,
           });
-          void prefetchClaudeCodeModelCatalog(externalAdapters);
-          void prefetchAntigravityModelCatalog(externalAdapters);
-          return host.run();
+          const shared = {
+            officialRuntimeScope: official.officialRuntimeScope,
+            accountControl: official.accountControl,
+          };
+          if (!remoteControlPlan) {
+            try {
+              const host = new AppServerHost({
+                ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
+                modelPrices,
+                usageStatistics,
+                ...(process.platform !== "win32"
+                  ? {
+                      sharedThreads: new SharedThreadBridge({
+                        connect: () => connectSharedThreads(delegationEnvironment),
+                        delegateCreates: false,
+                        diagnose: (error) =>
+                          process.stderr.write(`codexhost shared Threads: ${String(error)}\n`),
+                      }),
+                    }
+                  : {}),
+                stockCodexPath,
+                arguments: input.arguments,
+                environment: delegationEnvironment,
+                ...shared,
+                ...installedHarnessPluginOptions(
+                  delegationEnvironment,
+                  false,
+                  input.hostRuntimeUrl,
+                ),
+                onDelegationApi,
+                ...announcementOptions,
+                ...(updateCoordinator ? { updateCoordinator } : {}),
+                ...(consoleOpener ? { consoleOpener } : {}),
+                ...(webOpener ? { webOpener } : {}),
+                ...(desktopShellOpener ? { desktopShellOpener } : {}),
+              });
+              void host.hostExtensions?.seedDefaultDesktopExtensions(
+                undefined,
+                delegationEnvironment,
+              );
+              return await runWithConsoleControl(
+                host,
+                consoleOpener !== undefined,
+                delegationEnvironment,
+                registry,
+              );
+            } finally {
+              productTelemetry.close();
+              await official.close();
+            }
+          }
+          const mappingStore = createProductionExternalThreadStore(delegationEnvironment);
+          let listener: ReturnType<typeof createRemoteAppServerWebSocketListener> | undefined;
+          try {
+            await mappingStore.initialize();
+            const common = {
+              stockCodexPath,
+              environment: delegationEnvironment,
+              ...shared,
+              ...installedHarnessPluginOptions(delegationEnvironment, false, input.hostRuntimeUrl),
+              mappingStore,
+              closeMappingStoreOnExit: false,
+              ...announcementOptions,
+              ...(updateCoordinator ? { updateCoordinator } : {}),
+              ...(consoleOpener ? { consoleOpener } : {}),
+              ...(webOpener ? { webOpener } : {}),
+              ...(desktopShellOpener ? { desktopShellOpener } : {}),
+            };
+            const host = new AppServerHost({
+              ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
+              modelPrices,
+              usageStatistics,
+              ...common,
+              arguments: input.arguments,
+              // Every Remote Control client shares this backend and Mapping Store.
+              onDelegationApi: (api) => registry.register(api, { harnessCatalog: true }),
+            });
+            listener = createRemoteAppServerWebSocketListener({
+              socketPath: remoteControlPlan.pipePath,
+              diagnosticOutput: process.stderr,
+              createSession: ({ input: desktopInput, output: desktopOutput, diagnosticOutput }) =>
+                new AppServerHost({
+                  ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
+                  modelPrices,
+                  usageStatistics,
+                  ...common,
+                  hostExtensions: host.hostExtensions,
+                  arguments: [],
+                  desktopInput,
+                  desktopOutput,
+                  diagnosticOutput,
+                  onDelegationApi: (api) => registry.register(api),
+                }),
+            });
+            await listener.listen();
+            await publishRemoteControlAppServerDescriptor(remoteControlPlan);
+            void host.hostExtensions?.seedDefaultDesktopExtensions(
+              undefined,
+              delegationEnvironment,
+            );
+            // Official failure/replacement must never close this listener or external Harnesses.
+            return await runWithConsoleControl(
+              host,
+              consoleOpener !== undefined,
+              delegationEnvironment,
+              registry,
+            );
+          } finally {
+            productTelemetry.close();
+            try {
+              await listener?.close();
+            } finally {
+              try {
+                await official.close();
+              } finally {
+                await mappingStore.close();
+              }
+            }
+          }
         },
       });
     }
 
+    if (process.platform === "win32") {
+      throw new Error("Remote Unix app-server listener is unavailable on Windows");
+    }
+    const listenUrl = remoteUnixListenerUrl(input.arguments);
+    if (!listenUrl) throw new Error("Remote app-server listener URL is unavailable");
     return prepareDelegationRuntime({
-      environment,
-      createHost: async (delegationEnvironment, onDelegationApi, registry, modelProviders) => {
-        const officialPlan = createRemoteControlOfficialAppServerPlan(
-          remoteControlPlan.officialArguments,
-        );
-        const officialListener = createLoopbackOfficialAppServerListener({
-          stockCodexPath,
-          arguments: officialPlan.listenerArguments,
-          environment: officialEnvironment(delegationEnvironment),
+      environment: input.environment,
+      ...(hostRuntimePath ? { hostRuntimePath } : {}),
+      createHost: async (delegationEnvironment, _onDelegationApi, registry) => {
+        const socketPath = remoteAppServerSocketPath(delegationEnvironment, listenUrl);
+        const officialPlan = createRemoteOfficialAppServerPlan(input.arguments, socketPath);
+        const officialRuntimeScope = new OfficialRuntimeScope({
+          permanentHome: path.resolve(
+            delegationEnvironment.CODEX_HOME ?? path.join(homedir(), ".codex"),
+          ),
           diagnosticOutput: process.stderr,
+          // The listener outlives Desktop connections and Shim reuses it on
+          // reconnect, so a failed official generation must be replaced here.
+          recovery: {},
+          createBackend: () =>
+            delegationEnvironment.CODEXHOST_SSH_NATIVE_HOST === "shared"
+              ? sharedNativeBackend(sharedHostDataDirectory(delegationEnvironment))
+              : createOwnedUnixBackend({
+                  stockCodexPath,
+                  arguments: officialPlan.listenerArguments,
+                  socketPath: officialPlan.socketPath,
+                  environment: officialEnvironment(delegationEnvironment),
+                  diagnosticOutput: process.stderr,
+                }),
         });
-        let officialEndpoint: string | null = null;
-        const createOfficialConnection = () => {
-          if (!officialEndpoint) {
-            throw new Error("Shared official app-server endpoint is unavailable");
-          }
-          return createRemoteOfficialAppServerConnection(officialEndpoint);
-        };
+        const accountControl = new SingleNativeCodexAccount(() => ({
+          version: 2,
+          currentAccountId: "remote-native",
+          phase: officialRuntimeScope.gate.phase,
+          revision: officialRuntimeScope.gate.revision,
+          accounts: [{ accountId: "remote-native", label: "Remote native Codex Account" }],
+        }));
         const mappingStore = createProductionExternalThreadStore(delegationEnvironment);
         await mappingStore.initialize();
-        const externalAdapters = createExternalHarnessAdapters(delegationEnvironment);
-        const host = new AppServerHost({
+        const sharedOwner = new SharedThreadOwner();
+        let sharedDelegation: DelegationControlRegistration | undefined;
+        const externalHost = new AppServerHost({
+          ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
+          modelPrices,
+          usageStatistics,
           stockCodexPath,
-          arguments: input.arguments,
-          defaultAgent,
+          arguments: [],
           environment: delegationEnvironment,
-          externalAdapters,
+          desktopInput: sharedOwner.input,
+          desktopOutput: sharedOwner.output,
+          diagnosticOutput: process.stderr,
+          externalOnly: true,
+          ...announcementOptions,
+          sharedThreads: createRemoteSharedExternalBridge(
+            maintenanceRuntimePath,
+            delegationEnvironment,
+            stockCodexPath,
+          ),
+          ...installedHarnessPluginOptions(delegationEnvironment, true, input.hostRuntimeUrl),
           mappingStore,
           closeMappingStoreOnExit: false,
-          createOfficialConnection,
-          onDelegationApi,
-          modelProviders,
-          ...(updateCoordinator ? { updateCoordinator } : {}),
+          officialRuntimeScope,
+          accountControl,
+          onDelegationApi: (api) => {
+            sharedDelegation = api;
+            return registry.register(api, { harnessCatalog: true });
+          },
+        });
+        const externalRunning = externalHost.run();
+        const sharedListener = createRemoteAppServerWebSocketListener({
+          socketPath: sharedThreadSocketPath(delegationEnvironment),
+          diagnosticOutput: process.stderr,
+          createSession: (streams) => sharedOwner.createSession(streams),
         });
         const listener = createRemoteAppServerWebSocketListener({
-          socketPath: remoteControlPlan.pipePath,
+          socketPath,
           diagnosticOutput: process.stderr,
           createSession: ({ input: desktopInput, output: desktopOutput, diagnosticOutput }) => {
-            const sessionAdapters = createExternalHarnessAdapters(delegationEnvironment);
-            void prefetchClaudeCodeModelCatalog(sessionAdapters);
-            void prefetchAntigravityModelCatalog(sessionAdapters);
             return new AppServerHost({
+              ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
+              modelPrices,
+              usageStatistics,
+              ...(sharedDelegation ? { sharedDelegation } : {}),
+              hostExtensions: externalHost.hostExtensions,
+              sharedThreads: new SharedThreadBridge({
+                connect: async () => sharedOwner.connect(),
+                delegateCreates: true,
+                ownsNativeSections: true,
+                diagnose: (error) =>
+                  diagnosticOutput.write(`codexhost shared Threads: ${String(error)}\n`),
+              }),
               stockCodexPath,
               arguments: [],
-              defaultAgent,
               environment: delegationEnvironment,
               desktopInput,
               desktopOutput,
               diagnosticOutput,
-              externalAdapters: sessionAdapters,
+              ...installedHarnessPluginOptions(delegationEnvironment, true, input.hostRuntimeUrl),
               mappingStore,
               closeMappingStoreOnExit: false,
-              createOfficialConnection,
+              officialRuntimeScope,
+              accountControl,
               onDelegationApi: (api) => registry.register(api),
-              modelProviders,
+              ...announcementOptions,
               ...(updateCoordinator ? { updateCoordinator } : {}),
             });
           },
         });
-        void prefetchClaudeCodeModelCatalog(externalAdapters);
-        void prefetchAntigravityModelCatalog(externalAdapters);
-        let hostStarted = false;
+
+        const stop = (): void => {
+          void listener.close();
+        };
+        void externalRunning.then(stop, stop);
+        // Desktop's reconnect cleanup can kill the Shim supervisor and stock Codex
+        // while this retitled listener survives. An unsupervised listener must
+        // close normally and release its socket instead of lingering or crashing
+        // on its closed diagnostic pipes.
+        let supervisorLost = false;
+        const supervisor = watchRemoteListenerSupervisor({
+          onLost: (reason) => {
+            supervisorLost = true;
+            process.stderr.write(`codexhost: remote listener ${reason}; closing\n`);
+            stop();
+          },
+          // Shim always spawns this listener as its child, so an init parent at
+          // startup means the supervisor is already gone.
+          supervisorRequired: true,
+        });
         try {
-          officialEndpoint = await officialListener.listen();
+          await prepareRemoteAppServerSocketDirectory(socketPath);
+          await prepareRemoteAppServerSocketDirectory(
+            sharedThreadSocketPath(delegationEnvironment),
+          );
+          // Also covers a loss reported while the directory was being prepared.
+          if (supervisorLost) return 0;
+          // Native Codex failure never closes this listener: external Harness
+          // sessions stay alive while the Scope restarts the official generation.
+          await officialRuntimeScope.start().catch(() => {
+            officialRuntimeScope.gate.unavailable();
+          });
+          if (supervisorLost) return 0;
           await listener.listen();
-          await publishRemoteControlAppServerDescriptor(remoteControlPlan);
-          hostStarted = true;
-          return await host.run();
+          await sharedListener.listen();
+          process.title = MANAGED_REMOTE_APP_SERVER_PROCESS_TITLE;
+          process.once("SIGINT", stop);
+          process.once("SIGTERM", stop);
+          await listener.closed;
+          return 0;
         } finally {
-          if (!hostStarted) {
-            await Promise.allSettled(
-              [...new Set(externalAdapters.values())].map((adapter) => adapter.close()),
-            );
-          }
+          productTelemetry.close();
+          supervisor.close();
+          process.removeListener("SIGINT", stop);
+          process.removeListener("SIGTERM", stop);
           try {
             await listener.close();
           } finally {
             try {
-              await officialListener.close();
+              await sharedListener.close();
+              externalHost.close();
+              sharedOwner.close();
+              await externalRunning;
+              sharedOwner.output.end();
             } finally {
-              await mappingStore.close();
+              try {
+                await officialRuntimeScope.close();
+              } finally {
+                await mappingStore.close();
+              }
             }
           }
         }
       },
     });
+  };
+  try {
+    return await runBody();
+  } finally {
+    ownedUpdateCoordinator?.dispose?.();
   }
-
-  if (process.platform === "win32") {
-    throw new Error("Remote Unix app-server listener is unavailable on Windows");
-  }
-  const listenUrl = remoteUnixListenerUrl(input.arguments);
-  if (!listenUrl) throw new Error("Remote app-server listener URL is unavailable");
-  return prepareDelegationRuntime({
-    environment: input.environment,
-    createHost: async (delegationEnvironment, _onDelegationApi, registry, modelProviders) => {
-      const socketPath = remoteAppServerSocketPath(delegationEnvironment, listenUrl);
-      const officialPlan = createRemoteOfficialAppServerPlan(input.arguments, socketPath);
-      const officialListener = createRemoteOfficialAppServerListener({
-        stockCodexPath,
-        arguments: officialPlan.listenerArguments,
-        socketPath: officialPlan.socketPath,
-        environment: officialEnvironment(delegationEnvironment),
-        diagnosticOutput: process.stderr,
-      });
-      const mappingStore = createProductionExternalThreadStore(delegationEnvironment);
-      await mappingStore.initialize();
-      const listener = createRemoteAppServerWebSocketListener({
-        socketPath,
-        diagnosticOutput: process.stderr,
-        createSession: ({ input: desktopInput, output: desktopOutput, diagnosticOutput }) => {
-          const externalAdapters = createExternalHarnessAdapters(delegationEnvironment, {
-            managedRemoteHost: true,
-          });
-          void prefetchClaudeCodeModelCatalog(externalAdapters);
-          void prefetchAntigravityModelCatalog(externalAdapters);
-          return new AppServerHost({
-            stockCodexPath,
-            arguments: [],
-            defaultAgent,
-            environment: delegationEnvironment,
-            desktopInput,
-            desktopOutput,
-            diagnosticOutput,
-            externalAdapters,
-            mappingStore,
-            closeMappingStoreOnExit: false,
-            createOfficialConnection: () =>
-              createRemoteOfficialAppServerConnection(officialPlan.socketPath),
-            onDelegationApi: (api) => registry.register(api),
-            modelProviders,
-            ...(updateCoordinator ? { updateCoordinator } : {}),
-          });
-        },
-      });
-
-      let stopping = false;
-      const officialState: { unexpectedExit: RemoteOfficialAppServerExit | null } = {
-        unexpectedExit: null,
-      };
-      const stop = (): void => {
-        stopping = true;
-        void listener.close();
-      };
-      try {
-        await prepareRemoteAppServerSocketDirectory(socketPath);
-        await officialListener.listen();
-        await listener.listen();
-        void officialListener.closed.then((result) => {
-          if (stopping) return;
-          officialState.unexpectedExit = result;
-          void listener.close();
-        });
-        process.title = MANAGED_REMOTE_APP_SERVER_PROCESS_TITLE;
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
-        await listener.closed;
-        return officialState.unexpectedExit ? 1 : 0;
-      } finally {
-        stopping = true;
-        process.removeListener("SIGINT", stop);
-        process.removeListener("SIGTERM", stop);
-        try {
-          await listener.close();
-        } finally {
-          try {
-            await officialListener.close();
-          } finally {
-            await mappingStore.close();
-          }
-        }
-      }
-    },
-  });
 }

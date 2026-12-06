@@ -52,10 +52,14 @@ export function resolveGrokExecutable(
 export function grokInvocation(
   command: string,
   platform = process.platform,
+  modelId?: string,
 ): {
   command: string;
   arguments: string[];
   windowsVerbatimArguments: boolean;
 } {
-  return commandInvocation(command, ["agent", "--no-leader", "stdio"], process.env, platform);
+  const arguments_ = ["agent", "--no-leader"];
+  if (modelId !== undefined) arguments_.push("--model", modelId);
+  arguments_.push("stdio");
+  return commandInvocation(command, arguments_, process.env, platform);
 }

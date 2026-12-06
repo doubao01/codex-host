@@ -1,3 +1,4 @@
+import { subagentConfiguration } from "@codexhost/harness-adapter";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -11,6 +12,7 @@ import {
   type JsonValue,
 } from "@codexhost/shared-contracts";
 
+import { parseOmpAvailableCommands, type OmpAvailableCommand } from "./omp-slash-commands.js";
 import { resolveOmpExecutable, withNodeRuntimeOnPath } from "./command.js";
 import type { OmpSessionHistory } from "./omp-history.js";
 
@@ -21,8 +23,21 @@ import {
   optionalOmpStateContextUsage,
   parseOmpSessionUsage,
   parseOmpStateContextUsage,
+  type OmpUsageObservation,
 } from "./omp-usage.js";
-import type { OmpNativeModel, OmpNativeModelRef } from "./omp-model-catalog.js";
+import {
+  supportsOmpChatGptFast,
+  type OmpNativeModel,
+  type OmpNativeModelRef,
+} from "./omp-model-catalog.js";
+import {
+  eligibleWireRoute,
+  ensureOmpHook,
+  hookKeyEnv,
+  hookStatus,
+  proof,
+  requestScope,
+} from "./omp-native-extension.js";
 import type { OmpPermissionMode } from "./omp-permission-modes.js";
 import { readOmpSessionHistory, verifyOmpSessionCwd } from "./omp-session-file.js";
 import { OmpFrameDecoder } from "./omp-protocol.js";
@@ -32,6 +47,13 @@ export interface OmpSessionState {
   sessionFile: string | null;
   provider: string | null;
   modelId: string | null;
+  api?: string;
+  serviceTiers?: readonly string[];
+  fastEligible?: false;
+  /** Opaque identity of the exact native request route for this process. */
+  fastScope?: string;
+  serviceTier?: "priority";
+  fastModeEnabled?: boolean;
   thinkingLevel: HarnessThinkingOptionId | null;
   contextUsage: Pick<HostUsage, "contextUsedTokens" | "contextWindowTokens"> | null;
   availableThinkingLevels: HarnessThinkingOptionId[] | null;
@@ -43,6 +65,7 @@ export type OmpInteractionRequest =
       method: "select";
       title: string;
       options: string[];
+      optionDetails?: Array<{ description?: string }>;
       timeoutMs?: number;
     }
   | {
@@ -73,6 +96,7 @@ export type OmpInteractionResponse =
   | { requestId: string; confirmed: boolean };
 
 export type OmpTurnEvent =
+  | { type: "agent.started" }
   | { type: "text.delta"; messageId: string; delta: string }
   | { type: "reasoning.delta"; messageId: string; delta: string }
   | { type: "reasoning.completed"; messageId: string }
@@ -100,6 +124,8 @@ export type OmpTurnEvent =
     }
   | {
       type: "subagent.started";
+      model?: string;
+      reasoningEffort?: string;
       callId: string;
       nativeSubagentId: string;
       description: string;
@@ -110,6 +136,8 @@ export type OmpTurnEvent =
     }
   | {
       type: "subagent.updated";
+      model?: string;
+      reasoningEffort?: string;
       callId: string;
       nativeSubagentId: string;
       status: OmpSubagentTurnStatus;
@@ -127,10 +155,10 @@ export type OmpTurnEvent =
     }
   | { type: "subagent.transcript.changed"; callId: string; nativeSubagentId: string };
 
-export interface OmpTurnResult {
+export type OmpTurnResult = {
   text: string;
   cancelled: boolean;
-}
+} & ({ agentInvoked: true } | { agentInvoked: false; error?: string });
 
 export interface OmpCompactResult {
   outcome: "succeeded" | "cancelled" | "failed";
@@ -161,6 +189,18 @@ export class OmpRpcFaultError extends Error {
   }
 }
 
+/** A correlated native response explicitly refused steer before acceptance. */
+export class OmpRpcSteerRejectedError extends Error {}
+
+export class OmpRpcSteerTargetEndedError extends OmpRpcFaultError {
+  constructor(readonly history: OmpSessionHistory) {
+    super(
+      "protocolError",
+      "Omp Turn ended before steer admission could be confirmed. Delivery is unknown; do not automatically resend the input",
+    );
+  }
+}
+
 export class OmpRpcUnsupportedCommandError extends Error {
   constructor(readonly command: string) {
     super(`Omp RPC does not support '${command}'`);
@@ -181,6 +221,17 @@ export interface OmpRpcSessionOptions {
   cancelTimeoutMs?: number;
   closeTimeoutMs?: number;
   onSubagentEvent?: (event: OmpTurnEvent) => void;
+  /** First assistant frame of an attempt, including a restarted stream after fallback. */
+  onAssistantStart?: (message: unknown) => void;
+  /** Run summary messages, used for account attribution without metering. */
+  onAssistantSummary?: (messages: readonly unknown[]) => void;
+  /** Finished assistant messages, for Host usage metering. */
+  onUsage?: (observation: OmpUsageObservation) => void;
+  /**
+   * Subscribe to native subagent frames during startup (default true). Short-lived
+   * transports that never run Turns, such as inspection or transcript reads, opt out.
+   */
+  subscribeSubagentEvents?: boolean;
   onFault?: (error: OmpRpcFaultError) => void;
 }
 
@@ -188,6 +239,7 @@ export interface OmpRpcProcessOptions {
   cwd: string;
   command?: string;
   environment: NodeJS.ProcessEnv;
+  extensionFile?: string;
   sessionFile?: string;
   forkSessionFile?: string;
   model?: OmpNativeModelRef;
@@ -212,6 +264,10 @@ interface ManualCompaction {
 }
 
 interface ActiveTurn {
+  promptId: string;
+  fastScope: string | undefined;
+  nativeSpeedMutation: boolean;
+  localResult: { cancelled: boolean; error?: string } | null;
   text: string;
   assistantMessageId: string | null;
   sawStreamedMessageText: boolean;
@@ -227,9 +283,22 @@ interface ActiveTurn {
   tools: Map<string, string>;
   interactions: Map<string, { request: OmpInteractionRequest; timeout: NodeJS.Timeout | null }>;
   settlement: "pending" | "confirming" | "confirmed";
+  settledNotice: boolean;
+  settlementRecheck: NodeJS.Timeout | null;
+  terminalEnd: boolean;
+  sawAgentStart: boolean;
   cancellation: "none" | "requesting" | "accepted";
   cancellationTimeout: NodeJS.Timeout | null;
+  cancellationRecheck: NodeJS.Timeout | null;
+  cancellationChecking: boolean;
+  cancellationReloaded: boolean;
   abortPromise: Promise<void> | null;
+}
+
+function hasTurnCompletion(active: ActiveTurn): boolean {
+  // Local results retain their payload and identity, but cannot complete a
+  // native run that started afterwards; that run needs its own terminal end.
+  return active.terminalEnd || (active.localResult !== null && !active.sawAgentStart);
 }
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -260,7 +329,25 @@ function sessionStateData(response: Record<string, unknown>): Record<string, unk
   return data;
 }
 
-function parseSessionState(response: Record<string, unknown>): OmpSessionState {
+function fastMetadata(
+  model: Record<string, unknown>,
+): Pick<OmpNativeModel, "api" | "serviceTiers" | "fastEligible"> {
+  const { serviceTiers } = model;
+  if (
+    serviceTiers != null &&
+    !(Array.isArray(serviceTiers) && serviceTiers.every(nonBlankString))
+  ) {
+    throw new OmpRpcFaultError("protocolError", "Omp RPC Model contains invalid service tiers");
+  }
+  return {
+    ...(nonBlankString(model.api) && { api: model.api }),
+    ...(serviceTiers != null && { serviceTiers }),
+    ...(model.provider === "openai-codex" &&
+      !eligibleWireRoute(model) && { fastEligible: false as const }),
+  };
+}
+
+function parseSessionState(response: Record<string, unknown>, key: string): OmpSessionState {
   const data = sessionStateData(response);
   const model = parseNativeModel(data.model, "state");
   if (!nonBlankString(data.sessionId)) {
@@ -282,15 +369,30 @@ function parseSessionState(response: Record<string, unknown>): OmpSessionState {
           return parsed.success ? [parsed.data] : [];
         })
       : null;
+  const metadata = isRecord(data.model) ? fastMetadata(data.model) : {};
+  const file = typeof data.sessionFile === "string" ? data.sessionFile : null;
+  const eligible = model && supportsOmpChatGptFast({ ...model, ...metadata });
   return {
     sessionId: data.sessionId,
-    sessionFile: typeof data.sessionFile === "string" ? data.sessionFile : null,
+    sessionFile: file,
     provider: model?.provider ?? null,
     modelId: model?.id ?? null,
+    ...metadata,
+    ...(eligible &&
+      isRecord(data.model) && { fastScope: requestScope(key, data.sessionId, file, data.model) }),
+    ...(eligible &&
+      typeof data.fastModeEnabled === "boolean" && { fastModeEnabled: data.fastModeEnabled }),
     thinkingLevel: thinkingLevel?.data ?? null,
     contextUsage: optionalOmpStateContextUsage(data.contextUsage),
     availableThinkingLevels,
   };
+}
+
+/** User control of the native lane revokes the Host's last explicit Fast selection. */
+export function isOmpNativeSpeedMutation(text: string): boolean {
+  return /^\s*\/(?:fast|ultrafast)(?=$|[:\s])(?![\s:]+status\s*$)|^\s*\/switch(?=$|[:\s])/iu.test(
+    text,
+  );
 }
 
 function parseSessionStreaming(response: Record<string, unknown>): boolean {
@@ -299,6 +401,17 @@ function parseSessionStreaming(response: Record<string, unknown>): boolean {
     throw new OmpRpcFaultError("protocolError", "Omp RPC state has no Streaming status");
   }
   return isStreaming;
+}
+
+function sessionSettled(response: Record<string, unknown>, completed: boolean): boolean {
+  const data = sessionStateData(response);
+  return (
+    !parseSessionStreaming(response) &&
+    (data.isSettled === true || (data.isSettled === undefined && completed)) &&
+    data.isCompacting !== true &&
+    data.hasPendingAsyncWork !== true &&
+    !(typeof data.queuedMessageCount === "number" && data.queuedMessageCount > 0)
+  );
 }
 
 function parseAvailableModels(response: Record<string, unknown>): OmpNativeModel[] {
@@ -314,7 +427,7 @@ function parseAvailableModels(response: Record<string, unknown>): OmpNativeModel
         "Omp RPC catalog contains a Model without reasoning capability",
       );
     }
-    return { ...parsed, reasoning: model.reasoning };
+    return { ...parsed, reasoning: model.reasoning, ...fastMetadata(model) };
   });
 }
 
@@ -401,7 +514,11 @@ function assistantFailure(value: unknown): Error | null | undefined {
   return new Error(nonBlankString(value.errorMessage) ? value.errorMessage : fallback);
 }
 
-function signalProcessTree(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+/** Signals the whole process tree; on Windows this also reaches OMP behind a `.cmd` shim. */
+export function signalProcessTree(
+  child: { readonly pid?: number | undefined },
+  signal: NodeJS.Signals,
+): void {
   if (!child.pid) return;
   if (process.platform === "win32") {
     spawnSync("taskkill.exe", ["/pid", String(child.pid), "/t", "/f"], {
@@ -470,7 +587,9 @@ export function ompRpcProcessCommand(
     : [];
   const arguments_ = [
     "--mode",
-    "rpc",
+    // OMP only creates ask and connects its tool UI in rpc-ui mode.
+    "rpc-ui",
+    ...(options.extensionFile ? ["--extension", options.extensionFile] : []),
     ...permissionArguments,
     ...modelArguments,
     ...sessionArguments,
@@ -515,16 +634,31 @@ export class OmpRpcSession {
   #buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   #child: ChildProcessWithoutNullStreams | null = null;
   #closed = false;
+  #closePromise: Promise<void> | null = null;
   #compactionActive = false;
   #compactionTurn: ActiveTurn | null = null;
   #compactionTimeout: NodeJS.Timeout | null = null;
   #failed = false;
+  #started = false;
   #pending = new Map<string, PendingCommand>();
   #state: OmpSessionState | null = null;
+  #availableCommands: OmpAvailableCommand[] | null = null;
+  #settingFast = false;
+  readonly #hookKey = randomUUID();
+  readonly #hookTitle = proof(this.#hookKey, "select");
+  #hookReady = false;
+  #durableProof: string | null = null;
+  #fastScope: string | undefined;
   #latestCacheHitRatePercent: number | null | undefined;
   #manualCompaction: ManualCompaction | null = null;
+  #usageRequestStartedAtMs: number | null = null;
+  #usageRequestTimingUnavailable = false;
   #stderrTail = "";
   #frameDecoder = new OmpFrameDecoder();
+  #startupFaultResolve: ((error: OmpRpcFaultError) => void) | null = null;
+  readonly #startupFault = new Promise<OmpRpcFaultError>((resolve) => {
+    this.#startupFaultResolve = resolve;
+  });
   #readyResolve: (() => void) | null = null;
   readonly #ready = new Promise<void>((resolve) => {
     this.#readyResolve = resolve;
@@ -543,7 +677,9 @@ export class OmpRpcSession {
     this.#options = {
       commandTimeoutMs: 30_000,
       compactionTimeoutMs: 300_000,
-      cancelTimeoutMs: 2_000,
+      // Native Abort waits for tools, persistence and deferred work to unwind.
+      // Stable cancellation must outlast the Host's 20s steering wait.
+      cancelTimeoutMs: 30_000,
       closeTimeoutMs: 2_000,
       ...options,
     };
@@ -559,17 +695,28 @@ export class OmpRpcSession {
     return this.#stderrTail;
   }
 
+  get speedAvailable(): boolean {
+    return this.#hookReady && !this.#closed && !this.#failed;
+  }
+
   async start(): Promise<this> {
-    if (this.#child || this.#closed) throw new Error("Omp RPC Session cannot be started twice");
+    if (this.#started || this.#closed) throw new Error("Omp RPC Session cannot be started twice");
+    this.#started = true;
+    const environment = withNodeRuntimeOnPath({
+      ...process.env,
+      ...this.#options.environment,
+      [hookKeyEnv]: this.#hookKey,
+      OMP_SKIP_VERSION_CHECK: "1",
+      OMP_TELEMETRY: "0",
+    });
+    const extensionFile =
+      this.#processAdapter === nodeProcessAdapter ? await ensureOmpHook(environment) : undefined;
+    if (this.#closed) throw new Error("Omp RPC Session closed during startup");
     const child = this.#processAdapter.spawn({
       cwd: this.#options.cwd,
       ...(this.#options.command ? { command: this.#options.command } : {}),
-      environment: withNodeRuntimeOnPath({
-        ...process.env,
-        ...this.#options.environment,
-        OMP_SKIP_VERSION_CHECK: "1",
-        OMP_TELEMETRY: "0",
-      }),
+      environment,
+      ...(extensionFile && { extensionFile }),
       ...(this.#options.sessionFile ? { sessionFile: this.#options.sessionFile } : {}),
       ...(this.#options.forkSessionFile ? { forkSessionFile: this.#options.forkSessionFile } : {}),
       ...(this.#options.model ? { model: this.#options.model } : {}),
@@ -584,6 +731,17 @@ export class OmpRpcSession {
     });
     child.stderr.on("data", (chunk: Buffer | string) => {
       this.#stderrTail = sanitizeDiagnosticTail(`${this.#stderrTail}${chunk.toString()}`);
+    });
+    // A child that exits before reading closes the pipe; without a listener the
+    // EPIPE becomes an uncaught exception and stops the shared Host.
+    child.stdin.on("error", (error) => {
+      this.#fail(
+        new OmpRpcFaultError(
+          "processExited",
+          `Omp RPC stdin closed: ${error.message}`,
+          this.stderrTail,
+        ),
+      );
     });
     child.once("error", (error) => {
       const kind = isRecord(error) && error.code === "ENOENT" ? "notInstalled" : "unavailable";
@@ -614,18 +772,33 @@ export class OmpRpcSession {
         ),
       ),
     ]);
-    await Promise.race([
-      this.#ready,
-      new Promise<never>((_resolve, reject) =>
-        setTimeout(
-          () => reject(new Error("Omp RPC ready signal timed out")),
-          this.#options.commandTimeoutMs,
-        ),
-      ),
-    ]);
-    await this.#send("negotiate_protocol", { protocolVersion: 2 }).catch(() => undefined);
+    let readyTimeout: NodeJS.Timeout | undefined;
     try {
-      this.#state = parseSessionState(await this.#send("get_state", {}));
+      await Promise.race([
+        this.#ready,
+        this.#startupFault.then((error) => {
+          throw error;
+        }),
+        new Promise<never>((_resolve, reject) => {
+          readyTimeout = setTimeout(
+            () => reject(new Error("Omp RPC ready signal timed out")),
+            this.#options.commandTimeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(readyTimeout);
+    }
+    await this.#send("negotiate_protocol", { protocolVersion: 2 }).catch(() => undefined);
+    // OMP servers gate subagent lifecycle/progress/event frames behind an explicit
+    // subscription that defaults to "off". Subscribe during startup so native
+    // subagent delegations reach the Host; OMP builds without the command reject
+    // it and this degrades gracefully.
+    if (this.#options.subscribeSubagentEvents !== false) {
+      await this.#send("set_subagent_subscription", { level: "events" }).catch(() => undefined);
+    }
+    try {
+      this.#state = parseSessionState(await this.#send("get_state", {}), this.#hookKey);
     } catch (error) {
       const fault =
         error instanceof OmpRpcFaultError
@@ -640,7 +813,24 @@ export class OmpRpcSession {
   async getEntries(): Promise<OmpSessionHistory> {
     try {
       if (this.state.sessionFile) {
-        return await readOmpSessionHistory(this.state.sessionFile);
+        try {
+          return await readOmpSessionHistory(this.state.sessionFile);
+        } catch (error) {
+          if (
+            !isRecord(error) ||
+            error.code !== "ENOENT" ||
+            this.#options.sessionFile ||
+            this.#options.forkSessionFile
+          )
+            throw error;
+          // New OMP Sessions allocate the path before the first Agent Turn writes it.
+          const response = await this.#send("get_messages", {});
+          const data = isRecord(response.data) ? response.data : null;
+          if (data && Array.isArray(data.messages) && data.messages.length === 0) {
+            return { entries: [], leafId: null };
+          }
+          throw error;
+        }
       }
       const response = await this.#send("get_messages", {});
       const data = isRecord(response.data) ? response.data : null;
@@ -715,7 +905,7 @@ export class OmpRpcSession {
     if (!this.#child || !this.#state || this.#closed || this.#failed) {
       throw new Error("Omp RPC Session is unavailable");
     }
-    if (this.#activeTurn || this.#manualCompaction || this.#compactionActive) {
+    if (this.#activeTurn || this.#settingFast || this.#manualCompaction || this.#compactionActive) {
       throw new Error("Omp RPC Session already has an active operation");
     }
 
@@ -740,7 +930,7 @@ export class OmpRpcSession {
     } catch (error) {
       if (!(error instanceof OmpRpcUnsupportedCommandError)) throw error;
       const response = await this.#send("get_state", {});
-      const observedState = parseSessionState(response);
+      const observedState = parseSessionState(response, this.#hookKey);
       if (
         !this.#state ||
         observedState.sessionId !== this.#state.sessionId ||
@@ -771,6 +961,7 @@ export class OmpRpcSession {
   }
 
   async fork(entryId: string): Promise<OmpSessionState> {
+    if (this.#settingFast) throw new Error("Omp RPC Session already has an active operation");
     if (!nonBlankString(entryId)) throw new Error("Omp RPC Fork requires an Entry identity");
     try {
       const response = await this.#send("branch", { entryId });
@@ -778,7 +969,8 @@ export class OmpRpcSession {
       if (!data || data.cancelled === true) {
         throw new OmpRpcFaultError("unavailable", "Omp RPC Fork was cancelled");
       }
-      this.#state = parseSessionState(await this.#send("get_state", {}));
+      this.#releaseOverlay();
+      this.#state = parseSessionState(await this.#send("get_state", {}), this.#hookKey);
       return this.#state;
     } catch (error) {
       if (error instanceof OmpRpcFaultError) this.#fail(error);
@@ -808,20 +1000,89 @@ export class OmpRpcSession {
   }
 
   async selectModel(model: OmpNativeModelRef): Promise<OmpSessionState> {
+    if (this.#settingFast) throw new Error("Omp RPC Session already has an active operation");
     await this.#send("set_model", { provider: model.provider, modelId: model.id });
+    this.#releaseOverlay();
     return this.#refreshState("Model");
   }
 
   async selectThinkingOption(thinkingOptionId: HarnessThinkingOptionId): Promise<OmpSessionState> {
+    if (this.#settingFast) throw new Error("Omp RPC Session already has an active operation");
     const level = harnessThinkingOptionIdSchema.parse(thinkingOptionId);
     await this.#send("set_thinking_level", { level });
     return this.#refreshState("Thinking");
   }
 
+  async selectSpeed(tier: "priority" | null): Promise<OmpSessionState> {
+    if (tier !== "priority" && tier !== null) throw new Error("Unsupported Omp speed");
+    if (this.#manualCompaction || this.#compactionActive || this.#settingFast) {
+      throw new Error("Omp RPC Session already has an active operation");
+    }
+    this.#settingFast = true;
+    try {
+      const active = this.#activeTurn;
+      const previousScope = this.state.fastScope;
+      const snapshot = await this.#send("get_state", {});
+      if (this.state.fastScope !== previousScope)
+        throw new Error("Omp Fast selection target changed");
+      const state = this.#acceptState(parseSessionState(snapshot, this.#hookKey));
+      const settled = sessionSettled(snapshot, true);
+      if (
+        this.#compactionActive ||
+        sessionStateData(snapshot).isCompacting === true ||
+        (!this.#activeTurn && !settled)
+      ) {
+        throw new Error("Omp RPC Session is not idle");
+      }
+      if (active && (active.nativeSpeedMutation || active.cancellation !== "none")) {
+        throw new Error("Omp RPC Session already has an active operation");
+      }
+      // Idle Off can always release a stale selection. During a Turn, both directions
+      // must address the same confirmed route without changing the admitted request lane.
+      if (tier !== null || active) {
+        if (state.fastScope !== previousScope) throw new Error("Omp Fast selection target changed");
+        if (!state.fastScope) throw new Error("Omp Fast requires an eligible ChatGPT Codex Model");
+        if (!this.speedAvailable) throw new Error("Omp request-scoped Fast hook is unavailable");
+      }
+      if (tier === null) {
+        this.#clearSelectedSpeed();
+        return this.state;
+      }
+
+      this.#fastScope = state.fastScope;
+      this.#state = { ...state, serviceTier: "priority" };
+      return this.#state;
+    } finally {
+      this.#settingFast = false;
+    }
+  }
+
+  #releaseOverlay(): void {
+    if (this.#activeTurn) this.#activeTurn.fastScope = undefined;
+    this.#clearSelectedSpeed();
+  }
+
+  #clearSelectedSpeed(): void {
+    this.#fastScope = undefined;
+    if (this.#state?.serviceTier) {
+      const { serviceTier: _, ...native } = this.#state;
+      this.#state = native;
+    }
+  }
+
+  #acceptState(state: OmpSessionState): OmpSessionState {
+    const eligibleScope = this.speedAvailable ? state.fastScope : undefined;
+    if (this.#fastScope !== eligibleScope) this.#fastScope = undefined;
+    if (this.#activeTurn && this.#activeTurn.fastScope !== eligibleScope) {
+      this.#activeTurn.fastScope = undefined;
+    }
+    this.#state = this.#fastScope ? { ...state, serviceTier: "priority" } : state;
+    return this.#state;
+  }
+
   async #refreshState(operation: string): Promise<OmpSessionState> {
     try {
-      this.#state = parseSessionState(await this.#send("get_state", {}));
-      return this.#state;
+      return this.#acceptState(parseSessionState(await this.#send("get_state", {}), this.#hookKey));
     } catch (error) {
       const fault =
         error instanceof OmpRpcFaultError
@@ -835,15 +1096,59 @@ export class OmpRpcSession {
     }
   }
 
+  async steer(message: string): Promise<void> {
+    if (!this.#child || !this.#state || this.#closed || this.#failed) {
+      throw new Error("Omp RPC Session is unavailable");
+    }
+    if (message.length === 0) throw new Error("Omp steer text must not be empty");
+    const target = this.#activeTurn;
+    let targetEnded = false;
+    if (isOmpNativeSpeedMutation(message)) {
+      if (target) target.nativeSpeedMutation = true;
+      this.#releaseOverlay();
+    }
+    const response = await this.#send("steer", { message }, undefined, () => {
+      // Check at the receipt frame: the Turn may settle before the await resumes.
+      targetEnded = target !== null && this.#activeTurn !== target;
+    });
+    if (
+      isRecord(response.data) &&
+      response.data.disposition !== undefined &&
+      response.data.disposition !== "queued"
+    ) {
+      // An input hook may have handled it already; retrying could repeat its effects.
+      throw new Error("Omp steer was handled without confirming same-Turn queue admission");
+    }
+    if (targetEnded) {
+      // Retain the terminal history before closing the runtime and its idle queue.
+      let history: OmpSessionHistory;
+      try {
+        history = await this.getEntries();
+      } finally {
+        await this.close().catch(() => undefined);
+      }
+      throw new OmpRpcSteerTargetEndedError(history);
+    }
+  }
+
   async runTurn(text: string, onEvent: (event: OmpTurnEvent) => void): Promise<OmpTurnResult> {
     if (!this.#child || !this.#state || this.#closed || this.#failed) {
       throw new Error("Omp RPC Session is unavailable");
     }
-    if (this.#activeTurn) throw new Error("Omp RPC Session already has an active Turn");
+    if (this.#activeTurn || this.#settingFast) {
+      throw new Error("Omp RPC Session already has an active operation");
+    }
     if (text.length === 0) throw new Error("Omp text Turn must not be empty");
+    const nativeSpeedMutation = isOmpNativeSpeedMutation(text);
+    if (nativeSpeedMutation) this.#releaseOverlay();
+    const promptId = `codexhost-${randomUUID()}`;
 
     const settled = new Promise<OmpTurnResult>((resolve, reject) => {
       this.#activeTurn = {
+        promptId,
+        fastScope: this.#fastScope,
+        nativeSpeedMutation,
+        localResult: null,
         text: "",
         assistantMessageId: null,
         sawStreamedMessageText: false,
@@ -859,13 +1164,20 @@ export class OmpRpcSession {
         tools: new Map(),
         interactions: new Map(),
         settlement: "pending",
+        settledNotice: false,
+        settlementRecheck: null,
+        terminalEnd: false,
+        sawAgentStart: false,
         cancellation: "none",
         cancellationTimeout: null,
+        cancellationRecheck: null,
+        cancellationChecking: false,
+        cancellationReloaded: false,
         abortPromise: null,
       };
     });
     try {
-      await this.#send("prompt", { message: text });
+      await this.#send("prompt", { message: text }, promptId);
     } catch (error) {
       this.#rejectActiveTurn(error instanceof Error ? error : new Error(message(error)));
     }
@@ -893,7 +1205,12 @@ export class OmpRpcSession {
     }
     const frame =
       "cancelled" in response
-        ? { type: "extension_ui_response", id: response.requestId, cancelled: true }
+        ? {
+            type: "extension_ui_response",
+            id: response.requestId,
+            cancelled: true,
+            ...(reason === "expired" ? { timedOut: true } : {}),
+          }
         : "confirmed" in response
           ? { type: "extension_ui_response", id: response.requestId, confirmed: response.confirmed }
           : { type: "extension_ui_response", id: response.requestId, value: response.value };
@@ -931,10 +1248,12 @@ export class OmpRpcSession {
       );
     }, this.#options.cancelTimeoutMs);
     const aborting = this.#send("abort", {})
-      .then(() => {
+      .then(async () => {
         if (this.#activeTurn !== active) return;
         active.cancellation = "accepted";
-        this.#finishSettledTurn(active);
+        // Aborting an idle/yielded run need not publish another agent_end.
+        // The acknowledgement alone is not proof that background work drained.
+        await this.#confirmCancelledTurn(active);
       })
       .catch((error: unknown) => {
         if (this.#activeTurn !== active) throw error;
@@ -957,11 +1276,15 @@ export class OmpRpcSession {
     void this.close().catch(() => undefined);
   }
 
-  async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.#rejectAll(new Error("Omp RPC Session closed"));
-    await this.#stopProcess();
+  close(): Promise<void> {
+    if (!this.#closed) {
+      this.#closed = true;
+      this.#rejectAll(new Error("Omp RPC Session closed"));
+    }
+    // Closing admission is not process exit; cancellation and recovery callers
+    // must await the same cleanup, including after a timed-out Prompt.
+    this.#closePromise ??= this.#stopProcess();
+    return this.#closePromise;
   }
 
   async #stopProcess(): Promise<void> {
@@ -983,8 +1306,21 @@ export class OmpRpcSession {
     while (newline >= 0) {
       const frame = this.#buffer.subarray(0, newline);
       this.#buffer = this.#buffer.subarray(newline + 1);
+      let parsed: unknown;
       try {
-        const decoded = this.#frameDecoder.push(JSON.parse(textDecoder.decode(frame)));
+        parsed = JSON.parse(textDecoder.decode(frame));
+      } catch (error) {
+        this.#fail(
+          new OmpRpcFaultError(
+            "protocolError",
+            `Omp RPC returned invalid JSONL: ${message(error)}`,
+          ),
+        );
+        newline = this.#buffer.indexOf(0x0a);
+        continue;
+      }
+      try {
+        const decoded = this.#frameDecoder.push(parsed);
         if (decoded === null) {
           newline = this.#buffer.indexOf(0x0a);
           continue;
@@ -1000,7 +1336,7 @@ export class OmpRpcSession {
             ? error
             : new OmpRpcFaultError(
                 "protocolError",
-                `Omp RPC returned invalid JSONL: ${message(error)}`,
+                `Omp RPC frame handling failed: ${message(error)}`,
               ),
         );
       }
@@ -1008,12 +1344,56 @@ export class OmpRpcSession {
     }
   }
 
+  /** Latest `available_commands_update` of the running process, if any. */
+  get availableCommands(): readonly OmpAvailableCommand[] | null {
+    return this.#availableCommands;
+  }
+
   #handle(value: Record<string, unknown>): void {
     if (this.#closed || this.#failed) return;
+    if (value.type === "available_commands_update") {
+      // Command catalog state, not Turn content.
+      this.#availableCommands = parseOmpAvailableCommands(value.commands);
+      return;
+    }
     if (value.type === "ready") {
       this.#readyResolve?.();
       this.#readyResolve = null;
       return;
+    }
+    if (value.type === "extension_ui_request") {
+      const scope = this.#activeTurn ? this.#activeTurn.fastScope : this.#fastScope;
+      if (value.method === "setStatus" && value.statusKey === hookStatus) {
+        if (value.statusText === proof(this.#hookKey, "ready")) this.#hookReady = true;
+        else if (value.statusText === proof(this.#hookKey, "shutdown")) this.#hookReady = false;
+        else if (scope && value.statusText === proof(this.#hookKey, "missed", scope)) {
+          this.#releaseOverlay();
+          this.#fail(
+            new OmpRpcFaultError("protocolError", "Omp Fast request could not be confirmed"),
+          );
+        } else if (
+          this.#state?.sessionFile &&
+          value.statusText ===
+            proof(this.#hookKey, "durable", this.#state.sessionId, this.#state.sessionFile)
+        ) {
+          this.#durableProof = value.statusText;
+        }
+        return;
+      }
+      if (value.method === "input" && value.title === this.#hookTitle && nonBlankString(value.id)) {
+        const lane =
+          this.speedAvailable && scope && value.placeholder === scope ? "priority" : "native";
+        void this.#write({ type: "extension_ui_response", id: value.id, value: lane }).catch(
+          (error) =>
+            this.#fail(
+              new OmpRpcFaultError(
+                "processExited",
+                `Omp request hook disconnected: ${message(error)}`,
+              ),
+            ),
+        );
+        return;
+      }
     }
     if (value.type === "response") {
       this.#handleResponse(value);
@@ -1071,6 +1451,36 @@ export class OmpRpcSession {
     }
     const active = this.#activeTurn;
     if (this.#handleSubagentFrame(active, value)) return;
+    this.#observeUsage(value);
+    if (value.type === "agent_start" && active) {
+      active.terminalEnd = false;
+      if (
+        !active.sawAgentStart &&
+        (!this.#hookReady ||
+          (this.state.sessionFile &&
+            this.#durableProof ===
+              proof(this.#hookKey, "durable", this.state.sessionId, this.state.sessionFile)))
+      ) {
+        active.onEvent({ type: "agent.started" });
+      }
+      active.sawAgentStart = true;
+    }
+    if (
+      (value.type === "session_settled" || value.type === "agent_start") &&
+      active?.cancellation === "accepted"
+    ) {
+      void this.#confirmCancelledTurn(active);
+      return;
+    }
+    if (value.type === "session_settled") {
+      // The notice has no Turn identity; only this Turn's completion fact can
+      // authorize confirmation. Latch it even while a state query is in flight.
+      if (active && hasTurnCompletion(active)) {
+        active.settledNotice = true;
+        void this.#confirmSettledTurn(active);
+      }
+      return;
+    }
     if (!active) {
       if (value.type === "extension_ui_request" && this.#isBlockingInteraction(value)) {
         this.#fail(
@@ -1078,6 +1488,35 @@ export class OmpRpcSession {
             "protocolError",
             "Omp RPC requested blocking Extension UI outside an active Turn",
           ),
+        );
+      }
+      return;
+    }
+    if (value.type === "command_output") {
+      if (active.settlement !== "pending") return;
+      if (typeof value.text !== "string") {
+        throw new OmpRpcFaultError("protocolError", "Omp RPC returned invalid command output");
+      }
+      active.text += value.text;
+      // The side channel has no native message identity. The request ID groups
+      // its display text only; it is never used as a native history reference.
+      active.onEvent({ type: "text.delta", messageId: active.promptId, delta: value.text });
+      return;
+    }
+    if (value.type === "prompt_result") {
+      if (value.id !== active.promptId || value.agentInvoked !== false) return;
+      if (value.status === "completed" || value.status === "aborted") {
+        this.#settleLocalTurn(active, { cancelled: value.status === "aborted" });
+      } else if (
+        value.status === "error" &&
+        isRecord(value.error) &&
+        typeof value.error.message === "string"
+      ) {
+        this.#settleLocalTurn(active, { cancelled: false, error: value.error.message });
+      } else {
+        throw new OmpRpcFaultError(
+          "protocolError",
+          "Omp RPC returned an invalid local prompt result",
         );
       }
       return;
@@ -1165,9 +1604,70 @@ export class OmpRpcSession {
       }
     }
     if (value.type === "agent_end" && value.isTerminal !== false) {
-      if (active.settlement !== "pending") return;
-      active.settlement = "confirming";
+      active.terminalEnd = true;
+      if (active.cancellation !== "none") {
+        if (active.cancellation === "accepted") void this.#confirmCancelledTurn(active);
+        return;
+      }
       void this.#confirmSettledTurn(active);
+    }
+  }
+
+  /** Every finished assistant message is one model request, with or without an active Turn. */
+  #observeUsage(value: Record<string, unknown>): void {
+    if (value.type === "agent_end" && Array.isArray(value.messages)) {
+      this.#options.onAssistantSummary?.(value.messages);
+      return;
+    }
+    if (value.type === "message_start") {
+      this.#usageRequestStartedAtMs = null;
+      this.#usageRequestTimingUnavailable = false;
+      this.#options.onAssistantStart?.(value.message);
+      return;
+    }
+    if (value.type === "message_update") {
+      const event = value.assistantMessageEvent;
+      if (isRecord(event) && event.type === "start")
+        this.#options.onAssistantStart?.(event.partial ?? value.message);
+      if (
+        this.#usageRequestStartedAtMs === null &&
+        !this.#usageRequestTimingUnavailable &&
+        isRecord(event) &&
+        typeof event.type === "string"
+      ) {
+        if (
+          // Native thinking starts can precede visible text by seconds; output usage includes it.
+          /^(thinking|reasoning|thought)_start$/u.test(event.type) ||
+          (/^(text|thinking|reasoning|thought)_delta$/u.test(event.type) &&
+            typeof event.delta === "string" &&
+            event.delta.length > 0)
+        )
+          this.#usageRequestStartedAtMs = Date.now();
+        else if (
+          event.type === "toolcall_delta" &&
+          typeof event.delta === "string" &&
+          event.delta.length > 0
+        ) {
+          // Some providers synthesize start/delta/end after assembling the entire arguments.
+          try {
+            JSON.parse(event.delta);
+            this.#usageRequestTimingUnavailable = true;
+          } catch {
+            this.#usageRequestStartedAtMs = Date.now();
+          }
+        } else if (event.type === "toolcall_end") this.#usageRequestTimingUnavailable = true;
+      }
+      return;
+    }
+    if (value.type === "message_end" && isRecord(value.message)) {
+      if (value.message.role !== "assistant") return;
+      const startedAtMs = this.#usageRequestStartedAtMs;
+      this.#usageRequestStartedAtMs = null;
+      this.#options.onUsage?.({
+        message: value.message,
+        startedAtMs,
+        completedAtMs: Date.now(),
+      });
     }
   }
 
@@ -1189,9 +1689,9 @@ export class OmpRpcSession {
       throw new OmpRpcFaultError("protocolError", "Omp RPC Subagent frame has no stable ID");
     }
     const nativeSubagentId = nativeIdValue;
-    const callId = nonBlankString(payload.parentToolCallId)
-      ? payload.parentToolCallId
-      : nativeSubagentId;
+    // A task batch shares one parentToolCallId across all of its children.
+    // Delegate lifecycle identity must follow the stable native child ID.
+    const callId = nativeSubagentId;
     const emit = active?.onEvent ?? this.#options.onSubagentEvent;
     if (value.type === "subagent_event") {
       emit?.({ type: "subagent.transcript.changed", callId, nativeSubagentId });
@@ -1207,6 +1707,7 @@ export class OmpRpcSession {
             : "Subagent delegation";
         emit?.({
           type: "subagent.started",
+          ...subagentConfiguration(payload),
           callId,
           nativeSubagentId,
           description,
@@ -1241,6 +1742,8 @@ export class OmpRpcSession {
     const resultSummary = recentOutput.at(-1);
     emit?.({
       type: "subagent.updated",
+      ...subagentConfiguration(payload),
+      ...subagentConfiguration(progress),
       callId,
       nativeSubagentId,
       status,
@@ -1292,11 +1795,31 @@ export class OmpRpcSession {
       ) {
         throw new OmpRpcFaultError("protocolError", "Omp RPC select request has invalid options");
       }
+      let optionDetails: Array<{ description?: string }> | undefined;
+      if (value.optionDetails !== undefined) {
+        if (
+          !Array.isArray(value.optionDetails) ||
+          value.optionDetails.length !== value.options.length ||
+          !value.optionDetails.every(
+            (detail): detail is { description?: string } =>
+              typeof detail === "object" &&
+              detail !== null &&
+              !Array.isArray(detail) &&
+              (detail.description === undefined || typeof detail.description === "string"),
+          )
+        ) {
+          throw new OmpRpcFaultError("protocolError", "Omp RPC select option details are invalid");
+        }
+        optionDetails = value.optionDetails.map(({ description }) =>
+          description === undefined ? {} : { description },
+        );
+      }
       request = {
         requestId,
         method,
         title,
         options: [...value.options],
+        ...(optionDetails ? { optionDetails } : {}),
         ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
       };
     } else if (method === "confirm") {
@@ -1360,16 +1883,39 @@ export class OmpRpcSession {
       return;
     }
     const pending = this.#pending.get(id);
+    const active = this.#activeTurn;
     if (!pending) {
+      // OMP reports asynchronous pre-agent failures twice: a legacy prompt
+      // error response after its admission ACK, then the correlated result.
+      if (active?.promptId === id && value.command === "prompt" && value.success === false) {
+        active.failure = new Error(
+          typeof value.error === "string" ? value.error : "Omp RPC command failed",
+        );
+        return;
+      }
       this.#fail(new OmpRpcFaultError("protocolError", "Omp RPC response id is not pending"));
       return;
     }
     if (pending.timeout) clearTimeout(pending.timeout);
     this.#pending.delete(id);
-    if (value.success === true) pending.resolve(value);
-    else {
+    if (value.success === true) {
+      if (
+        pending.command === "prompt" &&
+        active?.promptId === id &&
+        isRecord(value.data) &&
+        value.data.agentInvoked === false
+      ) {
+        this.#settleLocalTurn(active, { cancelled: false });
+      }
+      pending.resolve(value);
+    } else {
       const error = typeof value.error === "string" ? value.error : "Omp RPC command failed";
-      if (value.command === pending.command && error === `Unknown command: ${pending.command}`) {
+      if (pending.command === "steer" && value.command === "steer" && value.success === false) {
+        pending.reject(new OmpRpcSteerRejectedError(error));
+      } else if (
+        value.command === pending.command &&
+        error === `Unknown command: ${pending.command}`
+      ) {
         pending.reject(new OmpRpcUnsupportedCommandError(pending.command));
       } else {
         pending.reject(new Error(error));
@@ -1403,8 +1949,14 @@ export class OmpRpcSession {
 
   #updateTool(active: ActiveTurn, value: Record<string, unknown>): void {
     const callId = value.toolCallId;
-    const outputResult = jsonValueSchema.safeParse(value.partialResult);
-    if (typeof callId !== "string" || !active.tools.has(callId) || !outputResult.success) {
+    if (typeof callId !== "string" || callId.length === 0) {
+      throw new OmpRpcFaultError("protocolError", "Omp RPC returned an invalid Tool update");
+    }
+    // Omp reports background job progress after `tool_execution_end`, so an
+    // update for an already-completed or unknown call is not a protocol fault.
+    if (!active.tools.has(callId)) return;
+    const outputResult = jsonValueSchema.safeParse(value.partialResult ?? null);
+    if (!outputResult.success) {
       throw new OmpRpcFaultError("protocolError", "Omp RPC returned an invalid Tool update");
     }
     active.onEvent({ type: "tool.updated", callId, output: outputResult.data });
@@ -1413,10 +1965,15 @@ export class OmpRpcSession {
   #completeTool(active: ActiveTurn, value: Record<string, unknown>): void {
     const callId = value.toolCallId;
     const toolName = value.toolName;
+    if (typeof callId !== "string" || callId.length === 0) {
+      throw new OmpRpcFaultError("protocolError", "Omp RPC returned an invalid Tool end");
+    }
+    const expectedName = active.tools.get(callId);
+    // Background jobs can finish again after their call or parent Turn ended.
+    // Ignore untracked calls before validating payloads intended for active Tools.
+    if (expectedName === undefined) return;
     const result = jsonValueSchema.safeParse(value.result);
-    const expectedName = typeof callId === "string" ? active.tools.get(callId) : undefined;
     if (
-      typeof callId !== "string" ||
       typeof toolName !== "string" ||
       expectedName !== toolName ||
       (value.isError !== undefined && typeof value.isError !== "boolean") ||
@@ -1434,15 +1991,180 @@ export class OmpRpcSession {
     });
   }
 
-  async #confirmSettledTurn(active: ActiveTurn): Promise<void> {
+  async #confirmCancelledTurn(active: ActiveTurn): Promise<void> {
+    if (
+      this.#activeTurn !== active ||
+      active.cancellation !== "accepted" ||
+      active.settlement === "confirming" ||
+      active.cancellationChecking
+    )
+      return;
+    active.cancellationChecking = true;
+    if (active.cancellationRecheck) clearTimeout(active.cancellationRecheck);
+    active.cancellationRecheck = null;
     try {
-      const response = await this.#send("get_state", {});
-      const state = parseSessionState(response);
+      let response = await this.#send("get_state", {});
+      if (this.#activeTurn !== active) return;
       if (parseSessionStreaming(response)) {
-        throw new OmpRpcFaultError("protocolError", "Omp RPC agent_end state is still Streaming");
+        // Native Abort stops the current run, but a background delivery can
+        // start a follow-up afterwards. Keep the user's cancellation in force.
+        await this.#send("abort", {});
+        if (this.#activeTurn !== active) return;
+        response = await this.#send("get_state", {});
+      }
+      let state = parseSessionState(response, this.#hookKey);
+      if (this.#activeTurn !== active || active.cancellation !== "accepted") return;
+      const data = sessionStateData(response);
+      if (
+        !active.cancellationReloaded &&
+        state.sessionFile &&
+        state.sessionId === this.state.sessionId &&
+        state.sessionFile === this.state.sessionFile &&
+        data.isStreaming === false &&
+        data.isCompacting === false &&
+        data.queuedMessageCount === 0 &&
+        data.hasPendingAsyncWork === true &&
+        active.tools.size === 0
+      ) {
+        const previous = state;
+        await this.verifySessionCwd(this.#options.cwd);
+        if (this.#activeTurn !== active) return;
+        active.cancellationReloaded = true;
+        // Native Abort leaves owned async jobs alive. A native lifecycle reset
+        // cancels them, after which the saved conversation is resumed in-place.
+        const reset = await this.#send("new_session", {});
+        if (this.#activeTurn !== active) return;
+        if (!isRecord(reset.data) || reset.data.cancelled !== false) {
+          throw new OmpRpcFaultError("unavailable", "Omp cancelled Session reset was refused");
+        }
+        const reloaded = await this.#send("switch_session", { sessionPath: state.sessionFile });
+        if (this.#activeTurn !== active) return;
+        if (!isRecord(reloaded.data) || reloaded.data.cancelled !== false) {
+          throw new OmpRpcFaultError("unavailable", "Omp cancelled Session reload was refused");
+        }
+        response = await this.#send("get_state", {});
+        state = parseSessionState(response, this.#hookKey);
+        if (state.sessionId !== previous.sessionId || state.sessionFile !== previous.sessionFile) {
+          throw new OmpRpcFaultError(
+            "protocolError",
+            "Omp cancelled Session reload changed its identity",
+          );
+        }
+        if (state.provider !== previous.provider || state.modelId !== previous.modelId) {
+          if (!previous.provider || !previous.modelId) {
+            throw new OmpRpcFaultError(
+              "protocolError",
+              "Omp cancelled Session has no restorable Model",
+            );
+          }
+          await this.#send("set_model", { provider: previous.provider, modelId: previous.modelId });
+        }
+        if (previous.thinkingLevel && state.thinkingLevel !== previous.thinkingLevel) {
+          await this.#send("set_thinking_level", { level: previous.thinkingLevel });
+        }
+        if (
+          state.provider !== previous.provider ||
+          state.modelId !== previous.modelId ||
+          state.thinkingLevel !== previous.thinkingLevel
+        ) {
+          response = await this.#send("get_state", {});
+          state = parseSessionState(response, this.#hookKey);
+        }
+        if (
+          state.sessionId !== previous.sessionId ||
+          state.sessionFile !== previous.sessionFile ||
+          state.provider !== previous.provider ||
+          state.modelId !== previous.modelId ||
+          state.fastScope !== previous.fastScope ||
+          state.fastModeEnabled !== previous.fastModeEnabled ||
+          (this.#fastScope !== undefined && !this.speedAvailable) ||
+          (previous.thinkingLevel !== null && state.thinkingLevel !== previous.thinkingLevel)
+        ) {
+          throw new OmpRpcFaultError(
+            "protocolError",
+            "Omp cancelled Session reload changed its identity or configuration",
+          );
+        }
+      }
+      // isStreaming:false alone also describes a session waiting for background
+      // jobs. Modern OMP supplies isSettled; older versions still need agent_end.
+      if (!sessionSettled(response, active.terminalEnd)) {
+        active.settlement = "pending";
+        // A settle notification can precede an in-flight busy state response,
+        // or no further terminal frame may arrive after cleanup. Reconfirm
+        // serially within the original deadline; never infer native quiescence.
+        active.cancellationRecheck = setTimeout(() => {
+          active.cancellationRecheck = null;
+          void this.#confirmCancelledTurn(active);
+        }, 250);
+        return;
       }
       if (this.#activeTurn !== active) return;
-      this.#state = state;
+      this.#acceptState(state);
+      active.settlement = "confirmed";
+      this.#finishSettledTurn(active);
+    } catch (error) {
+      if (this.#activeTurn !== active) return;
+      const fault =
+        error instanceof OmpRpcFaultError
+          ? error
+          : new OmpRpcFaultError(
+              "protocolError",
+              `Omp RPC cancelled Turn state could not be confirmed: ${message(error)}`,
+            );
+      this.#terminateFailedCancellation(active, fault);
+    } finally {
+      active.cancellationChecking = false;
+    }
+  }
+
+  #settleLocalTurn(active: ActiveTurn, result: NonNullable<ActiveTurn["localResult"]>): void {
+    if (this.#activeTurn !== active || active.settlement !== "pending") return;
+    active.localResult = result;
+    void this.#confirmSettledTurn(active);
+  }
+
+  async #confirmSettledTurn(active: ActiveTurn): Promise<void> {
+    if (
+      this.#activeTurn !== active ||
+      active.settlement !== "pending" ||
+      active.cancellation !== "none" ||
+      !hasTurnCompletion(active)
+    )
+      return;
+    if (active.settlementRecheck) clearTimeout(active.settlementRecheck);
+    active.settlementRecheck = null;
+    active.settlement = "confirming";
+    try {
+      const response = await this.#send("get_state", {});
+      const settled = sessionSettled(response, hasTurnCompletion(active));
+      const state = parseSessionState(response, this.#hookKey);
+      if (this.#activeTurn !== active) return;
+      if (active.cancellation !== "none") {
+        active.settlement = "pending";
+        if (active.cancellation === "accepted") void this.#confirmCancelledTurn(active);
+        return;
+      }
+      // A background wake can start another native run during this query.
+      if (!hasTurnCompletion(active)) {
+        active.settlement = "pending";
+        active.settledNotice = false;
+        return;
+      }
+      if (!settled) {
+        active.settlement = "pending";
+        // Each notice permits one delayed serial recheck if it outran the state
+        // snapshot. Otherwise wait for native completion, without idle polling.
+        if (active.settledNotice) {
+          active.settledNotice = false;
+          active.settlementRecheck = setTimeout(() => {
+            active.settlementRecheck = null;
+            void this.#confirmSettledTurn(active);
+          }, 50);
+        }
+        return;
+      }
+      this.#acceptState(state);
       active.settlement = "confirmed";
       this.#finishSettledTurn(active);
     } catch (error) {
@@ -1466,8 +2188,12 @@ export class OmpRpcSession {
     ) {
       return;
     }
+    if (active.settlementRecheck) clearTimeout(active.settlementRecheck);
+    active.settlementRecheck = null;
     if (active.cancellationTimeout) clearTimeout(active.cancellationTimeout);
     active.cancellationTimeout = null;
+    if (active.cancellationRecheck) clearTimeout(active.cancellationRecheck);
+    active.cancellationRecheck = null;
     this.#closeInteractions(
       active,
       active.cancellation === "accepted" ? "cancelled" : "superseded",
@@ -1479,14 +2205,21 @@ export class OmpRpcSession {
       return;
     }
     this.#activeTurn = null;
-    if (active.cancellation === "accepted") {
-      active.resolve({ text: active.text, cancelled: true });
+    if (active.localResult) {
+      active.resolve({
+        text: active.text,
+        agentInvoked: false,
+        ...active.localResult,
+        cancelled: active.localResult.cancelled || active.cancellation === "accepted",
+      });
+    } else if (active.cancellation === "accepted") {
+      active.resolve({ text: active.text, cancelled: true, agentInvoked: true });
     } else if (active.failure) {
       active.reject(active.failure);
     } else if (active.text.trim().length === 0 && !active.sawTool) {
       active.reject(new Error("Omp RPC settled without displayable output"));
     } else {
-      active.resolve({ text: active.text, cancelled: false });
+      active.resolve({ text: active.text, cancelled: false, agentInvoked: true });
     }
   }
 
@@ -1558,16 +2291,23 @@ export class OmpRpcSession {
     });
   }
 
-  #send(type: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  #send(
+    type: string,
+    payload: Record<string, unknown>,
+    id = `codexhost-${randomUUID()}`,
+    onResponse?: () => void,
+  ): Promise<Record<string, unknown>> {
     const child = this.#child;
     if (!child?.stdin.writable || this.#closed || this.#failed) {
       return Promise.reject(new Error("Omp RPC stdin is unavailable"));
     }
-    const id = `codexhost-${randomUUID()}`;
     return new Promise((resolve, reject) => {
       const pending: PendingCommand = {
         command: type,
-        resolve,
+        resolve: (response) => {
+          onResponse?.();
+          resolve(response);
+        },
         reject,
         timeout: null,
       };
@@ -1616,7 +2356,7 @@ export class OmpRpcSession {
     }
     let finalFault = fault;
     try {
-      await this.#stopProcess();
+      await this.close();
     } catch (error) {
       finalFault = new OmpRpcFaultError(
         "processExited",
@@ -1638,7 +2378,9 @@ export class OmpRpcSession {
   #rejectActiveTurn(error: Error): void {
     const active = this.#activeTurn;
     if (!active) return;
+    if (active.settlementRecheck) clearTimeout(active.settlementRecheck);
     if (active.cancellationTimeout) clearTimeout(active.cancellationTimeout);
+    if (active.cancellationRecheck) clearTimeout(active.cancellationRecheck);
     this.#closeInteractions(active, "cancelled");
     this.#activeTurn = null;
     active.reject(error);
@@ -1661,6 +2403,8 @@ export class OmpRpcSession {
   #fail(error: OmpRpcFaultError): void {
     if (this.#closed || this.#failed) return;
     this.#failed = true;
+    this.#startupFaultResolve?.(error);
+    this.#startupFaultResolve = null;
     this.#rejectAll(error);
     this.#options.onFault?.(error);
   }

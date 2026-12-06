@@ -1,3 +1,12 @@
+import { projectHistoricalTurn } from "@codexhost/protocol-core";
+import {
+  hostItemIdSchema,
+  hostTurnIdSchema,
+  nativeTurnRefSchema,
+} from "@codexhost/shared-contracts";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { projectDelegationThreadSnapshot } from "../src/delegation-snapshot.js";
@@ -7,11 +16,7 @@ const completedTurns = [
     id: "turn-1",
     status: "completed",
     items: [
-      {
-        id: "user-1",
-        type: "userMessage",
-        content: [{ type: "text", text: "inspect auth" }],
-      },
+      { id: "user-1", type: "userMessage", content: [{ type: "text", text: "inspect auth" }] },
       { id: "reason-1", type: "reasoning", summary: ["hidden"] },
       {
         id: "tool-1",
@@ -26,124 +31,118 @@ const completedTurns = [
   },
 ];
 
-describe("delegation snapshot", () => {
-  it("returns only visible progress and the final Agent result by default", () => {
-    const snapshot = projectDelegationThreadSnapshot({
-      threadId: "thread-1",
-      harnessId: "pi",
-      thread: { status: { type: "idle" } },
-      turns: completedTurns,
-      running: false,
-      view: "result",
-    });
+const input = {
+  threadId: "thread-1",
+  harnessId: "pi" as const,
+  thread: { status: { type: "idle" }, cwd: "/workspace" },
+  turns: completedTurns,
+  running: false,
+};
 
+describe("delegation snapshot", () => {
+  it("passes projected relative-image Markdown through result and message views", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "delegation-media%41-"));
+    try {
+      await writeFile(path.join(cwd, "shot.png"), "synthetic image");
+      const turn = projectHistoricalTurn({
+        turnId: hostTurnIdSchema.parse("turn-1"),
+        cwd,
+        snapshot: {
+          nativeTurnRef: nativeTurnRefSchema.parse({
+            formatVersion: 1,
+            harnessId: "pi",
+            nativeSessionId: "session",
+            nativeTurnKey: "1",
+          }),
+          input: [],
+          outcome: { status: "succeeded" },
+          items: [
+            {
+              item: {
+                type: "agentMessage",
+                itemId: hostItemIdSchema.parse("answer"),
+                text: "![shot](shot.png)",
+              },
+              outcome: { status: "succeeded" },
+            },
+          ],
+        },
+      });
+      const text = `![shot](${path.join(cwd, "shot.png").replaceAll("\\", "/").replaceAll("%", "%2525")})`;
+      for (const view of ["result", "messages"] as const) {
+        const snapshot = projectDelegationThreadSnapshot({ ...input, turns: [turn], view });
+        expect(snapshot).toMatchObject({
+          status: "completed",
+          result: { availability: "available", text },
+        });
+        if (view === "messages")
+          expect(snapshot.turns).toEqual([
+            {
+              turnId: "turn-1",
+              turnNumber: 1,
+              status: "completed",
+              messages: [{ id: "answer", role: "agent", phase: "final", text }],
+            },
+          ]);
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the default result snapshot without exposing tool output or reasoning", () => {
+    const snapshot = projectDelegationThreadSnapshot({ ...input, view: "result" });
     expect(snapshot).toMatchObject({
+      cwd: "/workspace",
       status: "completed",
       progress: [{ id: "progress-1", text: "Checking auth." }],
       result: { availability: "available", text: "Found two issues." },
     });
-    expect(JSON.stringify(snapshot)).not.toContain("secret output");
-    expect(JSON.stringify(snapshot)).not.toContain("cat secret");
-    expect(JSON.stringify(snapshot)).not.toContain("hidden");
-    expect(snapshot).not.toHaveProperty("messages");
+    for (const hidden of ["secret output", "cat secret", "hidden"])
+      expect(JSON.stringify(snapshot)).not.toContain(hidden);
+    for (const field of ["turns", "totalTurns", "from", "to", "nextCursor", "hasMore"])
+      expect(snapshot).not.toHaveProperty(field);
   });
 
-  it("pages visible user and Agent messages with a non-consuming cursor", () => {
-    const first = projectDelegationThreadSnapshot({
-      threadId: "thread-1",
-      harnessId: "pi",
-      thread: { status: { type: "idle" } },
-      turns: completedTurns,
-      running: false,
-      view: "messages",
-      limit: 2,
-    });
-    expect(first.messages).toEqual([
-      { id: "user-1", turnId: "turn-1", role: "user", text: "inspect auth" },
-      {
-        id: "progress-1",
-        turnId: "turn-1",
-        role: "agent",
-        phase: "commentary",
-        text: "Checking auth.",
-      },
-    ]);
-    if (!first.nextCursor) throw new Error("Expected message cursor");
-
-    const second = projectDelegationThreadSnapshot({
-      threadId: "thread-1",
-      harnessId: "pi",
-      thread: { status: { type: "idle" } },
-      turns: completedTurns,
-      running: false,
-      view: "messages",
-      cursor: first.nextCursor,
-      limit: 2,
-    });
-    const repeated = projectDelegationThreadSnapshot({
-      threadId: "thread-1",
-      harnessId: "pi",
-      thread: { status: { type: "idle" } },
-      turns: completedTurns,
-      running: false,
-      view: "messages",
-      cursor: first.nextCursor,
-      limit: 2,
-    });
-    expect(second.messages).toEqual([
-      {
-        id: "final-1",
-        turnId: "turn-1",
-        role: "agent",
-        phase: "final",
-        text: "Found two issues.",
-      },
-    ]);
-    expect(repeated).toEqual(second);
-  });
-
-  it("keeps result fields stable while message pagination advances", () => {
-    const first = projectDelegationThreadSnapshot({
-      threadId: "thread-1",
-      harnessId: "pi",
-      thread: { status: { type: "idle" } },
-      turns: completedTurns,
-      running: false,
-      view: "messages",
-      limit: 1,
-    });
-    if (!first.nextCursor) throw new Error("Expected message cursor");
-    const second = projectDelegationThreadSnapshot({
-      threadId: "thread-1",
-      harnessId: "pi",
-      thread: { status: { type: "idle" } },
-      turns: completedTurns,
-      running: false,
-      view: "messages",
-      cursor: first.nextCursor,
-      limit: 1,
-    });
-    expect(second.result).toEqual(first.result);
-    expect(second.turn).toEqual(first.turn);
-    expect(second.status).toBe(first.status);
-  });
-
-  it("reports a running checkpoint without inventing a result", () => {
+  it("returns only user input and the final reply in a whole Turn", () => {
     const snapshot = projectDelegationThreadSnapshot({
-      threadId: "thread-1",
-      harnessId: "pi",
+      ...input,
+      view: "messages",
+      from: 1,
+      to: 1,
+    });
+    expect(snapshot).toMatchObject({
+      totalTurns: 1,
+      from: 1,
+      to: 1,
+      progress: [],
+      turns: [
+        {
+          turnId: "turn-1",
+          turnNumber: 1,
+          status: "completed",
+          messages: [
+            { id: "user-1", role: "user", text: "inspect auth" },
+            { id: "final-1", role: "agent", phase: "final", text: "Found two issues." },
+          ],
+        },
+      ],
+    });
+    expect(JSON.stringify(snapshot)).not.toContain("Checking auth.");
+    expect(snapshot).not.toHaveProperty("nextCursor");
+    expect(snapshot).not.toHaveProperty("hasMore");
+  });
+
+  it("reports a running result checkpoint without inventing a result", () => {
+    const snapshot = projectDelegationThreadSnapshot({
+      ...input,
       thread: { status: { type: "active" } },
       turns: [
         {
           id: "turn-running",
           status: "inProgress",
           items: [
-            {
-              id: "progress",
-              type: "agentMessage",
-              phase: "commentary",
-              text: "Still checking.",
-            },
+            { id: "progress", type: "agentMessage", phase: "commentary", text: "Still checking." },
           ],
         },
       ],

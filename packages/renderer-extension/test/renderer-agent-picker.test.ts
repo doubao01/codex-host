@@ -1,104 +1,15 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { isNativeModelControlCandidate } from "../src/renderer-composer-dom.js";
-import { agentModelPaneState } from "../src/renderer-composer-dom.js";
-import { agentModelPanePresentation } from "../src/renderer-agent-model-pane.js";
+import { codexAccountDisplayName } from "../src/renderer-codex-account-options.js";
 import {
+  mountRendererAgentPicker,
+  renderRendererAgentPicker,
   rendererAgentMenuPlacement,
+  rendererAgentPickerTooltip,
   rendererAgentPickerView,
 } from "../src/renderer-agent-picker.js";
-import {
-  harnessModelRefSchema,
-  harnessThinkingOptionIdSchema,
-  type HarnessModelCatalog,
-} from "@codexhost/shared-contracts";
-
-describe("Agent picker Model pane presentation", () => {
-  const catalog: HarnessModelCatalog = {
-    models: [
-      { ref: harnessModelRefSchema.parse({ id: "gpt-5.2" }), label: "gpt-5.2" },
-      {
-        ref: harnessModelRefSchema.parse({ id: "gemini-3-pro" }),
-        label: "gemini-3-pro",
-        supportedThinkingOptionIds: [
-          harnessThinkingOptionIdSchema.parse("high"),
-          harnessThinkingOptionIdSchema.parse("low"),
-        ],
-      },
-    ],
-    thinkingOptions: [
-      { id: harnessThinkingOptionIdSchema.parse("high"), label: "High" },
-      { id: harnessThinkingOptionIdSchema.parse("low"), label: "Low" },
-    ],
-  } as unknown as HarnessModelCatalog;
-  const selected = harnessModelRefSchema.parse({ id: "gemini-3-pro" });
-
-  it("keeps the pane hidden while the catalog loads", () => {
-    const presentation = agentModelPanePresentation({ busy: true });
-    expect(presentation.modelLabel).toBe("Loading...");
-    expect(presentation.rows).toEqual([]);
-  });
-
-  it("lists Models and strength segments for a ready catalog", () => {
-    const presentation = agentModelPanePresentation({
-      catalog,
-      selected,
-      selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("low"),
-      busy: false,
-    });
-    expect(presentation.modelLabel).toBe("gemini-3-pro");
-    expect(presentation.rows).toEqual([
-      { id: "gpt-5.2", label: "gpt-5.2", selected: false, disabled: false },
-      { id: "gemini-3-pro", label: "gemini-3-pro", selected: true, disabled: false },
-    ]);
-    // The catalog default is "high", so the pane leads with the 默认 reset
-    // segment, then the native options in catalog order.
-    expect(presentation.strengths).toEqual([
-      { label: "默认", selected: false, resetsToDefault: true },
-      { id: "high", label: "高", selected: false },
-      { id: "low", label: "低", selected: true },
-    ]);
-  });
-
-  it("marks the 默认 segment selected when no explicit tier is pinned", () => {
-    const presentation = agentModelPanePresentation({
-      catalog,
-      selected,
-      selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
-      busy: false,
-    });
-    expect(presentation.strengths[0]).toEqual({
-      label: "默认",
-      selected: true,
-      resetsToDefault: true,
-    });
-    expect(presentation.thinkingLabel).toBeUndefined();
-  });
-
-  it("hides strength segments when Thinking selection is unsupported", () => {
-    const presentation = agentModelPanePresentation({
-      catalog,
-      selected,
-      busy: false,
-      thinkingSupported: false,
-    });
-    expect(presentation.rows).toHaveLength(2);
-    expect(presentation.strengths).toEqual([]);
-  });
-
-  it("derives the pill Model segment from the composer Model view", () => {
-    const state = agentModelPaneState({
-      status: "ready",
-      catalog,
-      selected,
-      selectedThinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
-    });
-    expect(agentModelPanePresentation(state).modelLabel).toBe("gemini-3-pro");
-    expect(agentModelPanePresentation({ busy: false, unavailableReason: "offline" }).note).toBe(
-      "offline",
-    );
-  });
-});
 
 describe("Renderer Agent picker presentation", () => {
   it("normalizes viewport coordinates against the Codex window zoom", () => {
@@ -108,7 +19,7 @@ describe("Renderer Agent picker presentation", () => {
         { width: 1_920, height: 1_440 },
         1.6,
       ),
-    ).toEqual({ left: 700, bottom: 86 });
+    ).toEqual({ left: 676, bottom: 86 });
   });
 
   it("falls back to unscaled positioning when the Codex window zoom is unavailable", () => {
@@ -118,7 +29,45 @@ describe("Renderer Agent picker presentation", () => {
         { width: 1_200, height: 900 },
         Number.NaN,
       ),
-    ).toEqual({ left: 700, bottom: 86 });
+    ).toEqual({ left: 676, bottom: 86 });
+  });
+
+  it("splits Codex Account email names from their muted domains", () => {
+    const account = {
+      accountId: "reviewer",
+      label: "Reviewer",
+      email: "reviewer@example.com",
+    };
+    expect(codexAccountDisplayName(account)).toEqual({
+      local: "reviewer",
+      domain: "example.com",
+      full: "reviewer@example.com",
+    });
+    expect(codexAccountDisplayName({ ...account, email: undefined })).toEqual({
+      local: "Reviewer",
+      domain: null,
+      full: "Reviewer",
+    });
+  });
+
+  it("includes the active Codex Account in the locked hover detail", () => {
+    expect(
+      rendererAgentPickerTooltip(
+        { agent: "codex", phase: "locked" },
+        {
+          accountId: "reviewer",
+          label: "Reviewer",
+          email: "reviewer@example.com",
+        },
+      ),
+    ).toBe("Agent: Codex · reviewer@example.com (locked)");
+    expect(
+      rendererAgentPickerTooltip({ agent: "claude-code", phase: "locked" }, undefined, {
+        id: "claude-code" as never,
+        name: "Claude Code",
+        version: "1",
+      }),
+    ).toBe("Agent: Claude Code (locked)");
   });
 
   it("keeps a Codex draft switchable while disabling unavailable external Agents", () => {
@@ -139,11 +88,41 @@ describe("Renderer Agent picker presentation", () => {
     });
   });
 
+  it("does not turn multiple Codex Accounts into Harness picker entries", () => {
+    expect(
+      rendererAgentPickerView({ agent: "codex", phase: "draft" }, "ready", false, ["codex"]),
+    ).toMatchObject({
+      label: "Codex",
+      triggerDisabled: true,
+      optionDisabled: { codex: false },
+    });
+  });
+
+  it("lets an unavailable saved draft explicitly switch to Codex even with an empty plugin directory", () => {
+    expect(
+      rendererAgentPickerView({ agent: "removed-plugin", phase: "draft" }, "ready", false, [
+        "codex",
+      ]),
+    ).toMatchObject({
+      label: "removed-plugin",
+      triggerDisabled: false,
+      nativeModelHidden: true,
+      optionDisabled: { codex: false },
+    });
+  });
+
   it("hides the native Model for an external Agent and locks submitted selection", () => {
     expect(
-      rendererAgentPickerView({ agent: "pi", phase: "locked" }, "ready", false, ["codex", "pi"], {
-        pi: "ready",
-      }),
+      rendererAgentPickerView(
+        { agent: "pi", phase: "locked" },
+        "ready",
+        false,
+        ["codex", "pi"],
+        {
+          pi: "ready",
+        },
+        { id: "pi" as never, name: "Pi", version: "1" },
+      ),
     ).toEqual({
       label: "Pi",
       triggerDisabled: true,
@@ -207,6 +186,50 @@ describe("Renderer Agent picker presentation", () => {
     });
   });
 
+  it.each([
+    { name: "power selection owner", expected: true },
+    { name: "missing owner", noOwner: true, expected: false },
+    { name: "missing power callback", props: { onCommitPower: undefined }, expected: false },
+    { name: "invalid power choices", props: { powerSelections: {} }, expected: false },
+    { name: "missing Model callback", props: { onSelectModel: undefined }, expected: false },
+    { name: "missing effort", omitEffort: true, expected: false },
+    { name: "unrelated menu", navigation: "permissions", expected: false },
+    { name: "missing semantic target", navigation: null, expected: false },
+    { name: "non-menu button", menu: false, expected: false },
+    { name: "Host Model control", owned: "data-codexhost-model-control", expected: false },
+    { name: "Host Agent control", owned: "data-codexhost-agent-control", expected: false },
+  ])("identifies a native power Model menu: $name", (testCase) => {
+    const attributes: Record<string, string> = {
+      "data-composer-navigation-target": "reasoning",
+    };
+    if (testCase.navigation === null) delete attributes["data-composer-navigation-target"];
+    else if (testCase.navigation) {
+      attributes["data-composer-navigation-target"] = testCase.navigation;
+    }
+    if (testCase.owned) attributes[testCase.owned] = "fixture";
+    const props: Record<string, unknown> = {
+      onSelectModel: () => undefined,
+      onCommitPower: () => undefined,
+      reasoningEffort: "high",
+      powerSelections: [],
+      ...testCase.props,
+    };
+    if (testCase.omitEffort) delete props.reasoningEffort;
+    const element = {
+      getAttribute: (name: string) => attributes[name] ?? null,
+      hasAttribute: (name: string) => name in attributes,
+      matches: () => testCase.menu !== false,
+    } as unknown as Element;
+    Object.defineProperty(element, "__reactFiber$test", {
+      value: {
+        memoizedProps: {},
+        return: { memoizedProps: testCase.noOwner ? {} : props, return: null },
+      },
+    });
+
+    expect(isNativeModelControlCandidate(element)).toBe(testCase.expected);
+  });
+
   it("recognizes only the native React Model menu as the Model candidate", () => {
     const element = (
       ownAttributes: readonly string[],
@@ -248,5 +271,101 @@ describe("Renderer Agent picker presentation", () => {
     expect(
       isNativeModelControlCandidate(element(["data-codexhost-agent-control"], true, true)),
     ).toBe(false);
+  });
+
+  it("keeps the picker openable with selectable ready targets when locked handoff is available", () => {
+    expect(
+      rendererAgentPickerView(
+        { agent: "pi", phase: "locked" },
+        "ready",
+        false,
+        ["codex", "pi", "claude-code", "devin", "cursor-cli"],
+        {
+          pi: "ready",
+          "claude-code": "ready",
+          devin: "notInstalled",
+          "cursor-cli": "error",
+        },
+        { id: "pi" as never, name: "Pi", version: "1" },
+        true,
+      ),
+    ).toEqual({
+      label: "Pi",
+      triggerDisabled: false,
+      nativeModelHidden: true,
+      optionDisabled: {
+        codex: false,
+        pi: false,
+        "claude-code": false,
+        devin: true,
+        "cursor-cli": true,
+      },
+      downloadVisible: {
+        pi: false,
+        "claude-code": false,
+        devin: true,
+        "cursor-cli": false,
+      },
+      errorVisible: {
+        pi: false,
+        "claude-code": false,
+        devin: false,
+        "cursor-cli": true,
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.replaceChildren();
+  });
+
+  it("pauses the spinner animation while hidden, plays while switching, and cancels on dispose", () => {
+    const pause = vi.fn();
+    const play = vi.fn();
+    const cancel = vi.fn();
+    const originalAnimate = HTMLElement.prototype.animate;
+    Object.defineProperty(HTMLElement.prototype, "animate", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => ({ pause, play, cancel })),
+    });
+    try {
+      const control = mountRendererAgentPicker(
+        "composer-1",
+        ["codex", "pi"],
+        () => {},
+        () => {},
+      );
+      document.body.append(control.root);
+      expect(control.spinner.style.display).toBe("none");
+      expect(pause).toHaveBeenCalledTimes(1);
+      expect(play).not.toHaveBeenCalled();
+
+      renderRendererAgentPicker(control, { agent: "codex", phase: "draft" }, "ready", false);
+      expect(play).not.toHaveBeenCalled();
+      expect(pause).toHaveBeenCalledTimes(1);
+
+      renderRendererAgentPicker(control, { agent: "codex", phase: "draft" }, "ready", true);
+      expect(control.spinner.style.display).toBe("block");
+      expect(play).toHaveBeenCalledTimes(1);
+
+      renderRendererAgentPicker(control, { agent: "pi", phase: "draft" }, "ready", false);
+      expect(control.spinner.style.display).toBe("none");
+      expect(pause).toHaveBeenCalledTimes(2);
+
+      control.dispose();
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalAnimate === undefined) {
+        delete (HTMLElement.prototype as { animate?: unknown }).animate;
+      } else {
+        Object.defineProperty(HTMLElement.prototype, "animate", {
+          configurable: true,
+          writable: true,
+          value: originalAnimate,
+        });
+      }
+    }
   });
 });

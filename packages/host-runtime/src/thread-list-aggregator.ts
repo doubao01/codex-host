@@ -1,4 +1,4 @@
-import type { StoredThreadRecordV1 } from "@codexhost/mapping-store";
+import type { StoredSectionPlacementV1, StoredThreadSummaryV1 } from "@codexhost/mapping-store";
 import {
   decodeOfficialThreadListPage,
   encodeHostThreadListCursor,
@@ -8,6 +8,7 @@ import {
   type OfficialThreadListPage,
   type ThreadListExternalAnchor,
   type ThreadListSortDirection,
+  type ThreadListSortKey,
 } from "@codexhost/protocol-core";
 
 import {
@@ -19,7 +20,13 @@ import {
   type ThreadListEntry,
 } from "./external-thread-list.js";
 
-const MAX_OFFICIAL_PAGE_REQUESTS = 256;
+import type { ThreadListTiming } from "./thread-list-timing.js";
+import {
+  isShadowedOfficialThread,
+  type OfficialImportTimes,
+} from "./official-import-duplicates.js";
+
+export const MAX_OFFICIAL_PAGE_REQUESTS = 256;
 const OFFICIAL_TIE_ANCHOR = "\uffff";
 
 export class OfficialThreadListError extends Error {
@@ -82,12 +89,20 @@ function cursorValue(input: {
 
 export async function aggregateThreadList(input: {
   query: DecodedThreadListRequest;
-  records: readonly StoredThreadRecordV1[];
+  records: readonly StoredThreadSummaryV1[];
+  sharedThreads?: readonly JsonObject[];
+  /** Official Threads Codex imported from Sessions codexhost lists itself; untouched ones are skipped. */
+  officialImportTimes?: OfficialImportTimes;
   runtimeFor(threadId: string): ExternalThreadListRuntimeState | null;
+  placementOf?(threadId: string): StoredSectionPlacementV1 | undefined;
   requestOfficialPage(params: JsonObject): Promise<OfficialThreadListPage>;
+  timing?: ThreadListTiming;
 }): Promise<AggregatedThreadListPage> {
   const { query } = input;
-  if (!query.supportsExternal) throw new Error("External aggregation is not supported for query");
+  if (!query.supportsExternal || query.sortKey === "section_position") {
+    throw new Error("External aggregation is not supported for query");
+  }
+  const externalSortKey: ThreadListSortKey = query.sortKey;
   const start: HostThreadListCursor = query.cursor ?? {
     queryFingerprint: query.queryFingerprint,
     sortDirection: query.sortDirection,
@@ -96,15 +111,19 @@ export async function aggregateThreadList(input: {
     externalAnchor: null,
     externalDone: false,
   };
-  const externalPage = start.externalDone
-    ? { data: [], hasMore: false }
-    : listExternalThreadMetadata({
-        records: input.records,
-        query,
-        runtimeFor: input.runtimeFor,
-        anchor: start.externalAnchor,
-        limit: query.limit,
-      });
+  const readExternal = () =>
+    start.externalDone
+      ? { data: [], hasMore: false }
+      : listExternalThreadMetadata({
+          records: input.records,
+          ...(input.sharedThreads ? { sharedThreads: input.sharedThreads } : {}),
+          query,
+          runtimeFor: input.runtimeFor,
+          ...(input.placementOf ? { placementOf: input.placementOf } : {}),
+          anchor: start.externalAnchor,
+          limit: query.limit,
+        });
+  const externalPage = input.timing ? input.timing.external(readExternal) : readExternal();
   let externalIndex = 0;
 
   let officialCursor = start.officialCursor;
@@ -116,13 +135,17 @@ export async function aggregateThreadList(input: {
   let firstOfficialBackwardsCursor: string | null | undefined;
   let officialRequestCount = 0;
   const externalIds = new Set<string>(input.records.map((record) => record.hostThreadId));
+  for (const thread of input.sharedThreads ?? []) externalIds.add(String(thread.id));
 
-  const requestOfficial = async (cursor: string | null, limit: number) => {
+  const requestOfficial = async (
+    cursor: string | null,
+    limit: number,
+    kind: "page" | "cursor_repair" = "page",
+  ) => {
     officialRequestCount += 1;
-    if (officialRequestCount > MAX_OFFICIAL_PAGE_REQUESTS) {
-      throw new Error("Official thread/list pagination exceeded its request bound");
-    }
-    return input.requestOfficialPage(officialParams(query, cursor, limit));
+    const params = officialParams(query, cursor, limit);
+    const request = () => input.requestOfficialPage(params);
+    return input.timing ? input.timing.official(kind, params, request) : request();
   };
 
   const ensureOfficial = async (): Promise<ThreadListEntry | null> => {
@@ -136,16 +159,20 @@ export async function aggregateThreadList(input: {
         officialIndex = 0;
         if (officialDone) return null;
       }
+      // A partially consumed page may still require one exact-prefix cursor request.
+      if (officialRequestCount >= MAX_OFFICIAL_PAGE_REQUESTS - 1) return null;
       officialBatchStart = officialCursor;
       const page = await requestOfficial(officialCursor, Math.max(1, query.limit));
       if (firstOfficialBackwardsCursor === undefined) {
         firstOfficialBackwardsCursor = page.backwardsCursor;
       }
+      if (page.nextCursor !== null && page.nextCursor === officialCursor)
+        throw new Error("Official thread/list pagination did not advance");
       officialBatch = page;
-      officialEntries = page.data.map((thread) => officialThreadListEntry(thread, query.sortKey));
+      officialEntries = page.data.map((thread) => officialThreadListEntry(thread, externalSortKey));
       officialIndex = 0;
       if (officialEntries.length === 0) {
-        if (page.nextCursor === null || page.nextCursor === officialCursor) {
+        if (page.nextCursor === null) {
           officialDone = true;
           return null;
         }
@@ -161,11 +188,16 @@ export async function aggregateThreadList(input: {
   while (output.length < query.limit) {
     const external = externalPage.data[externalIndex] ?? null;
     let official = await ensureOfficial();
-    while (official && externalIds.has(String(official.thread.id))) {
+    while (
+      official &&
+      (externalIds.has(String(official.thread.id)) ||
+        isShadowedOfficialThread(input.officialImportTimes, official.thread))
+    ) {
       officialIndex += 1;
       official = await ensureOfficial();
     }
-    if (!external && !official) break;
+    // Unknown native rows can sort before the next external row. Resume both sources in order.
+    if (!official && (!officialDone || !external)) break;
     if (
       external &&
       (!official || compareThreadListEntries(external, official, query.sortDirection) <= 0)
@@ -187,7 +219,7 @@ export async function aggregateThreadList(input: {
       nextOfficialCursor = officialBatchStart;
       nextOfficialDone = false;
     } else if (officialIndex < officialEntries.length) {
-      const exact = await requestOfficial(officialBatchStart, officialIndex);
+      const exact = await requestOfficial(officialBatchStart, officialIndex, "cursor_repair");
       if (exact.data.length !== officialIndex || exact.nextCursor === null) {
         throw new Error("Official thread/list did not return an exact consumed prefix cursor");
       }

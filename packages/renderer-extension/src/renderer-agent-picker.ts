@@ -2,15 +2,20 @@ import {
   getSharedAgentGroupPreferenceStore,
   type AgentGroupPreferenceStore,
 } from "./agent-group-preference.js";
-import type {
-  ComposerAgentPhase,
-  ExternalRendererAgent,
-  RendererAgent,
-  RendererAgentAvailability,
+import {
+  isPickerAgentSelectable,
+  type ComposerAgentPhase,
+  type ExternalRendererAgent,
+  type RendererAgent,
+  type PickerAgentAvailability,
 } from "./agent-selection-state.js";
-import type { AgentModelPaneState } from "./renderer-agent-model-pane.js";
-import { agentModelPanePresentation } from "./renderer-agent-model-pane.js";
-import { createRendererAgentIcon, RENDERER_AGENT_LABELS } from "./renderer-agent-icon.js";
+import type { CodexAccountSummary, HarnessPluginDescriptor } from "@codexhost/shared-contracts";
+import { createRendererAgentIcon, rendererAgentLabel } from "./renderer-agent-icon.js";
+import { createSwapIcon } from "./renderer-handoff-view.js";
+import {
+  mountRendererModelSelectionNotice,
+  type RendererModelSelectionNotice,
+} from "./renderer-model-selection-notice.js";
 import { requestConnectionsPageFocus } from "./settings/connections-page.js";
 import {
   rendererSettingsMessages,
@@ -24,10 +29,29 @@ import type { RendererAdapterStatus } from "./versioned-renderer-adapter.js";
 // user already sees (translated) on the Connections settings page.
 function pickerGroupMessages(): Pick<
   ReturnType<typeof rendererSettingsMessages>,
-  "pickerMoreAgentsLabel" | "pickerManageLink" | "pickerHideUnusedAgentsCta"
-> {
+  "locale" | "pickerMoreAgentsLabel" | "pickerManageLink" | "pickerHideUnusedAgentsCta"
+> & {
+  readonly ownershipErrorLabel: string;
+  readonly handoffSectionLabel: string;
+  readonly handoffHintLabel: string;
+  readonly handoffSameLabel: (name: string) => string;
+  readonly handoffTooltipSuffix: string;
+} {
   const languages = typeof navigator !== "undefined" ? navigator.languages : [];
-  return rendererSettingsMessages(resolveRendererSettingsLocale(languages));
+  const messages = rendererSettingsMessages(resolveRendererSettingsLocale(languages));
+  const isZh = messages.locale === "zh-CN";
+  return {
+    ...messages,
+    ownershipErrorLabel: isZh
+      ? "无法确认会话的 Agent；重新聚焦窗口以重试"
+      : "Unable to determine the Thread Agent; refocus the window to retry",
+    handoffSectionLabel: isZh ? "交接上下文到新会话" : "Hand off to new conversation",
+    handoffHintLabel: isZh
+      ? "原会话保留只读，交接后在新会话继续。"
+      : "Original stays read-only; continues in a new conversation.",
+    handoffSameLabel: (name) => (isZh ? `用 ${name} 新开交接会话` : `New ${name} handoff`),
+    handoffTooltipSuffix: isZh ? " · 上下文交接" : " · Context handoff",
+  };
 }
 
 // Opens the Connections settings page from the picker's "More Agents" group.
@@ -40,39 +64,29 @@ interface MinimalSettingsShellHandle {
   openSettings(opener?: HTMLElement, pageId?: string): boolean;
 }
 
-function openConnectionsSettings(opener?: HTMLElement): void {
+function openSettingsPage(pageId: "connections", opener?: HTMLElement): void {
   const shell = (window as unknown as { __codexhostSettingsShellV1?: MinimalSettingsShellHandle })
     .__codexhostSettingsShellV1;
-  shell?.openSettings(opener, "connections");
+  shell?.openSettings(opener, pageId);
 }
 
-export const RENDERER_AGENT_INSTALL_URLS: Readonly<Record<ExternalRendererAgent, string>> = {
-  pi: "https://pi.dev/",
-  "claude-code": "https://code.claude.com/docs/en/quickstart",
-  "deepseek-harness": "https://github.com/deepseek-ai/deepseek-harness",
-  opencode: "https://opencode.ai/docs/",
-  grok: "https://grok.com/",
-  omp: "https://github.com/can1357/oh-my-pi",
-  antigravity: "https://antigravity.google/product/antigravity-cli",
-};
+function openConnectionsSettings(opener?: HTMLElement): void {
+  openSettingsPage("connections", opener);
+}
 
-type AgentAvailability = Partial<Record<ExternalRendererAgent, RendererAgentAvailability>>;
+type AgentAvailability = Partial<Record<ExternalRendererAgent, PickerAgentAvailability>>;
 
 export const CONTROL_ATTRIBUTE = "data-codexhost-agent-control";
-const AGENT_MENU_WIDTH = 200;
-// Model pane of the combined picker. Keeps the two-pane menu compact while
-// leaving room for long Model labels on one line.
-const AGENT_MENU_MODEL_PANE_WIDTH = 240;
-// Pill trigger segments share a divider; the Model segment is compact so the
-// pill stays one visual unit inside the composer's footer cluster.
-const PILL_MODEL_LABEL_MAX_WIDTH = "140px";
+const AGENT_MENU_WIDTH = 224;
 // Below this many enabled Agents, the picker stays a flat list — grouping
 // only earns its keep once there are enough Harnesses to make scanning slow.
 const AGENT_GROUP_CTA_THRESHOLD = 5;
 
 interface AgentOptionControl {
+  row: HTMLElement;
   button: HTMLButtonElement;
   check: HTMLElement;
+  swap: HTMLElement;
   // Shared 24x24 slot: renders as an Install ("+") action when the Agent is
   // not installed, or a red error ("!") action once it has failed — the two
   // are mutually exclusive since `RendererAgentAvailability` is a single
@@ -82,26 +96,32 @@ interface AgentOptionControl {
   action: HTMLButtonElement | null;
 }
 
+export interface PickerRoleOption {
+  readonly slug: string;
+  readonly name: string;
+  readonly harnessId: string;
+  readonly avatar: string;
+}
+
 export interface RendererAgentPickerControl {
   root: HTMLElement;
   trigger: HTMLButtonElement;
   iconSlot: HTMLElement;
   spinner: HTMLElement;
-  /** Pill's Model segment label ("gpt-5.2 · 高"). Empty string hides it. */
-  modelLabel: HTMLElement;
+  ownershipError: HTMLElement;
   menu: HTMLElement;
-  /** Two-pane Model column; empty when no catalog has been provided. */
-  modelPane: HTMLElement;
   agents: readonly RendererAgent[];
+  plugins: readonly HarnessPluginDescriptor[];
   options: Partial<Record<RendererAgent, AgentOptionControl>>;
-  /** Supplies the Model pane/pill with the current Agent's catalog view. */
-  setModelPane(state: AgentModelPaneState): void;
-  /** Invoked when the user picks a Model row for the current Agent. */
-  onSelectModel: (modelId: string) => void;
-  /** Invoked when the user picks a Thinking option for the selected Model. */
-  onSelectThinking: (thinkingOptionId: string) => void;
-  /** Invoked when the user picks the "默认" segment to follow the Harness default. */
-  onSelectDefaultThinking: () => void;
+  updateAvailability(availability: AgentAvailability): void;
+  setRoles?(
+    roles: readonly PickerRoleOption[],
+    onSelectRole: (roleSlug: string) => void,
+    onManageRoles?: () => void,
+  ): void;
+  setSpinnerActive?(active: boolean): void;
+  setBoundHandoff(agent: RendererAgent | null, showSameHandoff: boolean): void;
+  showSwitchFailure(): void;
   close(): void;
   dispose(): void;
 }
@@ -120,19 +140,37 @@ export function rendererAgentMenuPlacement(
   triggerRect: Pick<DOMRectReadOnly, "right" | "top">,
   viewport: { width: number; height: number },
   windowZoom: number,
-  menuWidth: number = AGENT_MENU_WIDTH,
 ): { left: number; bottom: number } {
   const zoom = Number.isFinite(windowZoom) && windowZoom > 0 ? windowZoom : 1;
   const viewportWidth = viewport.width / zoom;
   const viewportHeight = viewport.height / zoom;
   const left = Math.max(
     8,
-    Math.min(triggerRect.right / zoom - menuWidth, viewportWidth - menuWidth - 8),
+    Math.min(triggerRect.right / zoom - AGENT_MENU_WIDTH, viewportWidth - AGENT_MENU_WIDTH - 8),
   );
   return {
     left,
     bottom: Math.max(8, viewportHeight - triggerRect.top / zoom + 6),
   };
+}
+
+export function rendererAgentPickerTooltip(
+  state: { agent: RendererAgent; phase: ComposerAgentPhase },
+  activeAccount: CodexAccountSummary | undefined,
+  plugin?: HarnessPluginDescriptor,
+  handoffAvailable = false,
+): string {
+  const account =
+    state.agent === "codex" && activeAccount
+      ? ` · ${activeAccount.email ?? activeAccount.label}`
+      : "";
+  const suffix =
+    state.phase === "locked"
+      ? handoffAvailable
+        ? pickerGroupMessages().handoffTooltipSuffix
+        : " (locked)"
+      : "";
+  return `Agent: ${rendererAgentLabel(state.agent, plugin)}${account}${suffix}`;
 }
 
 export function rendererAgentPickerView(
@@ -141,13 +179,22 @@ export function rendererAgentPickerView(
   switching: boolean,
   agents: readonly RendererAgent[],
   availability: AgentAvailability = {},
+  plugin?: HarnessPluginDescriptor,
+  handoffAvailable = false,
 ): RendererAgentPickerView {
+  const boundHandoff = state.phase === "locked" && handoffAvailable;
   const optionDisabled = Object.fromEntries(
     agents.map((agent) => [
       agent,
-      switching ||
-        state.phase === "locked" ||
-        (agent !== "codex" && (adapterState !== "ready" || availability[agent] !== "ready")),
+      boundHandoff
+        ? switching ||
+          (agent !== state.agent &&
+            agent !== "codex" &&
+            (adapterState !== "ready" || !isPickerAgentSelectable(availability[agent])))
+        : switching ||
+          state.phase === "locked" ||
+          (agent !== "codex" &&
+            (adapterState !== "ready" || !isPickerAgentSelectable(availability[agent]))),
     ]),
   ) as Partial<Record<RendererAgent, boolean>>;
   const downloadVisible = Object.fromEntries(
@@ -161,8 +208,11 @@ export function rendererAgentPickerView(
       .map((agent) => [agent, availability[agent] === "error"]),
   ) as Partial<Record<ExternalRendererAgent, boolean>>;
   return {
-    label: RENDERER_AGENT_LABELS[state.agent],
-    triggerDisabled: switching || state.phase === "locked" || agents.length < 2,
+    label: rendererAgentLabel(state.agent, plugin),
+    triggerDisabled:
+      switching ||
+      (state.phase === "locked" && !handoffAvailable) ||
+      (state.phase === "draft" && agents.length < 2 && state.agent === "codex"),
     nativeModelHidden: switching || state.agent !== "codex",
     optionDisabled,
     downloadVisible,
@@ -170,26 +220,15 @@ export function rendererAgentPickerView(
   };
 }
 
-function effectiveMenuWidth(control: RendererAgentPickerControl): number {
-  return control.modelPane.hidden
-    ? AGENT_MENU_WIDTH
-    : AGENT_MENU_WIDTH + AGENT_MENU_MODEL_PANE_WIDTH;
-}
-
 function setMenuPosition(control: RendererAgentPickerControl): void {
   const rect = control.trigger.getBoundingClientRect();
   const rawWindowZoom = getComputedStyle(document.documentElement)
     .getPropertyValue("--codex-window-zoom")
     .trim();
-  // The menu box must track the two-pane body: it starts at the Agent column
-  // width and widens when the Model pane becomes visible, so the pane is
-  // never clipped by a stale narrow popover.
-  control.menu.style.width = `${effectiveMenuWidth(control)}px`;
   const placement = rendererAgentMenuPlacement(
     rect,
     { width: window.innerWidth, height: window.innerHeight },
     Number.parseFloat(rawWindowZoom),
-    effectiveMenuWidth(control),
   );
   control.menu.style.left = `${placement.left}px`;
   control.menu.style.bottom = `${placement.bottom}px`;
@@ -208,10 +247,10 @@ export function mountRendererAgentPicker(
   enabledAgents: readonly RendererAgent[],
   onSelect: (agent: RendererAgent) => void,
   onDownload: (agent: ExternalRendererAgent) => void,
+  onOpen?: () => void,
   groupPreference: AgentGroupPreferenceStore = getSharedAgentGroupPreferenceStore(),
-  onSelectModel: (modelId: string) => void = () => undefined,
-  onSelectThinking: (thinkingOptionId: string) => void = () => undefined,
-  onSelectDefaultThinking: () => void = () => undefined,
+  plugins: readonly HarnessPluginDescriptor[] = [],
+  onHandoff?: (agent: RendererAgent, anchor: HTMLButtonElement) => void,
 ): RendererAgentPickerControl {
   const root = document.createElement("div");
   root.setAttribute(CONTROL_ATTRIBUTE, composerId);
@@ -219,10 +258,10 @@ export function mountRendererAgentPicker(
   root.style.alignItems = "center";
   root.style.alignSelf = "center";
   root.style.verticalAlign = "middle";
+  root.style.width = "30px";
   root.style.height = "28px";
   root.style.marginInline = "4px";
   root.style.color = "inherit";
-  root.style.minWidth = "0";
 
   const trigger = document.createElement("button");
   trigger.type = "button";
@@ -232,13 +271,11 @@ export function mountRendererAgentPicker(
   trigger.style.display = "inline-flex";
   trigger.style.alignItems = "center";
   trigger.style.justifyContent = "center";
-  trigger.style.gap = "6px";
-  trigger.style.width = "fit-content";
-  trigger.style.maxWidth = "min(260px, 30vw)";
+  trigger.style.width = "30px";
   trigger.style.height = "28px";
-  trigger.style.padding = "0 10px 0 6px";
+  trigger.style.padding = "0";
   trigger.style.border = "0";
-  trigger.style.borderRadius = "999px";
+  trigger.style.borderRadius = "6px";
   trigger.style.background = "rgba(127, 127, 127, 0.08)";
   trigger.style.color = "inherit";
   trigger.style.cursor = "pointer";
@@ -264,81 +301,29 @@ export function mountRendererAgentPicker(
   spinner.style.border = "2px solid currentColor";
   spinner.style.borderTopColor = "transparent";
   spinner.style.borderRadius = "50%";
-  spinner.animate([{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }], {
-    duration: 800,
-    iterations: Infinity,
-  });
-
-  // Pill Model segment: "gpt-5.2 · 高" after a divider. Hidden while the
-  // Agent's catalog is unavailable so the pill degrades to icon-only.
-  const pillDivider = document.createElement("span");
-  pillDivider.setAttribute("aria-hidden", "true");
-  pillDivider.style.width = "1px";
-  pillDivider.style.height = "14px";
-  pillDivider.style.background = "rgba(127, 127, 127, 0.28)";
-  pillDivider.style.flex = "none";
-  pillDivider.hidden = true;
-  const modelLabel = document.createElement("span");
-  modelLabel.style.color = "inherit";
-  modelLabel.style.fontSize = "12px";
-  modelLabel.style.maxWidth = PILL_MODEL_LABEL_MAX_WIDTH;
-  modelLabel.style.overflow = "hidden";
-  modelLabel.style.textOverflow = "ellipsis";
-  modelLabel.style.whiteSpace = "nowrap";
-  modelLabel.hidden = true;
-  trigger.append(iconSlot, spinner, pillDivider, modelLabel);
-
-  // Chevron marks the pill as a menu trigger once it carries the Model label.
-  const chevron = document.createElement("span");
-  chevron.setAttribute("aria-hidden", "true");
-  chevron.textContent = "▾";
-  chevron.style.fontSize = "9px";
-  chevron.style.opacity = "0.6";
-  chevron.style.flex = "none";
-  chevron.hidden = true;
-  trigger.append(chevron);
-
-  // Model pane: the menu's second column. It shows the current Agent's Model
-  // rows and strength segments once its catalog is ready, so Model and Thinking
-  // are chosen without leaving the unified pill — a one-level menu that mirrors
-  // the official composer's Agent/Model dropdowns instead of stacking another
-  // trigger next to it.
-  const modelPane = document.createElement("div");
-  modelPane.setAttribute("role", "group");
-  modelPane.setAttribute("aria-label", "Model");
-  modelPane.hidden = true;
-  modelPane.style.display = "none";
-  modelPane.style.flexDirection = "column";
-  modelPane.style.width = `${AGENT_MENU_MODEL_PANE_WIDTH - 8}px`;
-  modelPane.style.flex = "none";
-  modelPane.style.minWidth = "0";
-  modelPane.style.borderLeft = "1px solid rgba(127, 127, 127, 0.16)";
-  modelPane.style.paddingLeft = "4px";
-  const modelPaneHeader = document.createElement("div");
-  modelPaneHeader.textContent = "Model";
-  modelPaneHeader.style.font = "500 11px/1 system-ui, sans-serif";
-  modelPaneHeader.style.opacity = "0.6";
-  modelPaneHeader.style.padding = "4px 8px 2px";
-  const modelPaneNote = document.createElement("div");
-  modelPaneNote.style.font = "400 11px/1.4 system-ui, sans-serif";
-  modelPaneNote.style.opacity = "0.6";
-  modelPaneNote.style.padding = "4px 8px";
-  modelPaneNote.hidden = true;
-  const modelPaneRows = document.createElement("div");
-  modelPaneRows.style.display = "flex";
-  modelPaneRows.style.flexDirection = "column";
-  modelPaneRows.style.gap = "2px";
-  modelPaneRows.style.overflowY = "auto";
-  modelPaneRows.style.maxHeight = "240px";
-  const modelPaneStrengths = document.createElement("div");
-  modelPaneStrengths.setAttribute("role", "group");
-  modelPaneStrengths.setAttribute("aria-label", "Thinking");
-  modelPaneStrengths.hidden = true;
-  modelPaneStrengths.style.display = "flex";
-  modelPaneStrengths.style.flexWrap = "wrap";
-  modelPaneStrengths.style.gap = "4px";
-  modelPaneStrengths.style.padding = "4px 8px 6px";
-  modelPane.append(modelPaneHeader, modelPaneNote, modelPaneRows, modelPaneStrengths);
+  const spinnerAnimation =
+    typeof spinner.animate === "function"
+      ? spinner.animate([{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }], {
+          duration: 800,
+          iterations: Infinity,
+        })
+      : undefined;
+  spinnerAnimation?.pause();
+  let spinnerActive = false;
+  const setSpinnerActive = (active: boolean): void => {
+    const display = active ? "block" : "none";
+    if (spinner.style.display !== display) spinner.style.display = display;
+    if (spinnerActive === active) return;
+    spinnerActive = active;
+    if (active) spinnerAnimation?.play();
+    else spinnerAnimation?.pause();
+  };
+  const ownershipError = document.createElement("span");
+  ownershipError.textContent = "!";
+  ownershipError.setAttribute("aria-hidden", "true");
+  ownershipError.style.display = "none";
+  ownershipError.style.font = "bold 16px/1 system-ui, sans-serif";
+  trigger.append(iconSlot, spinner, ownershipError);
 
   const menu = document.createElement("div");
   menu.id = `${composerId}-agent-menu`;
@@ -356,152 +341,48 @@ export function mountRendererAgentPicker(
   menu.style.color = "CanvasText";
   menu.style.boxShadow = "0 8px 24px rgba(0, 0, 0, 0.28)";
   menu.style.boxSizing = "border-box";
+  menu.style.maxHeight = "min(420px, calc(100vh - 16px))";
   menu.style.overflowX = "hidden";
   menu.style.overflowY = "auto";
   menu.style.zIndex = "2147483647";
   trigger.setAttribute("aria-controls", menu.id);
 
-  const modelRows = new Map<string, HTMLButtonElement>();
-  const onSelectModelHandler: (modelId: string) => void = onSelectModel;
-  const onSelectThinkingHandler: (thinkingOptionId: string) => void = onSelectThinking;
-  const onSelectDefaultThinkingHandler: () => void = onSelectDefaultThinking;
-  /** Latest Model pane view; set by `setModelPane`, rendered on pane refresh. */
-  let modelPaneState: AgentModelPaneState | undefined;
-
-  /** Builds one Model row; listeners close over the row itself, never null. */
-  const createModelRow = (entry: { id: string; selected: boolean }): HTMLButtonElement => {
-    const row = document.createElement("button");
-    row.type = "button";
-    row.setAttribute("role", "menuitemradio");
-    row.style.display = "flex";
-    row.style.alignItems = "center";
-    row.style.gap = "8px";
-    row.style.width = "100%";
-    row.style.height = "32px";
-    row.style.padding = "0 8px";
-    row.style.border = "0";
-    row.style.borderRadius = "4px";
-    row.style.background = "transparent";
-    row.style.color = "inherit";
-    row.style.font = "400 13px/1 system-ui, sans-serif";
-    row.style.textAlign = "left";
-    row.style.cursor = "pointer";
-    row.addEventListener("pointerenter", () => {
-      if (!row.disabled) row.style.background = "rgba(127, 127, 127, 0.1)";
-    });
-    row.addEventListener("pointerleave", () => {
-      row.style.background =
-        row.getAttribute("aria-checked") === "true" ? "rgba(127, 127, 127, 0.16)" : "transparent";
-    });
-    row.addEventListener("click", () => {
-      onSelectModelHandler(entry.id);
-    });
-    return row;
-  };
-
-  const renderModelPane = (): void => {
-    const presentation = agentModelPanePresentation(modelPaneState);
-    const open = modelPaneState !== undefined && presentation.rows.length > 0;
-    modelPane.hidden = !open;
-    modelPane.style.display = open ? "flex" : "none";
-    if (!open) {
-      if (popoverOpen(menu)) setMenuPosition(control);
-      return;
-    }
-    modelPaneNote.textContent = presentation.note ?? "";
-    modelPaneNote.hidden = presentation.note === undefined;
-    for (const modelId of modelRows.keys()) {
-      if (!presentation.rows.some((entry) => entry.id === modelId)) modelRows.delete(modelId);
-    }
-    for (const entry of presentation.rows) {
-      const existing = modelRows.get(entry.id);
-      const row = existing ?? createModelRow(entry);
-      if (!existing) modelRows.set(entry.id, row);
-      const rowLabel = document.createElement("span");
-      rowLabel.textContent = entry.label;
-      rowLabel.style.minWidth = "0";
-      rowLabel.style.flex = "1 1 auto";
-      rowLabel.style.overflow = "hidden";
-      rowLabel.style.textOverflow = "ellipsis";
-      rowLabel.style.whiteSpace = "nowrap";
-      const check = document.createElement("span");
-      check.textContent = "\u2713";
-      check.setAttribute("aria-hidden", "true");
-      check.style.width = "16px";
-      check.style.flex = "none";
-      check.style.textAlign = "center";
-      check.style.visibility = entry.selected ? "visible" : "hidden";
-      row.replaceChildren(check, rowLabel);
-      row.disabled = entry.disabled;
-      row.style.opacity = entry.disabled ? "0.5" : "1";
-      row.setAttribute("aria-checked", String(entry.selected));
-      row.style.background = entry.selected ? "rgba(127, 127, 127, 0.16)" : "transparent";
-    }
-    modelPaneRows.replaceChildren(...[...modelRows.values()]);
-    syncStrengthSegments();
-    if (popoverOpen(menu)) setMenuPosition(control);
-  };
-
-  /** Strength segments for the selected Model; rebuilt when the pane renders. */
-  const syncStrengthSegments = (): void => {
-    const presentation = agentModelPanePresentation(modelPaneState);
-    modelPaneStrengths.replaceChildren();
-    if (presentation.strengths.length === 0) {
-      modelPaneStrengths.hidden = true;
-      return;
-    }
-    for (const segment of presentation.strengths) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = segment.label;
-      button.setAttribute("aria-pressed", String(segment.selected));
-      button.style.display = "inline-flex";
-      button.style.alignItems = "center";
-      button.style.height = "22px";
-      button.style.padding = "0 8px";
-      button.style.border = "1px solid rgba(127, 127, 127, 0.28)";
-      button.style.borderRadius = "999px";
-      button.style.background = segment.selected ? "rgba(127, 127, 127, 0.16)" : "transparent";
-      button.style.color = "inherit";
-      button.style.font = "500 11px/1 system-ui, sans-serif";
-      button.style.cursor = "pointer";
-      button.addEventListener("click", () => {
-        if (segment.selected || segment.id === undefined) return;
-        if (segment.resetsToDefault) onSelectDefaultThinkingHandler();
-        else onSelectThinkingHandler(segment.id);
-      });
-      modelPaneStrengths.append(button);
-    }
-    modelPaneStrengths.hidden = false;
-  };
-
   const options: Partial<Record<RendererAgent, AgentOptionControl>> = {};
   const rowsByAgent = new Map<RendererAgent, HTMLDivElement>();
   const groupMessages = pickerGroupMessages();
+  let switchFailureNotice: RendererModelSelectionNotice | undefined;
+  let boundHandoffAgent: RendererAgent | null = null;
+  let showSameHandoff = false;
 
+  let moreOpen = false;
+  let regroupMenu: (() => void) | null = null;
   const close = (): void => {
     if (!popoverOpen(menu)) return;
     if (typeof menu.hidePopover === "function") menu.hidePopover();
     else menu.hidden = true;
     trigger.setAttribute("aria-expanded", "false");
+    if (moreOpen) {
+      moreOpen = false;
+      regroupMenu?.();
+    }
   };
-  const visibleAgentOrder = (): readonly RendererAgent[] =>
-    moreOpen ? [...mainAgents, ...moreAgents] : mainAgents;
   const focusOption = (position: "first" | "last" | "selected"): void => {
-    const available = visibleAgentOrder()
-      .map((agent) => options[agent]?.button)
-      .filter((button): button is HTMLButtonElement => button !== undefined && !button.disabled);
+    const available = [
+      ...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"], [role="menuitem"]'),
+    ].filter((button) => !button.disabled && !button.closest<HTMLElement>("[hidden]"));
     const selected = available.find((button) => button.getAttribute("aria-checked") === "true");
     const target =
       position === "last" ? available.at(-1) : position === "selected" ? selected : available[0];
     target?.focus();
   };
   const open = (focus: "first" | "last" | "selected" = "selected"): void => {
+    switchFailureNotice?.hide();
     if (trigger.disabled || popoverOpen(menu)) return;
     setMenuPosition(control);
     if (typeof menu.showPopover === "function") menu.showPopover();
     else menu.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
+    onOpen?.();
     queueMicrotask(() => focusOption(focus));
   };
 
@@ -517,7 +398,7 @@ export function mountRendererAgentPicker(
     button.style.width = "100%";
     button.style.flex = "1 1 auto";
     button.style.height = "36px";
-    button.style.padding = "0 8px";
+    button.style.padding = "0 34px 0 8px";
     button.style.border = "0";
     button.style.borderRadius = "4px";
     button.style.background = "transparent";
@@ -541,20 +422,43 @@ export function mountRendererAgentPicker(
     const check = document.createElement("span");
     check.textContent = "\u2713";
     check.setAttribute("aria-hidden", "true");
-    check.style.width = "24px";
-    check.style.flex = "none";
-    check.style.textAlign = "center";
+    check.style.position = "absolute";
+    check.style.inset = "0";
+    check.style.display = "inline-flex";
+    check.style.alignItems = "center";
+    check.style.justifyContent = "center";
     check.style.visibility = "hidden";
 
+    const swap = document.createElement("span");
+    swap.setAttribute("aria-hidden", "true");
+    swap.style.position = "absolute";
+    swap.style.inset = "0";
+    swap.style.display = "inline-flex";
+    swap.style.alignItems = "center";
+    swap.style.justifyContent = "center";
+    swap.style.opacity = "0.55";
+    swap.style.visibility = "hidden";
+    swap.append(createSwapIcon(document, 14));
+
     const label = document.createElement("span");
-    label.textContent = RENDERER_AGENT_LABELS[agent];
+    const plugin = plugins.find(({ id }) => id === agent);
+    label.textContent = rendererAgentLabel(agent, plugin);
     label.style.minWidth = "0";
     label.style.flex = "1 1 auto";
     label.style.overflow = "hidden";
     label.style.textOverflow = "ellipsis";
     label.style.whiteSpace = "nowrap";
-    button.append(createRendererAgentIcon(agent), label);
+    button.append(createRendererAgentIcon(agent, 20, document, plugin), label);
     button.addEventListener("click", () => {
+      if (boundHandoffAgent !== null) {
+        close();
+        if (agent === boundHandoffAgent) {
+          trigger.focus();
+        } else {
+          onHandoff?.(agent, trigger);
+        }
+        return;
+      }
       const selected = button.getAttribute("aria-pressed") === "true";
       close();
       trigger.focus();
@@ -602,46 +506,132 @@ export function mountRendererAgentPicker(
             });
             return control;
           })();
-    options[agent] = { button, check, action };
     const row = document.createElement("div");
+    row.style.position = "relative";
     row.style.display = "flex";
     row.style.alignItems = "center";
-    row.style.gap = "2px";
     const actionSlot = document.createElement("span");
-    actionSlot.style.position = "relative";
+    actionSlot.style.position = "absolute";
+    actionSlot.style.top = "6px";
+    actionSlot.style.right = "4px";
+    actionSlot.style.zIndex = "1";
     actionSlot.style.display = "inline-block";
     actionSlot.style.width = "24px";
     actionSlot.style.height = "24px";
-    actionSlot.style.flex = "none";
-    actionSlot.append(check);
+    actionSlot.style.pointerEvents = "none";
+    actionSlot.append(check, swap);
     if (action) actionSlot.append(action);
-    row.append(actionSlot, button);
+    row.append(button, actionSlot);
+    options[agent] = { row, button, check, swap, action };
     rowsByAgent.set(agent, row);
   }
+
+  const boundCurrentGroup = document.createElement("div");
+  boundCurrentGroup.style.display = "none";
+  boundCurrentGroup.style.flexDirection = "column";
+  boundCurrentGroup.style.gap = "2px";
+
+  const handoffSeparator = document.createElement("div");
+  handoffSeparator.setAttribute("role", "separator");
+  handoffSeparator.style.display = "none";
+  handoffSeparator.style.height = "1px";
+  handoffSeparator.style.margin = "4px 2px";
+  handoffSeparator.style.background = "rgba(127, 127, 127, 0.16)";
+
+  const handoffHeading = document.createElement("div");
+  handoffHeading.setAttribute("role", "presentation");
+  handoffHeading.textContent = groupMessages.handoffSectionLabel;
+  handoffHeading.style.display = "none";
+  handoffHeading.style.padding = "4px 8px";
+  handoffHeading.style.font = "400 11px/15px system-ui, sans-serif";
+  handoffHeading.style.opacity = "0.62";
+
+  const sameHandoffRow = document.createElement("div");
+  sameHandoffRow.style.position = "relative";
+  sameHandoffRow.style.display = "none";
+  sameHandoffRow.style.alignItems = "center";
+  const sameHandoffButton = document.createElement("button");
+  sameHandoffButton.type = "button";
+  sameHandoffButton.setAttribute("role", "menuitem");
+  sameHandoffButton.style.display = "flex";
+  sameHandoffButton.style.alignItems = "center";
+  sameHandoffButton.style.gap = "8px";
+  sameHandoffButton.style.minWidth = "0";
+  sameHandoffButton.style.width = "100%";
+  sameHandoffButton.style.height = "36px";
+  sameHandoffButton.style.padding = "0 34px 0 8px";
+  sameHandoffButton.style.border = "0";
+  sameHandoffButton.style.borderRadius = "4px";
+  sameHandoffButton.style.background = "transparent";
+  sameHandoffButton.style.color = "inherit";
+  sameHandoffButton.style.font = "500 13px/1 system-ui, sans-serif";
+  sameHandoffButton.style.textAlign = "left";
+  sameHandoffButton.style.cursor = "pointer";
+  sameHandoffButton.addEventListener("pointerenter", () => {
+    sameHandoffButton.style.background = "rgba(127, 127, 127, 0.1)";
+  });
+  sameHandoffButton.addEventListener("pointerleave", () => {
+    sameHandoffButton.style.background = "transparent";
+  });
+  sameHandoffButton.addEventListener("focus", () => {
+    sameHandoffButton.style.background = "rgba(127, 127, 127, 0.1)";
+  });
+  sameHandoffButton.addEventListener("blur", () => {
+    sameHandoffButton.style.background = "transparent";
+  });
+  const sameHandoffIconSlot = document.createElement("span");
+  sameHandoffIconSlot.style.display = "inline-flex";
+  sameHandoffIconSlot.style.alignItems = "center";
+  sameHandoffIconSlot.style.justifyContent = "center";
+  sameHandoffIconSlot.style.width = "20px";
+  sameHandoffIconSlot.style.height = "20px";
+  sameHandoffIconSlot.style.flex = "none";
+  const sameHandoffLabel = document.createElement("span");
+  sameHandoffLabel.style.minWidth = "0";
+  sameHandoffLabel.style.flex = "1 1 auto";
+  sameHandoffLabel.style.overflow = "hidden";
+  sameHandoffLabel.style.textOverflow = "ellipsis";
+  sameHandoffLabel.style.whiteSpace = "nowrap";
+  sameHandoffButton.append(sameHandoffIconSlot, sameHandoffLabel);
+  sameHandoffButton.addEventListener("click", () => {
+    const current = boundHandoffAgent;
+    close();
+    if (current) onHandoff?.(current, trigger);
+  });
+  const sameHandoffSwapSlot = document.createElement("span");
+  sameHandoffSwapSlot.setAttribute("aria-hidden", "true");
+  sameHandoffSwapSlot.style.position = "absolute";
+  sameHandoffSwapSlot.style.top = "6px";
+  sameHandoffSwapSlot.style.right = "4px";
+  sameHandoffSwapSlot.style.display = "inline-flex";
+  sameHandoffSwapSlot.style.alignItems = "center";
+  sameHandoffSwapSlot.style.justifyContent = "center";
+  sameHandoffSwapSlot.style.width = "24px";
+  sameHandoffSwapSlot.style.height = "24px";
+  sameHandoffSwapSlot.style.opacity = "0.55";
+  sameHandoffSwapSlot.style.pointerEvents = "none";
+  sameHandoffSwapSlot.append(createSwapIcon(document, 14));
+  sameHandoffRow.append(sameHandoffButton, sameHandoffSwapSlot);
+
+  const handoffFooter = document.createElement("div");
+  handoffFooter.setAttribute("role", "presentation");
+  handoffFooter.textContent = groupMessages.handoffHintLabel;
+  handoffFooter.style.display = "none";
+  handoffFooter.style.marginTop = "4px";
+  handoffFooter.style.padding = "6px 8px 4px";
+  handoffFooter.style.borderTop = "1px solid rgba(127, 127, 127, 0.16)";
+  handoffFooter.style.font = "400 11px/15px system-ui, sans-serif";
+  handoffFooter.style.opacity = "0.62";
+  handoffFooter.style.whiteSpace = "normal";
 
   // "Main" holds every enabled Agent by default; a user can fold the ones
   // they never switch to into "More" from the Connections settings page.
   // Codex always stays pinned to Main — it is the always-on default and is
   // not offered in Connections' grouping list.
-  // The menu body is a horizontal flex row: the Agent list keeps its original
-  // width and the Model pane sits to its right when present, so the popover
-  // widens instead of restacking. The popover element itself keeps the UA's
-  // popover display rules.
-  const menuBody = document.createElement("div");
-  menuBody.style.display = "flex";
-  menuBody.style.alignItems = "flex-start";
-  menuBody.style.gap = "0";
-  const mainColumn = document.createElement("div");
-  mainColumn.style.display = "flex";
-  mainColumn.style.flexDirection = "column";
-  mainColumn.style.width = `${AGENT_MENU_WIDTH - 8}px`;
-  mainColumn.style.flex = "none";
   const mainGroup = document.createElement("div");
   mainGroup.style.display = "flex";
   mainGroup.style.flexDirection = "column";
   mainGroup.style.gap = "2px";
-
-  let moreOpen = false;
   const moreToggle = document.createElement("button");
   moreToggle.type = "button";
   moreToggle.style.display = "none";
@@ -724,6 +714,7 @@ export function mountRendererAgentPicker(
   });
   cta.addEventListener("click", () => openConnectionsSettings(trigger));
 
+  let notInstalled = new Set<RendererAgent>();
   let mainAgents: RendererAgent[] = [...enabledAgents];
   let moreAgents: RendererAgent[] = [];
   const regroup = (): void => {
@@ -734,8 +725,12 @@ export function mountRendererAgentPicker(
 
     // Codex is always pinned to Main and isn't tracked by the preference
     // store (it's the always-on default, not offered in Connections'
-    // grouping list).
-    if (enabledSet.has("codex")) {
+    // grouping list). In bound-handoff mode, the current Agent is pinned above
+    // the handoff divider instead of appearing inside Main/More.
+    if (boundHandoffAgent !== null) {
+      seen.add(boundHandoffAgent);
+    }
+    if (enabledSet.has("codex") && !seen.has("codex")) {
       nextMain.push("codex");
       seen.add("codex");
     }
@@ -743,11 +738,16 @@ export function mountRendererAgentPicker(
     // Order follows `groupPreference.list()` — the same order the user just
     // dragged into on the Connections page — not `enabledAgents`'s fixed
     // (host-configured) order, so reordering actually shows up here too.
-    for (const entry of groupPreference.list()) {
+    const catalog = enabledAgents.map((id) => ({
+      id,
+      name: plugins.find((plugin) => plugin.id === id)?.name ?? id,
+    }));
+    for (const entry of groupPreference.list(notInstalled, catalog)) {
       const agent = entry.agent as RendererAgent;
       if (!enabledSet.has(agent) || seen.has(agent)) continue;
       seen.add(agent);
-      (entry.section === "more" ? nextMore : nextMain).push(agent);
+      const section = groupPreference.sectionOf(entry.agent, notInstalled.has(agent));
+      (section === "more" ? nextMore : nextMain).push(agent);
     }
 
     // Defensive: an enabled Agent the preference store hasn't recorded yet
@@ -758,18 +758,43 @@ export function mountRendererAgentPicker(
       nextMain.push(agent);
     }
 
-    mainAgents = nextMain;
-    moreAgents = nextMore;
-    mainGroup.replaceChildren(
-      ...mainAgents
-        .map((agent) => rowsByAgent.get(agent))
-        .filter((el): el is HTMLDivElement => !!el),
-    );
+    // Stable sorting preserves the default/custom order within each section.
+    // Only confirmed missing installations move back, not checking/error states.
+    const installationOrder = (a: RendererAgent, b: RendererAgent): number =>
+      Number(notInstalled.has(a)) - Number(notInstalled.has(b));
+    mainAgents = nextMain.sort(installationOrder);
+    moreAgents = nextMore.sort(installationOrder);
+    const boundRow = boundHandoffAgent ? rowsByAgent.get(boundHandoffAgent) : undefined;
+    boundCurrentGroup.replaceChildren(...(boundRow ? [boundRow] : []));
+    boundCurrentGroup.style.display = boundRow ? "flex" : "none";
+
+    const mainChildren: HTMLElement[] = [];
+    for (const agent of mainAgents) {
+      const row = rowsByAgent.get(agent);
+      if (row) mainChildren.push(row);
+    }
+    mainGroup.replaceChildren(...mainChildren);
     moreRows.replaceChildren(
       ...moreAgents
         .map((agent) => rowsByAgent.get(agent))
         .filter((el): el is HTMLDivElement => !!el),
     );
+    const hasSecondaryRows = mainAgents.length > 0 || moreAgents.length > 0 || showSameHandoff;
+    handoffSeparator.style.display = boundRow && hasSecondaryRows ? "block" : "none";
+    handoffHeading.style.display = boundHandoffAgent && hasSecondaryRows ? "block" : "none";
+    if (boundHandoffAgent && showSameHandoff) {
+      const plugin = plugins.find(({ id }) => id === boundHandoffAgent);
+      sameHandoffIconSlot.replaceChildren(
+        createRendererAgentIcon(boundHandoffAgent, 20, document, plugin),
+      );
+      sameHandoffLabel.textContent = groupMessages.handoffSameLabel(
+        rendererAgentLabel(boundHandoffAgent, plugin),
+      );
+      sameHandoffRow.style.display = "flex";
+    } else {
+      sameHandoffRow.style.display = "none";
+    }
+    handoffFooter.style.display = boundHandoffAgent ? "block" : "none";
     const showMoreGroup = moreAgents.length > 0;
     const showCta = !showMoreGroup && enabledAgents.length > AGENT_GROUP_CTA_THRESHOLD;
     moreToggle.style.display = showMoreGroup ? "flex" : "none";
@@ -778,6 +803,7 @@ export function mountRendererAgentPicker(
     moreLabel.textContent = `${groupMessages.pickerMoreAgentsLabel} (${moreAgents.length})`;
     moreArrow.textContent = moreOpen ? "▾" : "▸";
   };
+  regroupMenu = regroup;
   moreToggle.addEventListener("click", () => {
     moreOpen = !moreOpen;
     regroup();
@@ -785,12 +811,154 @@ export function mountRendererAgentPicker(
   regroup();
   const unsubscribeGroup = groupPreference.subscribe(regroup);
 
-  // The left column holds the Agent list (Main group, More fold, and the
-  // Manage/CTA affordances). The Model pane is mounted to the right of it and
-  // widens the popover when it has rows to show.
-  mainColumn.append(mainGroup, moreToggle, morePanel, cta);
-  menuBody.append(modelPane, mainColumn);
-  menu.append(menuBody);
+  const rolesSection = document.createElement("div");
+  rolesSection.setAttribute("data-codexhost-picker-roles", "");
+  rolesSection.hidden = true;
+  rolesSection.style.display = "none";
+  rolesSection.style.flexDirection = "column";
+  rolesSection.style.gap = "2px";
+  rolesSection.style.paddingBottom = "4px";
+  rolesSection.style.marginBottom = "4px";
+  rolesSection.style.borderBottom = "1px solid rgba(127, 127, 127, 0.16)";
+
+  let currentRoles: readonly PickerRoleOption[] = [];
+  let currentSelectRole: ((roleSlug: string) => void) | null = null;
+  let currentManageRoles: (() => void) | undefined;
+
+  const renderRolesSection = (): void => {
+    const visible =
+      boundHandoffAgent === null && currentRoles.length > 0 && currentSelectRole !== null;
+    rolesSection.hidden = !visible;
+    rolesSection.style.display = visible ? "flex" : "none";
+    if (!visible) {
+      rolesSection.replaceChildren();
+      return;
+    }
+    const isZh = groupMessages.locale === "zh-CN";
+    const header = document.createElement("div");
+    header.style.display = "flex";
+    header.style.alignItems = "center";
+    header.style.justifyContent = "space-between";
+    header.style.padding = "2px 8px 3px";
+    header.style.font = "600 11px/1.2 system-ui, sans-serif";
+    header.style.opacity = "0.65";
+    const title = document.createElement("span");
+    title.textContent = isZh ? "角色" : "Roles";
+    header.append(title);
+    if (currentManageRoles) {
+      const manageBtn = document.createElement("button");
+      manageBtn.type = "button";
+      manageBtn.textContent = isZh ? "管理 →" : "Manage →";
+      manageBtn.style.border = "0";
+      manageBtn.style.padding = "0 2px";
+      manageBtn.style.background = "transparent";
+      manageBtn.style.color = "#6d9fff";
+      manageBtn.style.font = "500 11px/1.2 system-ui, sans-serif";
+      manageBtn.style.cursor = "pointer";
+      manageBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        close();
+        currentManageRoles?.();
+      });
+      header.append(manageBtn);
+    }
+
+    const resolveAvatar = (
+      window as unknown as { __codexhostDesktopRoleAvatarUrlV1?: (avatar: string) => string }
+    ).__codexhostDesktopRoleAvatarUrlV1;
+
+    const nodes: HTMLElement[] = [header];
+    for (const role of currentRoles) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("role", "menuitem");
+      btn.setAttribute("data-codexhost-picker-role", role.slug);
+      btn.style.display = "flex";
+      btn.style.alignItems = "center";
+      btn.style.gap = "8px";
+      btn.style.width = "100%";
+      btn.style.height = "30px";
+      btn.style.padding = "0 8px";
+      btn.style.border = "0";
+      btn.style.borderRadius = "4px";
+      btn.style.background = "transparent";
+      btn.style.color = "inherit";
+      btn.style.font = "500 12.5px/1 system-ui, sans-serif";
+      btn.style.textAlign = "left";
+      btn.style.cursor = "pointer";
+      btn.addEventListener("pointerenter", () => {
+        btn.style.background = "rgba(127, 127, 127, 0.12)";
+      });
+      btn.addEventListener("pointerleave", () => {
+        btn.style.background = "transparent";
+      });
+
+      const avatarSrc = resolveAvatar?.(role.avatar) ?? "";
+      if (avatarSrc) {
+        const img = document.createElement("img");
+        img.src = avatarSrc;
+        img.alt = "";
+        img.width = 18;
+        img.height = 18;
+        img.style.width = "18px";
+        img.style.height = "18px";
+        img.style.borderRadius = "5px";
+        img.style.objectFit = "cover";
+        img.style.flex = "none";
+        btn.append(img);
+      } else {
+        const fallback = document.createElement("span");
+        fallback.textContent = role.name.slice(0, 1);
+        fallback.style.display = "inline-flex";
+        fallback.style.alignItems = "center";
+        fallback.style.justifyContent = "center";
+        fallback.style.width = "18px";
+        fallback.style.height = "18px";
+        fallback.style.borderRadius = "5px";
+        fallback.style.background = "rgba(127, 127, 127, 0.18)";
+        fallback.style.fontSize = "11px";
+        fallback.style.flex = "none";
+        btn.append(fallback);
+      }
+
+      const nameEl = document.createElement("span");
+      nameEl.textContent = role.name;
+      nameEl.style.flex = "1 1 auto";
+      nameEl.style.minWidth = "0";
+      nameEl.style.overflow = "hidden";
+      nameEl.style.textOverflow = "ellipsis";
+      nameEl.style.whiteSpace = "nowrap";
+      btn.append(nameEl);
+
+      const plugin = plugins.find((item) => item.id === role.harnessId);
+      const harnessTag = document.createElement("span");
+      harnessTag.textContent = rendererAgentLabel(role.harnessId as RendererAgent, plugin);
+      harnessTag.style.fontSize = "10.5px";
+      harnessTag.style.opacity = "0.55";
+      harnessTag.style.flex = "none";
+      btn.append(harnessTag);
+
+      btn.addEventListener("click", () => {
+        close();
+        currentSelectRole?.(role.slug);
+      });
+      nodes.push(btn);
+    }
+    rolesSection.replaceChildren(...nodes);
+  };
+
+  menu.append(
+    rolesSection,
+    boundCurrentGroup,
+    handoffSeparator,
+    handoffHeading,
+    sameHandoffRow,
+    mainGroup,
+    moreToggle,
+    morePanel,
+    cta,
+    handoffFooter,
+  );
   root.append(trigger, menu);
 
   const onTriggerClick = (): void => {
@@ -803,9 +971,9 @@ export function mountRendererAgentPicker(
     open(event.key === "ArrowUp" ? "last" : "first");
   };
   const onMenuKeyDown = (event: KeyboardEvent): void => {
-    const buttons = visibleAgentOrder()
-      .map((agent) => options[agent]?.button)
-      .filter((button): button is HTMLButtonElement => button !== undefined && !button.disabled);
+    const buttons = [
+      ...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"], [role="menuitem"]'),
+    ].filter((button) => !button.disabled && !button.closest<HTMLElement>("[hidden]"));
     const current = event.target instanceof Element ? event.target.closest("button") : null;
     const index = buttons.indexOf(current as HTMLButtonElement);
     if (event.key === "Escape") {
@@ -847,21 +1015,53 @@ export function mountRendererAgentPicker(
     trigger,
     iconSlot,
     spinner,
-    modelLabel,
+    ownershipError,
     menu,
-    modelPane,
     agents: [...enabledAgents],
+    plugins,
     options,
-    onSelectModel: (modelId) => onSelectModelHandler(modelId),
-    onSelectThinking: (thinkingOptionId) => onSelectThinkingHandler(thinkingOptionId),
-    onSelectDefaultThinking: () => onSelectDefaultThinkingHandler(),
-    setModelPane(state) {
-      modelPaneState = state;
-      renderModelPane();
+    updateAvailability(availability) {
+      const next = new Set(
+        enabledAgents.filter(
+          (agent) => agent !== "codex" && availability[agent] === "notInstalled",
+        ),
+      );
+      if (next.size === notInstalled.size && [...next].every((agent) => notInstalled.has(agent))) {
+        return;
+      }
+      notInstalled = next;
+      regroup();
+    },
+    setRoles(roles, onSelectRole, onManageRoles) {
+      currentRoles = roles;
+      currentSelectRole = onSelectRole;
+      currentManageRoles = onManageRoles;
+      renderRolesSection();
+    },
+    setSpinnerActive,
+    setBoundHandoff(agent, sameHandoff) {
+      if (boundHandoffAgent === agent && showSameHandoff === sameHandoff) return;
+      boundHandoffAgent = agent;
+      showSameHandoff = sameHandoff;
+      regroup();
+      renderRolesSection();
+    },
+    showSwitchFailure() {
+      switchFailureNotice ??= mountRendererModelSelectionNotice(trigger);
+      if (groupMessages.locale === "zh-CN") {
+        switchFailureNotice.show("无法切换 Agent", "当前草稿暂时无法使用所选 Agent。");
+      } else {
+        switchFailureNotice.show(
+          "Couldn’t switch Agent",
+          "The selected Agent isn’t available for this draft.",
+        );
+      }
     },
     close,
     dispose() {
       close();
+      spinnerAnimation?.cancel();
+      switchFailureNotice?.dispose();
       unsubscribeGroup();
       trigger.removeEventListener("click", onTriggerClick);
       trigger.removeEventListener("keydown", onTriggerKeyDown);
@@ -881,56 +1081,71 @@ export function renderRendererAgentPicker(
   adapterState: RendererAdapterStatus["state"],
   switching: boolean,
   availability: AgentAvailability = {},
-  modelPane?: AgentModelPaneState,
+  currentCodexAccount: CodexAccountSummary | null = null,
+  ownershipError = false,
+  handoffAvailable = false,
 ): RendererAgentPickerView {
+  const effectiveHandoff = handoffAvailable && !ownershipError;
   const view = rendererAgentPickerView(
     state,
     adapterState,
     switching,
     control.agents,
     availability,
+    control.plugins.find(({ id }) => id === state.agent),
+    effectiveHandoff,
   );
+  const boundHandoff = state.phase === "locked" && effectiveHandoff;
+  const hasOtherReady =
+    boundHandoff &&
+    control.agents.some((agent) => agent !== state.agent && !(view.optionDisabled[agent] ?? true));
+  control.updateAvailability(availability);
+  control.setBoundHandoff(boundHandoff ? state.agent : null, boundHandoff && !hasOtherReady);
   if (control.iconSlot.dataset.agent !== state.agent) {
-    control.iconSlot.replaceChildren(createRendererAgentIcon(state.agent));
+    control.iconSlot.replaceChildren(
+      createRendererAgentIcon(
+        state.agent,
+        20,
+        document,
+        control.plugins.find(({ id }) => id === state.agent),
+      ),
+    );
     control.iconSlot.dataset.agent = state.agent;
   }
-  control.trigger.disabled = view.triggerDisabled;
+  control.trigger.disabled = view.triggerDisabled || ownershipError;
   control.trigger.setAttribute("aria-busy", String(switching));
   control.trigger.setAttribute(
     "aria-label",
-    state.phase === "locked" ? `Agent: ${view.label}` : `Select Agent, current ${view.label}`,
+    ownershipError
+      ? pickerGroupMessages().ownershipErrorLabel
+      : state.phase === "locked" && !effectiveHandoff
+        ? `Agent: ${view.label}`
+        : `Select Agent, current ${view.label}`,
   );
+  control.trigger.title = ownershipError
+    ? pickerGroupMessages().ownershipErrorLabel
+    : rendererAgentPickerTooltip(
+        state,
+        currentCodexAccount ?? undefined,
+        control.plugins.find(({ id }) => id === state.agent),
+        effectiveHandoff,
+      );
   control.trigger.style.cursor = control.trigger.disabled ? "not-allowed" : "pointer";
   control.trigger.style.opacity = control.trigger.disabled && !switching ? "0.72" : "1";
-  control.iconSlot.style.display = switching ? "none" : "inline-flex";
-  control.spinner.style.display = switching ? "block" : "none";
-  if (view.triggerDisabled) control.close();
-
-  // Pill Model segment: shown once the current Agent's catalog view exists,
-  // regardless of whether the picker is open — the pane is only one half of
-  // the same view. Codex keeps its native Model control, so the segment stays
-  // hidden there. The chevron appears with it to mark the pill as a trigger.
-  if (modelPane) control.setModelPane(modelPane);
-  const panePresentation = agentModelPanePresentation(modelPane);
-  const pillModelLabel = state.agent === "codex" ? "" : panePresentation.modelLabel;
-  const pillSecondary = state.agent === "codex" ? undefined : panePresentation.thinkingLabel;
-  const pillText = [pillModelLabel, pillSecondary].filter(Boolean).join(" · ");
-  control.modelLabel.textContent = pillText;
-  control.modelLabel.hidden = pillText === "";
-  const pillDivider = control.modelLabel.previousElementSibling;
-  if (pillDivider instanceof HTMLElement) pillDivider.hidden = pillText === "";
-  const pillChevron = control.modelLabel.nextElementSibling;
-  if (pillChevron instanceof HTMLElement) pillChevron.hidden = pillText === "";
-  control.trigger.setAttribute(
-    "aria-label",
-    `Agent: ${view.label}${pillText ? `, Model: ${pillText}` : ""}`,
-  );
-  control.trigger.title = `Agent: ${view.label}${pillText ? `, Model: ${pillText}` : ""}`;
+  control.iconSlot.style.display = switching || ownershipError ? "none" : "inline-flex";
+  if (control.setSpinnerActive) control.setSpinnerActive(switching);
+  else control.spinner.style.display = switching ? "block" : "none";
+  control.ownershipError.style.display = ownershipError && !switching ? "block" : "none";
+  if (control.trigger.disabled) control.close();
 
   for (const agent of control.agents) {
     const option = control.options[agent];
     if (!option) continue;
     const selected = agent === state.agent;
+    const externalAgent = agent !== "codex" ? (agent as ExternalRendererAgent) : null;
+    const showInstall = externalAgent !== null && view.downloadVisible[externalAgent] === true;
+    const showError = externalAgent !== null && view.errorVisible[externalAgent] === true;
+    const actionVisible = showInstall || showError;
     option.button.disabled = view.optionDisabled[agent] ?? true;
     option.button.setAttribute("aria-checked", String(selected));
     option.button.setAttribute("aria-pressed", String(selected));
@@ -938,11 +1153,10 @@ export function renderRendererAgentPicker(
     option.button.style.cursor = option.button.disabled ? "not-allowed" : "pointer";
     option.button.style.opacity = option.button.disabled && !selected ? "0.5" : "1";
     option.check.style.visibility = selected ? "visible" : "hidden";
+    option.swap.style.visibility =
+      boundHandoff && !selected && !option.button.disabled && !actionVisible ? "visible" : "hidden";
     if (option.action) {
-      const externalAgent = agent as ExternalRendererAgent;
-      const showInstall = view.downloadVisible[externalAgent] === true;
-      const showError = view.errorVisible[externalAgent] === true;
-      const visible = showInstall || showError;
+      const visible = actionVisible;
       option.action.hidden = false;
       option.action.disabled = !visible;
       option.action.style.display = "inline-flex";
@@ -954,7 +1168,10 @@ export function renderRendererAgentPicker(
         option.action.style.color = "#f87171";
         option.action.style.font = "800 13px/1 system-ui, sans-serif";
         option.action.style.opacity = "1";
-        const label = `${RENDERER_AGENT_LABELS[agent]} connection error — open Settings for details`;
+        const label = `${rendererAgentLabel(
+          agent,
+          control.plugins.find(({ id }) => id === agent),
+        )} connection error — open Settings for details`;
         option.action.setAttribute("aria-label", label);
         option.action.title = label;
       } else {
@@ -963,7 +1180,10 @@ export function renderRendererAgentPicker(
         option.action.style.color = "inherit";
         option.action.style.font = "600 18px/1 system-ui, sans-serif";
         option.action.style.opacity = "0.72";
-        const label = `Install ${RENDERER_AGENT_LABELS[agent]}`;
+        const label = `Install ${rendererAgentLabel(
+          agent,
+          control.plugins.find(({ id }) => id === agent),
+        )}`;
         option.action.setAttribute("aria-label", label);
         option.action.title = label;
       }

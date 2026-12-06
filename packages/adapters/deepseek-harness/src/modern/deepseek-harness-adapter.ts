@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+import { isDeepSeekSemVer } from "../generation-selector.js";
+import { deepSeekHarnessCommandCatalog } from "../harness-commands.js";
 
 import {
   sanitizeDiagnosticTail,
@@ -24,7 +28,7 @@ import {
   type HarnessPermissionModeId,
 } from "@codexhost/shared-contracts";
 
-import type { DeepSeekModelSelection } from "../model-catalog.js";
+import { normalizeStoredDeepSeekModelRef, type DeepSeekModelSelection } from "../model-catalog.js";
 
 import {
   loadModernModelCatalog,
@@ -41,6 +45,7 @@ import {
 } from "./configuration.js";
 import { ModernControlStore, ModernControlStoreError } from "./control-store.js";
 import { ModernEventGateway, ModernEventGatewayError } from "./event-gateway.js";
+import { clearInheritedForkInbox, pendingForkInboxIds } from "./fork-inbox.js";
 import {
   matchesModernForkHistory,
   ModernHistoryError,
@@ -56,6 +61,12 @@ import {
   type ModernJournalRemote,
 } from "./journal.js";
 import { loadModernPermissionModeCatalog, ModernPermissionModeError } from "./permission-modes.js";
+import {
+  deepSeekModernProfile,
+  supportsDeepSeekDelegationBridge,
+  type DeepSeekModernVersion,
+  type DeepSeekModernProfile,
+} from "../profiles/profile.js";
 import {
   ModernRemoteConnection,
   ModernRemoteConnectionError,
@@ -84,11 +95,21 @@ interface ParsedModernForkInput {
 interface ModernForkExpectation extends ParsedModernForkInput {
   readonly childSessionId: string;
   readonly atSeq: number;
-  readonly minimumSeedLength: number;
-  readonly exactSeedLength?: number;
+  /** V4 seeds exactly the events through the checkpoint's `turn/end`. */
+  readonly seedLength: number;
 }
 
+type ModernRollbackPlan =
+  | {
+      readonly kind: "fork";
+      readonly input: ParsedModernForkInput;
+      readonly agentPreset: string;
+    }
+  | { readonly kind: "create"; readonly agentPreset: string };
+
 export interface ModernDeepSeekHarnessAdapterOptions extends ModernRemoteConnectionOptions {
+  /** Probed CLI version; Native references and checkpoints record it as their locator. */
+  readonly version: DeepSeekModernVersion;
   readonly toolOutputLimit?: number;
   readonly maxEvents?: number;
   readonly maxHistoryBytes?: number;
@@ -96,10 +117,13 @@ export interface ModernDeepSeekHarnessAdapterOptions extends ModernRemoteConnect
   readonly recoveryOpenTimeoutMs?: number;
   readonly promptCorrelationGraceMs?: number;
   readonly acceptedCorrelationTimeoutMs?: number;
+  /** Receives a private retirement barrier; close() separately retains cleanup diagnostics. */
+  readonly onFault?: (error: HarnessError, retire?: () => Promise<void>) => void;
 }
 
 export interface ModernConnectionLike extends ModernJournalRemote {
   readonly stderrTail?: string;
+  readonly processStopped?: boolean;
   call<T>(
     endpoint: string,
     args: Readonly<Record<string, unknown>>,
@@ -107,8 +131,10 @@ export interface ModernConnectionLike extends ModernJournalRemote {
     options?: ModernRemoteCallOptions,
   ): Promise<ModernRemoteResult<T>>;
   connect(): Promise<void>;
+  setSessionEnvironment?(sessionId: string, environment?: NodeJS.ProcessEnv): Promise<void>;
   onFault(listener: (error: ModernRemoteConnectionError) => void): () => void;
   openWebUi?(): Promise<void>;
+  flushSession(sessionId: string, signal?: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -126,19 +152,33 @@ const DEFAULT_DEPENDENCIES: ModernDeepSeekHarnessAdapterDependencies = {
 
 /** Exact Modern Adapter assembly over the managed Web Remote. */
 export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
+  readonly normalizeStoredModelRef: NonNullable<HarnessAdapter["normalizeStoredModelRef"]> = (
+    ref,
+    catalog,
+  ) => {
+    const snapshot = this.#catalog;
+    if (snapshot && isDeepStrictEqual(snapshot.catalog, catalog)) {
+      return normalizeStoredDeepSeekModelRef(ref, snapshot.index);
+    }
+  };
+  readonly commandCatalog = deepSeekHarnessCommandCatalog();
   readonly harnessId: HarnessId = DEEPSEEK_HARNESS_ID;
   readonly sessionImport: HarnessSessionImportCapability = Object.freeze({
     listCandidates: () => this.#listSessionImportCandidates(),
   });
   readonly webUi?: HarnessWebUiAction;
   readonly #connection: ModernConnectionLike;
+  readonly #profile: DeepSeekModernProfile;
   readonly #control: ModernControlStore;
   readonly #events: ModernEventGateway;
   readonly #dependencies: ModernDeepSeekHarnessAdapterDependencies;
   readonly #options: ModernDeepSeekHarnessAdapterOptions;
   readonly #inflight = new Set<Promise<unknown>>();
+  readonly #opening = new Set<Promise<HarnessResult<HarnessSession>>>();
+  readonly #openingCleanupFailures: unknown[] = [];
   readonly #sessionIds = new Set<string>();
   readonly #sessions = new Set<ModernHarnessSession>();
+  readonly #pendingRevocations = new Set<string>();
   readonly #removeConnectionFaultListener: () => void;
   readonly #lifetime = new AbortController();
   #accepting = true;
@@ -149,9 +189,12 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
   #permissionModesPromise:
     Promise<Awaited<ReturnType<typeof loadModernPermissionModeCatalog>>> | undefined;
   #closePromise: Promise<void> | undefined;
+  #faultStopPromise: Promise<void> | undefined;
   #fault: HarnessError | undefined;
   #declaredEventFailure: HarnessError | undefined;
+  #faultNotified = false;
   #normalClose = false;
+  #processStopped = false;
   #eventRecovery: Promise<void> | undefined;
   #eventReplacementUsed = false;
 
@@ -160,8 +203,18 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     dependencies: Partial<ModernDeepSeekHarnessAdapterDependencies> = {},
   ) {
     this.#options = options;
+    this.#profile = deepSeekModernProfile(options.version);
     this.#dependencies = { ...DEFAULT_DEPENDENCIES, ...dependencies };
-    this.#connection = this.#dependencies.createConnection(options);
+    const connectionOptions: ModernRemoteConnectionOptions & {
+      version?: string;
+      onFault?: (error: HarnessError) => void;
+    } = {
+      ...options,
+      delegationBridge: supportsDeepSeekDelegationBridge(options.version),
+    };
+    delete connectionOptions.version;
+    delete connectionOptions.onFault;
+    this.#connection = this.#dependencies.createConnection(connectionOptions);
     if (options.openWebUi && this.#connection.openWebUi) {
       this.webUi = Object.freeze({
         open: () => this.#track(this.#openWebUi()),
@@ -188,7 +241,9 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     if (!this.#accepting) return Promise.resolve({ ok: false, error: this.#stoppedError() });
     const rejected = validateOpen(input);
     if (rejected) return Promise.resolve({ ok: false, error: rejected });
-    return this.#track(this.#open(input));
+    const opening = this.#open(input).finally(() => this.#opening.delete(opening));
+    this.#opening.add(opening);
+    return this.#track(opening);
   }
 
   close(): Promise<void> {
@@ -196,14 +251,10 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
       this.#accepting = false;
       const failure = this.#declaredEventFailure;
       if (failure) {
-        this.#closePromise = (async () => {
-          await this.#events.fail(failure).catch(() => undefined);
-          await this.#performClose(this.#fault ?? failure);
-        })();
-      } else {
-        this.#normalClose = true;
-        this.#closePromise = this.#performClose();
+        return this.#startFaultClose(failure, true);
       }
+      this.#normalClose = true;
+      this.#closePromise = this.#performNormalClose();
     }
     return this.#closePromise;
   }
@@ -266,12 +317,18 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     let forkExpectation: ModernForkExpectation | undefined;
     try {
       const cwd = path.resolve(input.cwd);
-      const forkInput = input.kind === "fork" ? parseModernForkInput(input) : undefined;
+      let forkInput =
+        input.kind === "fork" ? parseModernForkInput(input, this.#profile) : undefined;
+      const rollbackSourceSessionId =
+        input.kind === "rollbackLastTurn"
+          ? modernSessionId(input.sourceRef, "roll back")
+          : undefined;
+      let rollbackPlan: ModernRollbackPlan | undefined;
       let sessionId =
         input.kind === "create"
           ? `session-${this.#dependencies.randomUUID()}`
           : input.kind === "resume"
-            ? resumeSessionId(input)
+            ? modernSessionId(input.nativeRef, "resume")
             : undefined;
       if (sessionId) {
         if (this.#sessionIds.has(sessionId)) {
@@ -305,8 +362,28 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
       }
       this.#assertAccepting();
 
+      if (rollbackSourceSessionId) {
+        rollbackPlan = await this.#resolveLastTurnRollback(rollbackSourceSessionId, cwd, catalog);
+        if (rollbackPlan.kind === "fork") {
+          forkInput = rollbackPlan.input;
+        } else {
+          sessionId = `session-${this.#dependencies.randomUUID()}`;
+          if (sessionId === rollbackSourceSessionId || this.#sessionIds.has(sessionId)) {
+            throw new AdapterOperationError({
+              code: "sessionBusy",
+              message: "DeepSeek Harness Session is already loaded",
+              retryable: true,
+            });
+          }
+          this.#sessionIds.add(sessionId);
+          reservedSessionId = sessionId;
+          detachControl = this.#control.attach(sessionId);
+        }
+        this.#assertAccepting();
+      }
+
       if (forkInput) {
-        forkExpectation = await this.#forkSession(forkInput, cwd);
+        forkExpectation = await this.#forkSession(forkInput, cwd, catalog);
         sessionId = forkExpectation.childSessionId;
         if (this.#sessionIds.has(sessionId)) {
           throw forkProtocolError();
@@ -316,10 +393,20 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         detachControl = this.#control.attach(sessionId);
         this.#assertAccepting();
       }
-      if (!sessionId) throw new Error("unreachable Session open mode");
+      if (!sessionId) {
+        throw new Error("unreachable Session open mode");
+      }
+      if (this.#pendingRevocations.has(sessionId)) {
+        await this.#clearSessionEnvironment(sessionId);
+        this.#assertAccepting();
+      }
 
-      if (input.kind === "create") {
-        await this.#createSession(sessionId, cwd);
+      if (input.kind === "create" || rollbackPlan?.kind === "create") {
+        await this.#createSession(
+          sessionId,
+          cwd,
+          rollbackPlan?.kind === "create" ? rollbackPlan.agentPreset : undefined,
+        );
         this.#assertAccepting();
         if (createConfiguration?.model) {
           await selectModernModel(
@@ -354,7 +441,43 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         this.#journalOptions(),
       );
       this.#assertAccepting();
-      if (forkExpectation) await this.#verifyForkJournal(forkExpectation, journal, cwd);
+      if (forkExpectation) {
+        await this.#verifyForkJournal(forkExpectation, journal, cwd, catalog);
+        if (await clearInheritedForkInbox(this.#connection, journal, this.#lifetime.signal)) {
+          await journal.close();
+          journal = await openModernJournal(
+            this.#connection,
+            { sessionId, cwd },
+            this.#journalOptions(),
+          );
+          await this.#verifyForkJournal(forkExpectation, journal, cwd, catalog);
+          if (pendingForkInboxIds(journal).length !== 0) throw forkProtocolError();
+          await this.#connection.flushSession(sessionId, this.#lifetime.signal);
+        }
+      }
+      if (rollbackPlan) {
+        if (currentModernAgentPreset(journal) !== rollbackPlan.agentPreset) {
+          throw rollbackProtocolError();
+        }
+        if (rollbackPlan.kind === "create") {
+          const replacement = projectModernHistory({
+            modelIndex: catalog.index,
+            harnessId: this.harnessId,
+            sessionId,
+            events: journal.events,
+            profile: this.#profile,
+            ...(this.#options.toolOutputLimit === undefined
+              ? {}
+              : { toolOutputLimit: this.#options.toolOutputLimit }),
+            ...(this.#options.maxEvents === undefined
+              ? {}
+              : { maxEvents: this.#options.maxEvents }),
+          });
+          if (replacement.incompleteTurn || replacement.snapshot.turns.length !== 0) {
+            throw rollbackProtocolError();
+          }
+        }
+      }
       this.#control.seed(sessionId, journal.projections);
       this.#assertAccepting();
       const openedConfiguration = readModernConfigurationSnapshot({
@@ -364,6 +487,7 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
           harnessId: this.harnessId,
           nativeSessionId: sessionId,
           formatVersion: 1,
+          locator: { dshVersion: this.#profile.version },
         }),
         modelCatalog: catalog,
         permissionModes,
@@ -377,6 +501,8 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         });
       }
 
+      await this.#connection.setSessionEnvironment?.(sessionId, input.environment);
+      this.#assertAccepting();
       const openedSession = new ModernHarnessSession({
         remote: this.#connection,
         journal,
@@ -385,6 +511,8 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         modelCatalog: catalog,
         permissionModes,
         sessionId,
+        flushSession: () => this.#connection.flushSession(sessionId),
+        managedProcessStop: () => this.#faultStopPromise,
         randomUUID: this.#dependencies.randomUUID,
         now: this.#dependencies.now,
         ...(this.#options.toolOutputLimit === undefined
@@ -406,11 +534,15 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         ...(this.#options.acceptedCorrelationTimeoutMs === undefined
           ? {}
           : { acceptedCorrelationTimeoutMs: this.#options.acceptedCorrelationTimeoutMs }),
-        onClosed: () => {
+        onClosed: async () => {
           detachControl?.();
           detachControl = undefined;
-          this.#sessionIds.delete(sessionId);
-          this.#sessions.delete(openedSession);
+          try {
+            await this.#clearSessionEnvironment(sessionId);
+          } finally {
+            this.#sessions.delete(openedSession);
+            this.#sessionIds.delete(sessionId);
+          }
         },
       });
       session = openedSession;
@@ -418,24 +550,54 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
       this.#sessions.add(openedSession);
       await this.#startEvents();
       this.#assertAccepting();
+      if (input.kind === "resume" && input.permissionModeId) {
+        const restored = await openedSession.execute({
+          type: "permissionMode.select",
+          permissionModeId: input.permissionModeId,
+        });
+        if (!restored.ok) throw new AdapterOperationError(restored.error);
+      }
       return { ok: true, value: openedSession };
     } catch (error) {
-      await session?.close().catch(() => undefined);
+      let cleanupFailure: HarnessError | undefined;
+      const recordCleanupFailure = (closeError: unknown): void => {
+        cleanupFailure = toHarnessError(closeError, "unavailable");
+        if (!this.#accepting) {
+          this.#openingCleanupFailures.push(closeError);
+        }
+      };
+      if (session) {
+        await session.closeForAdapter().catch(recordCleanupFailure);
+      }
       await journal?.close().catch(() => undefined);
-      detachControl?.();
-      if (reservedSessionId) this.#sessionIds.delete(reservedSessionId);
-      const failure = toHarnessError(error, "nativeFailure");
+      if (!session && reservedSessionId) {
+        await this.#clearSessionEnvironment(reservedSessionId).catch(recordCleanupFailure);
+        detachControl?.();
+        this.#sessionIds.delete(reservedSessionId);
+      }
+      let failure = toHarnessError(error, "nativeFailure");
       if (forkExpectation) {
-        return {
-          ok: false,
-          error: { code: failure.code, message: FORK_ORPHAN_MESSAGE, retryable: false },
-        };
+        failure = { code: failure.code, message: FORK_ORPHAN_MESSAGE, retryable: false };
+      } else if (input.kind === "fork") {
+        failure = { ...failure, retryable: false };
+      }
+      if (cleanupFailure) {
+        failure = sanitizedHarnessError({
+          ...failure,
+          message: `${failure.message}; Session cleanup was not confirmed: ${cleanupFailure.message}`,
+        });
       }
       return {
         ok: false,
-        error: input.kind === "fork" ? { ...failure, retryable: false } : failure,
+        error: failure,
       };
     }
+  }
+
+  async #clearSessionEnvironment(sessionId: string): Promise<void> {
+    this.#pendingRevocations.add(sessionId);
+    await this.#connection.setSessionEnvironment?.(sessionId);
+    this.#pendingRevocations.delete(sessionId);
   }
 
   async #openWebUi(): Promise<HarnessResult<void>> {
@@ -451,16 +613,26 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     }
   }
 
-  async #createSession(requestedSessionId: string, cwd: string): Promise<void> {
+  async #createSession(
+    requestedSessionId: string,
+    cwd: string,
+    agentPreset?: string,
+  ): Promise<void> {
     const result = await this.#connection.call<unknown>("session/create", {
-      request: { sessionId: requestedSessionId, cwd },
+      request: {
+        sessionId: requestedSessionId,
+        cwd,
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+      },
     });
     if (!result.ok) throw new AdapterOperationError(remoteFailure("session/create", result.error));
     if (
       !isRecord(result.value) ||
       !hasExactOptionalKeys(result.value, ["sessionId"], ["agentPreset"]) ||
       result.value.sessionId !== requestedSessionId ||
-      (Object.hasOwn(result.value, "agentPreset") && typeof result.value.agentPreset !== "string")
+      (Object.hasOwn(result.value, "agentPreset") &&
+        typeof result.value.agentPreset !== "string") ||
+      (agentPreset !== undefined && result.value.agentPreset !== agentPreset)
     ) {
       throw new AdapterOperationError({
         code: "protocolError",
@@ -470,7 +642,67 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     }
   }
 
-  async #forkSession(input: ParsedModernForkInput, cwd: string): Promise<ModernForkExpectation> {
+  async #resolveLastTurnRollback(
+    sourceSessionId: string,
+    cwd: string,
+    catalog: ModernModelCatalogSnapshot,
+  ): Promise<ModernRollbackPlan> {
+    const source = await openModernJournal(
+      this.#connection,
+      { sessionId: sourceSessionId, cwd },
+      this.#journalOptions(),
+    );
+    try {
+      const projected = projectModernHistory({
+        modelIndex: catalog.index,
+        harnessId: this.harnessId,
+        sessionId: sourceSessionId,
+        events: source.events,
+        profile: this.#profile,
+        ...(this.#options.toolOutputLimit === undefined
+          ? {}
+          : { toolOutputLimit: this.#options.toolOutputLimit }),
+        ...(this.#options.maxEvents === undefined ? {} : { maxEvents: this.#options.maxEvents }),
+      });
+      if (projected.incompleteTurn) {
+        throw new AdapterOperationError({
+          code: "sessionBusy",
+          message: "DeepSeek Harness Native Session has an active Turn",
+          retryable: true,
+        });
+      }
+      if (projected.snapshot.turns.length === 0) {
+        throw new AdapterOperationError({
+          code: "invalidState",
+          message: "DeepSeek Harness Native Session has no Turn to roll back",
+          retryable: false,
+        });
+      }
+      const agentPreset = currentModernAgentPreset(source);
+      const retained = projected.snapshot.turns.at(-2);
+      if (retained) {
+        const checkpointId = retained.checkpoint?.checkpointId;
+        if (!checkpointId) throw forkCheckpointError();
+        return {
+          kind: "fork",
+          input: { sourceSessionId, checkpointId },
+          agentPreset,
+        };
+      }
+      return {
+        kind: "create",
+        agentPreset,
+      };
+    } finally {
+      await source.close();
+    }
+  }
+
+  async #forkSession(
+    input: ParsedModernForkInput,
+    cwd: string,
+    catalog: ModernModelCatalogSnapshot,
+  ): Promise<ModernForkExpectation> {
     const source = await openModernJournal(
       this.#connection,
       {
@@ -480,15 +712,16 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
       this.#journalOptions(),
     );
     let atSeq: number;
-    let minimumSeedLength: number;
-    let exactSeedLength: number | undefined;
+    let seedLength: number;
     try {
-      const boundary = resolveModernForkBoundary(source.events, input.checkpointId);
+      const boundary = resolveModernForkBoundary(source.events, input.checkpointId, this.#profile);
       if (!boundary) throw forkCheckpointError();
       const projected = projectModernHistory({
+        modelIndex: catalog.index,
         harnessId: this.harnessId,
         sessionId: input.sourceSessionId,
         events: boundary.events,
+        profile: this.#profile,
         ...(this.#options.toolOutputLimit === undefined
           ? {}
           : { toolOutputLimit: this.#options.toolOutputLimit }),
@@ -501,10 +734,7 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         throw forkCheckpointError();
       }
       atSeq = boundary.atSeq;
-      minimumSeedLength = boundary.events.length;
-      if (boundary.events.length < source.events.length) {
-        exactSeedLength = boundary.events.length;
-      }
+      seedLength = boundary.events.length;
     } finally {
       await source.close();
     }
@@ -529,8 +759,7 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
       ...input,
       childSessionId: result.value.sessionId,
       atSeq,
-      minimumSeedLength,
-      ...(exactSeedLength === undefined ? {} : { exactSeedLength }),
+      seedLength,
     };
   }
 
@@ -538,14 +767,16 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     expected: ModernForkExpectation,
     child: ModernJournal,
     cwd: string,
+    catalog: ModernModelCatalogSnapshot,
   ): Promise<void> {
-    const seedLength = child.header.seedLength;
+    const seedLength = child.inheritedEventCount;
     if (
-      child.header.parentSession !== expected.sourceSessionId ||
+      // DSH 0.2.2 writes ordinary Fork children without their source; the
+      // inherited prefix below is still compared event by event.
+      (child.header.parentSession !== undefined &&
+        child.header.parentSession !== expected.sourceSessionId) ||
       child.header.cwd !== cwd ||
-      seedLength === undefined ||
-      seedLength < expected.minimumSeedLength ||
-      (expected.exactSeedLength !== undefined && seedLength !== expected.exactSeedLength)
+      seedLength !== expected.seedLength
     ) {
       throw forkProtocolError();
     }
@@ -561,23 +792,27 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     try {
       if (source.events.length < seedLength) throw forkProtocolError();
       const inherited = source.events.slice(0, seedLength);
-      const boundary = resolveModernForkBoundary(inherited, expected.checkpointId);
+      const boundary = resolveModernForkBoundary(inherited, expected.checkpointId, this.#profile);
       if (!boundary || boundary.atSeq !== expected.atSeq || boundary.events.length !== seedLength) {
         throw forkProtocolError();
       }
       const expectedProjection = projectModernHistory({
+        modelIndex: catalog.index,
         harnessId: this.harnessId,
         sessionId: expected.sourceSessionId,
         events: inherited,
+        profile: this.#profile,
         ...(this.#options.toolOutputLimit === undefined
           ? {}
           : { toolOutputLimit: this.#options.toolOutputLimit }),
         ...(this.#options.maxEvents === undefined ? {} : { maxEvents: this.#options.maxEvents }),
       });
       const childProjection = projectModernHistory({
+        modelIndex: catalog.index,
         harnessId: this.harnessId,
         sessionId: expected.childSessionId,
         events: child.events,
+        profile: this.#profile,
         ...(this.#options.toolOutputLimit === undefined
           ? {}
           : { toolOutputLimit: this.#options.toolOutputLimit }),
@@ -588,7 +823,7 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
         expectedProjection.incompleteTurn !== undefined ||
         expectedProjection.snapshot.turns.at(-1)?.checkpoint?.checkpointId !==
           expected.checkpointId ||
-        !matchesModernForkHistory(inherited, child.events) ||
+        !matchesModernForkHistory(inherited, child.events, this.#profile) ||
         childProjection.incompleteTurn !== undefined ||
         turns.length !== expectedProjection.snapshot.turns.length ||
         turns.at(-1)?.checkpoint?.checkpointId !== expected.checkpointId ||
@@ -607,6 +842,7 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
 
   #journalOptions(): ModernJournalOptions {
     return {
+      profile: this.#profile,
       ...(this.#options.maxEvents === undefined ? {} : { maxEvents: this.#options.maxEvents }),
       ...(this.#options.maxHistoryBytes === undefined
         ? {}
@@ -643,7 +879,7 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
       return Promise.resolve(this.#permissionModes ?? null);
     }
     if (this.#permissionModesPromise) return this.#permissionModesPromise;
-    const operation = loadModernPermissionModeCatalog(this.#connection)
+    const operation = loadModernPermissionModeCatalog(this.#connection, this.#lifetime.signal)
       .then((catalog) => {
         this.#permissionModes = catalog;
         this.#permissionModesLoaded = true;
@@ -690,21 +926,36 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     });
   }
 
+  #notifyFault(error: HarnessError): void {
+    if (this.#faultNotified) return;
+    this.#faultNotified = true;
+    try {
+      this.#options.onFault?.(error, () => this.#retire());
+    } catch {
+      // An outer lifecycle observer cannot disrupt fault cleanup.
+    }
+  }
+
   #fail(error: HarnessError): void {
     if (this.#fault || this.#normalClose) return;
     const failure = sanitizedHarnessError(error);
     this.#fault = failure;
     this.#accepting = false;
     this.#lifetime.abort(new Error("DeepSeek Harness Adapter faulted"));
+    this.#startFaultClose(failure);
+    // Nobody awaits fault cleanup here; its failure belongs to whoever calls close() later.
+    this.#closePromise?.catch(() => undefined);
     for (const session of this.#sessions) session.fault(failure);
-    this.#closePromise ??= this.#performClose(failure);
+    this.#notifyFault(failure);
   }
 
   #sealEventFailure(error: HarnessError): void {
     if (this.#fault || this.#normalClose || this.#declaredEventFailure) return;
-    this.#declaredEventFailure = sanitizedHarnessError(error);
+    const failure = sanitizedHarnessError(error);
+    this.#declaredEventFailure = failure;
     this.#accepting = false;
     this.#lifetime.abort(new Error("DeepSeek Harness event gateway failed"));
+    this.#notifyFault(failure);
   }
 
   #recoverEvents(error: ModernEventGatewayError): void {
@@ -732,21 +983,99 @@ export class ModernDeepSeekHarnessAdapter implements HarnessAdapter {
     await this.#events.start();
   }
 
-  async #performClose(failure?: HarnessError): Promise<void> {
+  #startFaultClose(failure: HarnessError, failEventsFirst = false): Promise<void> {
+    if (!this.#closePromise) {
+      const processStop = (async () => {
+        if (failEventsFirst) await this.#events.fail(failure).catch(() => undefined);
+        await this.#stopAfterFault(this.#fault ?? failure);
+      })();
+      this.#faultStopPromise = processStop;
+      this.#closePromise = processStop.finally(() =>
+        Promise.allSettled([...this.#inflight, this.#eventRecovery]),
+      );
+    }
+    return this.#closePromise;
+  }
+
+  async #retire(): Promise<void> {
+    try {
+      await this.close();
+    } catch (error) {
+      if (!this.#processStopped) {
+        throw error;
+      }
+    }
+  }
+
+  async #stopAfterFault(failure: HarnessError): Promise<void> {
     this.#lifetime.abort(new Error("DeepSeek Harness Adapter closed"));
     this.#removeConnectionFaultListener();
     const sessions = [...this.#sessions];
-    const sessionClosures = sessions.map((session) => {
-      if (failure) session.fault(failure);
-      return session.close();
-    });
-    await Promise.allSettled(sessionClosures);
+    const sessionResults = await Promise.allSettled(
+      sessions.map((session) => {
+        session.fault(failure);
+        return session.waitForFaultCleanup();
+      }),
+    );
     await this.#events.close().catch(() => undefined);
     await this.#control.close().catch(() => undefined);
-    const connectionClose = this.#connection.close();
-    const [connectionResult] = await Promise.allSettled([connectionClose]);
+    await Promise.allSettled([...this.#opening]);
+    const revocationResults = await Promise.allSettled(
+      [...this.#pendingRevocations].map((sessionId) => this.#clearSessionEnvironment(sessionId)),
+    );
+    const [connectionResult] = await Promise.allSettled([this.#connection.close()]);
+    this.#processStopped =
+      connectionResult.status === "fulfilled" || this.#connection.processStopped === true;
+    throwCleanupFailures(
+      [...sessionResults, ...revocationResults, connectionResult],
+      this.#openingCleanupFailures,
+    );
+  }
+
+  async #performNormalClose(): Promise<void> {
+    this.#lifetime.abort(new Error("DeepSeek Harness Adapter closed"));
+    this.#removeConnectionFaultListener();
+    const sessions = [...this.#sessions];
+    const sessionResults = await Promise.allSettled(sessions.map((session) => session.close()));
+    await this.#events.close().catch(() => undefined);
+    await this.#control.close().catch(() => undefined);
+    await Promise.allSettled([...this.#opening]);
+    const revocationResults = await Promise.allSettled(
+      [...this.#pendingRevocations].map((sessionId) => this.#clearSessionEnvironment(sessionId)),
+    );
+    const [connectionResult] = await Promise.allSettled([this.#connection.close()]);
+    this.#processStopped =
+      connectionResult.status === "fulfilled" || this.#connection.processStopped === true;
     await Promise.allSettled([...this.#inflight, this.#eventRecovery]);
-    if (connectionResult.status === "rejected") throw connectionResult.reason;
+    throwCleanupFailures(
+      [...sessionResults, ...revocationResults, connectionResult],
+      this.#openingCleanupFailures,
+    );
+  }
+}
+
+function throwCleanupFailures(
+  results: readonly PromiseSettledResult<unknown>[],
+  openingFailures: readonly unknown[],
+): void {
+  const failures = [
+    ...new Set([
+      ...results.flatMap((result) => (result.status === "rejected" ? [result.reason] : [])),
+      ...openingFailures,
+    ]),
+  ];
+  if (failures.length === 1) {
+    throw failures[0];
+  }
+  if (failures.length > 1) {
+    throw new AggregateError(
+      failures,
+      redactModernCredential(
+        `DeepSeek Harness cleanup failed: ${failures
+          .map((error) => (error instanceof Error ? error.message : "Cleanup failed"))
+          .join("; ")}`,
+      ),
+    );
   }
 }
 
@@ -765,8 +1094,13 @@ function validateOpen(input: OpenSessionInput): HarnessError | undefined {
       retryable: false,
     };
   }
-  if (input.kind !== "create" && input.kind !== "resume" && input.kind !== "fork") {
-    return unsupported(`DeepSeek Harness Modern does not support '${input.kind}'`);
+  const kind: unknown = input.kind;
+  if (kind !== "create" && kind !== "resume" && kind !== "fork" && kind !== "rollbackLastTurn") {
+    return {
+      code: "unsupported",
+      message: `DeepSeek Harness Modern does not support '${String(kind)}'`,
+      retryable: false,
+    };
   }
   if (
     input.kind === "create" &&
@@ -877,16 +1211,16 @@ function delegationPermissionIsApplied(events: readonly ModernJournalEvent[]): b
   );
 }
 
-function resumeSessionId(input: Extract<OpenSessionInput, { kind: "resume" }>): string {
-  const parsed = nativeSessionRefSchema.safeParse(input.nativeRef);
+function modernSessionId(ref: unknown, operation: "resume" | "roll back"): string {
+  const parsed = nativeSessionRefSchema.safeParse(ref);
   if (
     !parsed.success ||
     parsed.data.harnessId !== DEEPSEEK_HARNESS_ID ||
-    parsed.data.locator !== undefined
+    !sessionLocatorMatches(parsed.data.locator)
   ) {
     throw new AdapterOperationError({
       code: "invalidRequest",
-      message: "DeepSeek Harness cannot resume this Native Session Ref",
+      message: `DeepSeek Harness cannot ${operation} this Native Session Ref`,
       retryable: false,
     });
   }
@@ -895,6 +1229,7 @@ function resumeSessionId(input: Extract<OpenSessionInput, { kind: "resume" }>): 
 
 function parseModernForkInput(
   input: Extract<OpenSessionInput, { kind: "fork" }>,
+  profile: DeepSeekModernProfile,
 ): ParsedModernForkInput {
   const source = nativeSessionRefSchema.safeParse(input.sourceRef);
   const checkpoint = nativeCheckpointRefSchema.safeParse(input.checkpoint);
@@ -903,8 +1238,8 @@ function parseModernForkInput(
     !checkpoint.success ||
     source.data.harnessId !== DEEPSEEK_HARNESS_ID ||
     checkpoint.data.harnessId !== DEEPSEEK_HARNESS_ID ||
-    source.data.locator !== undefined ||
-    checkpoint.data.locator !== undefined ||
+    !sessionLocatorMatches(source.data.locator) ||
+    !checkpointLocatorMatches(checkpoint.data.locator, profile) ||
     checkpoint.data.nativeSessionId !== source.data.nativeSessionId
   ) {
     throw new AdapterOperationError({
@@ -917,6 +1252,29 @@ function parseModernForkInput(
     sourceSessionId: source.data.nativeSessionId,
     checkpointId: checkpoint.data.checkpointId,
   };
+}
+
+/**
+ * A Native Session may be reopened after the CLI changed: codexhost only ever wrote no locator
+ * (V0 era) or the probed `dshVersion` (V3/V4 eras). DSH migrates the Session to V4 itself and its
+ * history must still pass V4 validation; checkpoints stay bound to the exact version.
+ */
+function sessionLocatorMatches(locator: unknown): boolean {
+  return (
+    locator === undefined ||
+    (isRecord(locator) &&
+      Reflect.ownKeys(locator).length === 1 &&
+      typeof locator.dshVersion === "string" &&
+      isDeepSeekSemVer(locator.dshVersion))
+  );
+}
+
+function checkpointLocatorMatches(locator: unknown, profile: DeepSeekModernProfile): boolean {
+  return (
+    isRecord(locator) &&
+    Reflect.ownKeys(locator).length === 1 &&
+    locator.dshVersion === profile.version
+  );
 }
 
 function forkCheckpointError(): AdapterOperationError {
@@ -933,6 +1291,22 @@ function forkProtocolError(): AdapterOperationError {
     message: "DeepSeek Harness Fork did not reproduce the requested Native history prefix",
     retryable: false,
   });
+}
+
+function rollbackProtocolError(): AdapterOperationError {
+  return new AdapterOperationError({
+    code: "protocolError",
+    message: "DeepSeek Harness last-Turn rollback did not create the expected replacement Session",
+    retryable: false,
+  });
+}
+
+function currentModernAgentPreset(journal: ModernJournal): string {
+  const agentPreset = journal.projections.values.agentPreset;
+  if (typeof agentPreset !== "string" || agentPreset.trim() === "") {
+    throw rollbackProtocolError();
+  }
+  return agentPreset;
 }
 
 function forkRemoteFailure(failure: ModernRemoteFailure): HarnessError {
@@ -970,10 +1344,6 @@ function forkRemoteFailure(failure: ModernRemoteFailure): HarnessError {
     ...nativeFailure(knownCode, "DeepSeek Harness Fork failed"),
     retryable: false,
   };
-}
-
-function unsupported(message: string): HarnessError {
-  return { code: "unsupported", message, retryable: false };
 }
 
 function remoteFailure(endpoint: string, failure: ModernRemoteFailure): HarnessError {
@@ -1114,11 +1484,11 @@ function toHarnessError(error: unknown, fallback: HarnessError["code"]): Harness
   if (error instanceof ModernConfigurationError) {
     return sanitizedHarnessError(modernConfigurationHarnessError(error));
   }
-  return {
+  return sanitizedHarnessError({
     code: fallback,
-    message: "DeepSeek Harness operation failed",
+    message: error instanceof AggregateError ? error.message : "DeepSeek Harness operation failed",
     retryable: fallback === "unavailable" || fallback === "nativeFailure",
-  };
+  });
 }
 
 function sanitizedHarnessError(error: HarnessError): HarnessError {

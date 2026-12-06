@@ -2,11 +2,14 @@ import type {
   ComposerAgentPhase,
   ExternalRendererAgent,
   RendererAgent,
-  RendererAgentAvailability,
+  PickerAgentAvailability,
 } from "./agent-selection-state.js";
+import { catalogModelForRef } from "@codexhost/shared-contracts";
 import type {
+  AccountBalanceSnapshot,
   AccountCreditsSnapshot,
-  HarnessCommandDescriptor,
+  CodexAccountSummary,
+  HarnessPluginDescriptor,
   ThreadUsageSnapshot,
 } from "@codexhost/shared-contracts";
 import {
@@ -15,9 +18,14 @@ import {
   renderRendererAgentPicker,
   type RendererAgentPickerControl,
 } from "./renderer-agent-picker.js";
-import type { AgentModelPaneState } from "./renderer-agent-model-pane.js";
-import { thinkingOptionsForModel } from "./renderer-agent-model-pane.js";
-import type { RendererModelControlView } from "./renderer-model-picker.js";
+import {
+  mountRendererModelPicker,
+  renderRendererModelPicker,
+  syncRendererModelTriggerClass,
+  thinkingOptionsForModel,
+  type RendererModelControlView,
+  type RendererModelPickerControl,
+} from "./renderer-model-picker.js";
 import {
   isPermissionModeControlReady,
   mountRendererPermissionModePicker,
@@ -36,37 +44,32 @@ import {
   renderRendererUsageControl,
   type RendererUsageControl,
 } from "./renderer-usage-control.js";
+import {
+  mountRendererComposerIndicators,
+  type RendererComposerIndicators,
+} from "./renderer-composer-indicators.js";
 import type { RendererSettingsLocale } from "./settings/localization.js";
 import type { RendererAdapterStatus } from "./versioned-renderer-adapter.js";
+import { isOrbitComposer } from "./renderer-composer-kind.js";
+import { hasNativeComposerRequest, isNativeComposerRequest } from "./renderer-composer-request.js";
 import {
   mountRendererHarnessCommandControl,
   type RendererHarnessCommandControl,
 } from "./renderer-harness-command-control.js";
+import { observeRendererCompactComposer } from "./renderer-trigger-chip-style.js";
+import { isNativeModelLoadingButton } from "./renderer-native-model-loading.js";
+import { isNativeModelRetryButton } from "./renderer-native-model-retry.js";
+import {
+  findNativeFitControlWrapper,
+  isNativeFitWrapperCurrent,
+  restoreNativeFitWrapper,
+  setNativeFitWrapperMode,
+  type NativeFitControlWrapper,
+  type NativeFitWrapperMode,
+} from "./renderer-native-fit-wrapper.js";
 
 export { CONTROL_ATTRIBUTE };
 export type ExternalModelControlView = RendererModelControlView;
-/**
- * Translates the Model control's view into the unified Agent picker's Model
- * pane state. Only a ready catalog produces pane rows; every other state keeps
- * the pane hidden so the picker degrades to the Agent list plus the pill
- * label's loading/empty text.
- */
-export function agentModelPaneState(view: ExternalModelControlView): AgentModelPaneState {
-  const busy = view.status === "loading" || view.status === "selecting";
-  return {
-    ...(view.catalog ? { catalog: view.catalog } : {}),
-    ...(view.selected ? { selected: view.selected } : {}),
-    ...(view.selectedThinkingOptionId
-      ? { selectedThinkingOptionId: view.selectedThinkingOptionId }
-      : {}),
-    ...(view.thinkingSelectionSupported !== undefined
-      ? { thinkingSupported: view.thinkingSelectionSupported }
-      : {}),
-    busy,
-    ...(view.error ? { unavailableReason: view.error } : {}),
-    ...(view.linkageHint ? { note: view.linkageHint } : {}),
-  };
-}
 export type ExternalPermissionModeControlView = RendererPermissionModeControlView;
 export type PiModelControlView = ExternalModelControlView;
 export const CODEX_COMPOSER_SELECTOR = "[data-codex-composer-root]";
@@ -76,6 +79,7 @@ interface NativeControlState {
   element: HTMLElement;
   hidden: HTMLElement["hidden"];
   ariaHidden: string | null;
+  fitWrapper?: NativeFitControlWrapper | null;
 }
 
 type NativeModelControlState = NativeControlState;
@@ -99,17 +103,21 @@ export interface ComposerAgentControl {
   composer: Element;
   root: HTMLElement;
   picker: RendererAgentPickerControl;
+  setPlugins(plugins: readonly HarnessPluginDescriptor[]): void;
+  modelPicker: RendererModelPickerControl;
   permissionModePicker: RendererPermissionModePickerControl;
   nativeModelControl: NativeModelControlState | null;
   nativePermissionModeControl: NativePermissionModeControlState | null;
   nativeContextUsageControl?: NativeControlState | null;
   nativePermissionModeControlVerified: boolean;
   credits: RendererCreditsControl;
+  composerIndicators: RendererComposerIndicators;
   usage: RendererUsageControl | null;
   composerId: string;
   harnessCommands: RendererHarnessCommandControl;
   sendButton: HTMLButtonElement;
   sendDisabledBeforeSwitch: boolean | null;
+  stopCompactLayout?: () => void;
 }
 
 export function eventElement(target: EventTarget | null): Element | null {
@@ -138,7 +146,9 @@ function isOwnedRendererControl(element: Element): boolean {
     element.hasAttribute("data-codexhost-permission-mode-control") ||
     element.hasAttribute("data-codexhost-usage-control") ||
     element.hasAttribute("data-codexhost-credits-control") ||
-    element.hasAttribute("data-codexhost-harness-command-control")
+    element.hasAttribute("data-codexhost-composer-indicators") ||
+    element.hasAttribute("data-codexhost-harness-command-control") ||
+    element.hasAttribute("data-codexhost-handoff-control")
   );
 }
 
@@ -176,12 +186,14 @@ function isTrailingActionNode(element: Element): boolean {
   return buttons.length > 0 && buttons.every((button) => isComposerTrailingActionButton(button));
 }
 
-export function sendButtonWithin(root: Element): HTMLButtonElement | null {
-  return (
-    [...root.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
-      isComposerSubmitButton(button),
-    ) ?? null
+export function composerButtonsWithin(root: Element): HTMLButtonElement[] {
+  return [...root.querySelectorAll<HTMLButtonElement>("button")].filter(
+    (button) => !isNativeComposerRequest(button),
   );
+}
+
+export function sendButtonWithin(root: Element): HTMLButtonElement | null {
+  return composerButtonsWithin(root).find(isComposerSubmitButton) ?? null;
 }
 
 function leftmostTrailingSibling(container: Element, before: Element): HTMLElement | null {
@@ -226,16 +238,21 @@ export function isComposerSubmissionKey(event: KeyboardEvent): boolean {
 }
 
 export function composerForEditor(editor: Element): Element | null {
-  return editor.closest(CODEX_COMPOSER_SELECTOR);
+  return composerForElement(editor);
 }
 
 export function composerForElement(element: Element): Element | null {
-  return element.closest(CODEX_COMPOSER_SELECTOR);
+  const composer = element.closest(CODEX_COMPOSER_SELECTOR);
+  return composer && !hasNativeComposerRequest(composer) && !isOrbitComposer(composer)
+    ? composer
+    : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+const NATIVE_CONTROL_FIBER_WALK_DEPTH = 120;
 
 export function isNativeModelControlCandidate(element: Element): boolean {
   if (
@@ -260,14 +277,17 @@ export function isNativeModelControlCandidate(element: Element): boolean {
         memoizedProps?: unknown;
       } | null)
     : null;
-  for (let depth = 0; fiber && depth < 60; depth += 1) {
+  for (let depth = 0; fiber && depth < NATIVE_CONTROL_FIBER_WALK_DEPTH; depth += 1) {
     const props = fiber.memoizedProps;
     if (
       isRecord(props) &&
       typeof props.onSelectModel === "function" &&
-      typeof props.onSelectReasoningEffort === "function" &&
       "reasoningEffort" in props &&
-      isRecord(props.fallbackPowerSelection)
+      ((typeof props.onSelectReasoningEffort === "function" &&
+        isRecord(props.fallbackPowerSelection)) ||
+        (element.getAttribute("data-composer-navigation-target") === "reasoning" &&
+          typeof props.onCommitPower === "function" &&
+          Array.isArray(props.powerSelections)))
     ) {
       return true;
     }
@@ -299,7 +319,7 @@ export function isNativePermissionModeControlCandidate(element: Element): boolea
     : null;
   let ownsTrigger = false;
   let ownsComposerPermissionState = false;
-  for (let depth = 0; fiber && depth < 60; depth += 1) {
+  for (let depth = 0; fiber && depth < NATIVE_CONTROL_FIBER_WALK_DEPTH; depth += 1) {
     const props = fiber.memoizedProps;
     if (isRecord(props)) {
       if (
@@ -341,8 +361,17 @@ function nativePermissionModeControlForComposer(composer: Element): HTMLElement 
 
 function nativeModelControlForComposer(composer: Element): HTMLElement | null {
   const candidates = [
-    ...composer.querySelectorAll<HTMLElement>('button[aria-haspopup="menu"]'),
-  ].filter((element) => isNativeModelControlCandidate(element));
+    ...composer.querySelectorAll<HTMLButtonElement>(
+      'button[aria-haspopup="menu"], button[data-composer-navigation-target="reasoning"]',
+    ),
+  ].filter(
+    (button) =>
+      !isOwnedRendererControl(button) &&
+      button.closest(CODEX_COMPOSER_SELECTOR) === composer &&
+      (isNativeModelControlCandidate(button) ||
+        isNativeModelRetryButton(button, composer) ||
+        isNativeModelLoadingButton(button, composer)),
+  );
   return candidates.length === 1 ? (candidates[0] ?? null) : null;
 }
 
@@ -369,7 +398,7 @@ export function nativeContextUsageControlForComposer(composer: Element): HTMLEle
   return candidates.length === 1 ? (candidates[0] ?? null) : null;
 }
 
-function contractElementVisible(element: Element): boolean {
+export function contractElementVisible(element: Element): boolean {
   const typed = element as HTMLElement;
   const bounds = typed.getBoundingClientRect?.();
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) return false;
@@ -397,11 +426,12 @@ export function inspectRendererComposerContract(
     trailingActionOwnerCount: 0,
   };
   for (const composer of composers) {
+    if (hasNativeComposerRequest(composer)) continue;
     if (contractElementVisible(composer)) result.visibleComposerCount += 1;
     const editors = [...composer.querySelectorAll<HTMLElement>(EDITOR_SELECTOR)].filter(
       contractElementVisible,
     );
-    const allButtons = [...composer.querySelectorAll<HTMLButtonElement>("button")];
+    const allButtons = composerButtonsWithin(composer);
     const sendButton = sendButtonWithin(composer) ?? allButtons.at(-1) ?? null;
     if (editors.length === 1 && sendButton !== null) result.activeComposerCount += 1;
     if (sendButton) {
@@ -437,21 +467,40 @@ export function inspectRendererComposerContract(
   return result;
 }
 
-function captureNativeControl(element: HTMLElement | null): NativeControlState | null {
+function captureNativeControl(
+  element: HTMLElement | null,
+  composer?: Element,
+): NativeControlState | null {
   return element
     ? {
         element,
         hidden: element.hidden,
         ariaHidden: element.getAttribute("aria-hidden"),
+        fitWrapper: composer ? findNativeFitControlWrapper(element, composer) : null,
       }
     : null;
 }
 
 function restoreNativeControl(state: NativeControlState | null | undefined): void {
   if (!state) return;
-  state.element.hidden = state.hidden;
-  if (state.ariaHidden === null) state.element.removeAttribute("aria-hidden");
-  else state.element.setAttribute("aria-hidden", state.ariaHidden);
+  restoreNativeFitWrapper(state.fitWrapper);
+  if (state.element.hidden !== state.hidden) state.element.hidden = state.hidden;
+  if (state.element.getAttribute("aria-hidden") !== state.ariaHidden) {
+    if (state.ariaHidden === null) state.element.removeAttribute("aria-hidden");
+    else state.element.setAttribute("aria-hidden", state.ariaHidden);
+  }
+}
+
+function refreshNativeFitWrapper(
+  state: NativeControlState | null | undefined,
+  composer: Element,
+): void {
+  if (!state) return;
+  if (state.fitWrapper && isNativeFitWrapperCurrent(state.fitWrapper, state.element, composer)) {
+    return;
+  }
+  restoreNativeFitWrapper(state.fitWrapper);
+  state.fitWrapper = findNativeFitControlWrapper(state.element, composer);
 }
 
 function refreshNativeContextUsageControl(control: ComposerAgentControl): void {
@@ -463,27 +512,69 @@ function refreshNativeContextUsageControl(control: ComposerAgentControl): void {
 
 function refreshNativeModelControl(control: ComposerAgentControl): void {
   const candidate = nativeModelControlForComposer(control.composer);
-  if (!candidate) return;
-  if (candidate !== control.nativeModelControl?.element) {
-    restoreNativeControl(control.nativeModelControl);
-    control.nativeModelControl = captureNativeControl(candidate);
+  if (candidate === (control.nativeModelControl?.element ?? null)) {
+    refreshNativeFitWrapper(control.nativeModelControl, control.composer);
+    return;
   }
+  restoreNativeControl(control.nativeModelControl);
+  control.nativeModelControl = captureNativeControl(candidate, control.composer);
+  if (candidate) syncRendererModelTriggerClass(control.modelPicker);
+}
+
+function isContextInsideModelFitWrapper(control: ComposerAgentControl): boolean {
+  const modelWrapper = control.nativeModelControl?.fitWrapper?.wrapper;
+  const context = control.nativeContextUsageControl?.element;
+  return Boolean(modelWrapper && context && modelWrapper.contains?.(context));
+}
+
+function outerTrailingBoundaryForModelFitWrapper(
+  control: ComposerAgentControl,
+  trailingAnchor: HTMLElement,
+): HTMLElement | null {
+  const modelWrapper = control.nativeModelControl?.fitWrapper?.wrapper;
+  if (!modelWrapper || !trailingAnchor.parentElement) return null;
+  const ancestors = new Set<HTMLElement>();
+  for (
+    let node: HTMLElement | null = modelWrapper.parentElement;
+    node && node !== control.composer;
+    node = node.parentElement
+  ) {
+    ancestors.add(node);
+  }
+  for (
+    let child: HTMLElement | null = trailingAnchor;
+    child && child !== control.composer;
+    child = child.parentElement
+  ) {
+    const parent = child.parentElement;
+    if (parent && ancestors.has(parent)) {
+      return child;
+    }
+  }
+  return null;
 }
 
 function usagePlacementAnchor(control: ComposerAgentControl): HTMLElement | null {
+  const modelRoot = control.modelPicker?.root;
+  // On Desktop's fit-control footer, the native radial Context indicator lives
+  // inside the Model fit-wrapper's 16px leading slot, and `modelPicker.root`
+  // is placed in the outer shrinkable row directly before `FooterActions`.
+  // Anchoring Usage (and Harness Commands) to `modelPicker.root` keeps all
+  // shrinkable trailing chips together in that outer row — both before and
+  // after Context mounts, and in native Codex mode as well.
+  if (control.nativeModelControl?.fitWrapper && modelRoot?.parentElement) {
+    return modelRoot;
+  }
   const context = control.nativeContextUsageControl?.element;
-  // The native radial indicator is wrapped by a text/line-height span inside
-  // FooterInlineControls. Place Usage beside that wrapper so its 28px control
-  // participates in the footer's flex alignment instead of being nested in
-  // the wrapper's 18px line box.
+  // On non-fit footers, the native radial indicator is wrapped by a
+  // text/line-height span inside FooterInlineControls.
   const contextWrapper = context?.parentElement;
   if (contextWrapper?.parentElement) return contextWrapper;
   // External Harnesses can publish reliable cache, token, or cost Usage before
-  // the native Context control exists. The unified Agent pill is a stable
-  // footer anchor, so early Usage remains visible instead of waiting for a
-  // later Context observation to create the native indicator.
-  const agentRoot = control.root ?? control.picker?.root;
-  return agentRoot?.parentElement ? agentRoot : null;
+  // the native Context control exists. The renderer-owned Model control is a
+  // stable footer anchor, so early Usage remains visible instead of waiting for
+  // a later Context observation to create the native indicator.
+  return modelRoot?.parentElement ? modelRoot : null;
 }
 
 /**
@@ -492,20 +583,99 @@ function usagePlacementAnchor(control: ComposerAgentControl): HTMLElement | null
  * account limits, not the current thread's context window.
  */
 export function creditsPlacementAnchor(control: ComposerAgentControl): HTMLElement | null {
+  // An unverified picker can be mounted at the Composer's end, outside the toolbar.
+  if (!control.nativePermissionModeControlVerified) return null;
   const root = control.permissionModePicker?.root;
   return root?.parentElement ? root : null;
 }
 
+/**
+ * Mirrors the mount-time `allButtons.at(-1)` fallback for Composers whose
+ * action button is neither `type="submit"` nor labelled as send. After mount
+ * the Composer also contains our own controls, so skip their buttons.
+ */
+function lastNativeButtonWithin(composer: Element): HTMLButtonElement | null {
+  const buttons = composerButtonsWithin(composer);
+  for (let index = buttons.length - 1; index >= 0; index -= 1) {
+    const button = buttons[index];
+    if (button && !isInsideOwnedRendererControl(button, composer)) return button;
+  }
+  return null;
+}
+
+function isInsideOwnedRendererControl(element: Element, composer: Element): boolean {
+  for (let node: Element | null = element; node && node !== composer; node = node.parentElement) {
+    if (typeof node.hasAttribute === "function" && isOwnedRendererControl(node)) return true;
+  }
+  return false;
+}
+
+/**
+ * Codex re-renders the trailing action cluster (for example when the draft
+ * becomes non-empty or a turn starts/stops), which replaces the send button
+ * and its wrapper. Follow the live button so placement never anchors to a
+ * detached subtree: moving owned controls there disconnects them, and the
+ * next scan would dispose and remount the whole control (closing open menus).
+ */
+export function refreshSendButton(control: ComposerAgentControl): HTMLButtonElement | null {
+  if (hasNativeComposerRequest(control.composer)) return null;
+  const current = control.sendButton;
+  if (current?.isConnected && control.composer.contains(current)) return current;
+  // Only a Composer that was mounted through the unlabelled fallback keeps
+  // using it; otherwise a Stop/Attach button would be mistaken for send.
+  const replacement =
+    sendButtonWithin(control.composer) ??
+    (current && !isComposerSubmitButton(current) ? lastNativeButtonWithin(control.composer) : null);
+  if (!replacement) return null;
+  if (control.sendDisabledBeforeSwitch !== null) {
+    control.sendDisabledBeforeSwitch = replacement.disabled;
+    replacement.disabled = true;
+  }
+  control.sendButton = replacement;
+  return replacement;
+}
+
 function refreshTrailingClusterPlacement(control: ComposerAgentControl): void {
-  const sendButton = control.sendButton;
+  const sendButton = refreshSendButton(control);
+  const modelRoot = control.modelPicker?.root;
   const agentRoot = control.root ?? control.picker?.root;
-  if (!sendButton || !agentRoot) return;
+  if (!sendButton || !modelRoot || !agentRoot) return;
   const anchor = trailingActionAnchor(sendButton);
   const parent = anchor.parentElement;
   if (!parent || typeof parent.insertBefore !== "function") return;
-  if (agentRoot.parentElement === parent && agentRoot.nextElementSibling === anchor) {
+  if (!parent.isConnected || !control.composer.contains(parent)) return;
+  const outerBoundary = outerTrailingBoundaryForModelFitWrapper(control, anchor);
+  const outerParent =
+    outerBoundary && outerBoundary !== anchor ? outerBoundary.parentElement : null;
+  if (
+    outerBoundary &&
+    outerParent &&
+    typeof outerParent.insertBefore === "function" &&
+    outerParent.isConnected &&
+    control.composer.contains(outerParent)
+  ) {
+    // On Desktop's fit-control footer, `FooterActions` carries `shrink-0`.
+    // Keep the fixed-width Agent picker inside `FooterActions` before the
+    // native voice/send actions, while placing the shrinkable Model picker in
+    // the outer flex row right before `FooterActions` so long model names
+    // ellipsize instead of pushing Send out of bounds (e.g. just above 420px).
+    if (modelRoot.parentElement !== outerParent || modelRoot.nextElementSibling !== outerBoundary) {
+      outerParent.insertBefore(modelRoot, outerBoundary);
+    }
+    if (agentRoot.parentElement !== parent || agentRoot.nextElementSibling !== anchor) {
+      parent.insertBefore(agentRoot, anchor);
+    }
     return;
   }
+  if (
+    modelRoot.parentElement === parent &&
+    agentRoot.parentElement === parent &&
+    modelRoot.nextElementSibling === agentRoot &&
+    agentRoot.nextElementSibling === anchor
+  ) {
+    return;
+  }
+  parent.insertBefore(modelRoot, anchor);
   parent.insertBefore(agentRoot, anchor);
 }
 
@@ -538,48 +708,62 @@ function refreshCreditsPlacement(control: ComposerAgentControl): void {
   control.credits.place(anchor);
 }
 
+function permissionPlacementAnchor(
+  state: NativeControlState | null | undefined,
+): HTMLElement | null {
+  if (!state) return null;
+  return state.fitWrapper?.wrapper ?? state.element;
+}
+
 function refreshNativePermissionModeControl(control: ComposerAgentControl): void {
   const semanticCandidate = semanticNativePermissionModeControlForComposer(control.composer);
   if (semanticCandidate !== control.nativePermissionModeControl?.element) {
     restoreNativeControl(control.nativePermissionModeControl);
-    control.nativePermissionModeControl = captureNativeControl(semanticCandidate);
+    control.nativePermissionModeControl = captureNativeControl(semanticCandidate, control.composer);
+  } else {
+    refreshNativeFitWrapper(control.nativePermissionModeControl, control.composer);
   }
   const candidate = nativePermissionModeControlForComposer(control.composer);
   control.nativePermissionModeControlVerified =
     candidate === semanticCandidate && candidate !== null;
   if (!candidate) return;
   syncRendererPermissionModeTriggerClass(control.permissionModePicker);
-  const parent = candidate.parentElement;
+  const anchor = permissionPlacementAnchor(control.nativePermissionModeControl);
+  const parent = anchor?.parentElement;
   if (
     parent &&
+    anchor &&
     (control.permissionModePicker.root.parentElement !== parent ||
-      control.permissionModePicker.root.nextElementSibling !== candidate)
+      control.permissionModePicker.root.nextElementSibling !== anchor)
   ) {
-    parent.insertBefore(control.permissionModePicker.root, candidate);
+    parent.insertBefore(control.permissionModePicker.root, anchor);
   }
 }
 
 function setNativeControlHidden(
   state: NativeControlState | null | undefined,
   hidden: boolean,
+  wrapperMode: NativeFitWrapperMode = hidden ? "hidden" : "visible",
 ): void {
   if (!state) return;
   if (!hidden) {
     restoreNativeControl(state);
     return;
   }
-  if (state.element.hidden && state.element.getAttribute("aria-hidden") === "true") return;
-  const active = typeof document !== "undefined" ? document.activeElement : null;
-  if (
-    active &&
-    typeof (active as HTMLElement).blur === "function" &&
-    state.element.contains(active)
-  ) {
-    (active as HTMLElement).blur();
+  if (!state.element.hidden || state.element.getAttribute("aria-hidden") !== "true") {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (
+      active &&
+      typeof (active as HTMLElement).blur === "function" &&
+      state.element.contains(active)
+    ) {
+      (active as HTMLElement).blur();
+    }
+    if (state.element.getAttribute("aria-expanded") === "true") state.element.click();
+    state.element.hidden = true;
+    state.element.setAttribute("aria-hidden", "true");
   }
-  if (state.element.getAttribute("aria-expanded") === "true") state.element.click();
-  state.element.hidden = true;
-  state.element.setAttribute("aria-hidden", "true");
+  setNativeFitWrapperMode(state.fitWrapper, wrapperMode);
 }
 
 export function reconcileComposerNativeControls(
@@ -596,7 +780,20 @@ export function reconcileComposerNativeControls(
   refreshTrailingClusterPlacement(control);
   refreshUsagePlacement(control);
   refreshCreditsPlacement(control);
-  setNativeControlHidden(control.nativeModelControl, hideModel);
+  control.composerIndicators?.place(
+    control.nativePermissionModeControlVerified
+      ? permissionPlacementAnchor(control.nativePermissionModeControl)
+      : null,
+  );
+  setNativeControlHidden(
+    control.nativeModelControl,
+    hideModel,
+    hideModel
+      ? isContextInsideModelFitWrapper(control)
+        ? "collapsed-for-leading"
+        : "spacer"
+      : undefined,
+  );
   // Context usage is shared by Codex and external Harnesses. External Usage
   // data is projected into the same native Codex indicator, so it must remain
   // visible when the external Model control is substituted.
@@ -611,19 +808,31 @@ export function mountComposerAgentControl(
   enabledAgents: readonly RendererAgent[],
   onSelect: (agent: RendererAgent) => void,
   onDownload: (agent: ExternalRendererAgent) => void,
+  onOpenProviderPicker: () => void,
   onSelectModel: (modelId: string) => void,
   onSelectThinking: (thinkingOptionId: string) => void,
-  onSelectDefaultThinking: () => void,
   onSelectPermissionMode: (permissionModeId: string) => void,
-  onSelectCommand: (command: HarnessCommandDescriptor) => void,
+  onOpenCommandMenu: () => void,
+  onRefreshModels?: () => void,
+  onHandoff?: (agent: RendererAgent, anchor: HTMLButtonElement) => void,
 ): ComposerAgentControl {
-  const nativeModelControl = captureNativeControl(nativeModelControlForComposer(composer));
+  // External Harnesses inject more footer chips than native Codex. Let the
+  // thread column shrink under sidebar / narrow-window pressure so those chips
+  // can flex-shrink and ellipsis instead of overlapping (issue #284).
+  if (composer instanceof HTMLElement) composer.style.minWidth = "0";
+  const nativeModelControl = captureNativeControl(
+    nativeModelControlForComposer(composer),
+    composer,
+  );
   const nativeContextUsageControl = captureNativeControl(
     nativeContextUsageControlForComposer(composer),
   );
   const semanticNativePermissionModeControl =
     semanticNativePermissionModeControlForComposer(composer);
-  const nativePermissionModeControl = captureNativeControl(semanticNativePermissionModeControl);
+  const nativePermissionModeControl = captureNativeControl(
+    semanticNativePermissionModeControl,
+    composer,
+  );
   const nativePermissionModeControlVerified =
     semanticNativePermissionModeControl !== null &&
     nativePermissionModeControlForComposer(composer) === semanticNativePermissionModeControl;
@@ -632,74 +841,132 @@ export function mountComposerAgentControl(
     enabledAgents,
     onSelect,
     onDownload,
+    onOpenProviderPicker,
     undefined,
+    undefined,
+    onHandoff,
+  );
+  const modelPicker = mountRendererModelPicker(
+    composerId,
     onSelectModel,
     onSelectThinking,
-    onSelectDefaultThinking,
+    onRefreshModels,
   );
   const permissionModePicker = mountRendererPermissionModePicker(
     composerId,
     onSelectPermissionMode,
   );
   const credits = mountRendererCreditsControl(composerId);
+  const composerIndicators = mountRendererComposerIndicators(composer);
 
   const toolbar = sendButton.parentElement;
   const harnessCommands = mountRendererHarnessCommandControl(
     toolbar ?? composer,
     trailingActionAnchor(sendButton),
-    onSelectCommand,
+    onOpenCommandMenu,
   );
 
-  const permissionParent = nativePermissionModeControl?.element.parentElement;
-  if (permissionParent && nativePermissionModeControl && nativePermissionModeControlVerified) {
-    permissionParent.insertBefore(permissionModePicker.root, nativePermissionModeControl.element);
+  const permissionAnchor = permissionPlacementAnchor(nativePermissionModeControl);
+  const permissionParent = permissionAnchor?.parentElement;
+  if (permissionParent && permissionAnchor && nativePermissionModeControlVerified) {
+    permissionParent.insertBefore(permissionModePicker.root, permissionAnchor);
   } else {
     composer.append(permissionModePicker.root);
   }
 
-  if (!toolbar) composer.append(picker.root);
-  const control = {
+  if (!toolbar) composer.append(modelPicker.root, picker.root);
+  const control: ComposerAgentControl = {
     composer,
     composerId,
     root: picker.root,
     picker,
+    setPlugins(plugins: readonly HarnessPluginDescriptor[]) {
+      // Rendering can produce a new array (and remote presentation objects)
+      // without changing the catalog. Replacing the picker closes its popover.
+      const current = control.picker.plugins;
+      if (
+        current === plugins ||
+        (current.length === plugins.length &&
+          current.every(
+            (plugin, index) =>
+              plugin === plugins[index] ||
+              JSON.stringify(plugin) === JSON.stringify(plugins[index]),
+          ))
+      ) {
+        return;
+      }
+      const next = mountRendererAgentPicker(
+        composerId,
+        ["codex", ...plugins.map(({ id }) => id)],
+        onSelect,
+        onDownload,
+        onOpenProviderPicker,
+        undefined,
+        plugins,
+        onHandoff,
+      );
+      control.picker.root.replaceWith(next.root);
+      control.picker.dispose();
+      control.picker = next;
+      control.root = next.root;
+    },
+    modelPicker,
     permissionModePicker,
     nativeModelControl,
     nativePermissionModeControl,
     nativeContextUsageControl,
     nativePermissionModeControlVerified,
     credits,
+    composerIndicators,
     usage: null,
     harnessCommands,
     sendButton,
     sendDisabledBeforeSwitch: null,
-  } satisfies ComposerAgentControl;
+  };
   refreshTrailingClusterPlacement(control);
   refreshUsagePlacement(control);
   refreshCreditsPlacement(control);
+  control.stopCompactLayout = observeRendererCompactComposer(composer);
   return control;
 }
 
+function nativeSendDisabled(button: HTMLButtonElement, fallback: boolean): boolean {
+  const key = Object.getOwnPropertyNames(button).find((name) => name.startsWith("__reactProps$"));
+  const props: unknown = key ? Object.getOwnPropertyDescriptor(button, key)?.value : undefined;
+  return typeof props === "object" &&
+    props !== null &&
+    "disabled" in props &&
+    typeof props.disabled === "boolean"
+    ? props.disabled
+    : fallback;
+}
+
+/**
+ * Returns whether this Composer is ready to submit to an external Harness:
+ * not Codex, Adapter ready, and no codexhost submission blocker.
+ */
 export function renderComposerAgentControl(
   control: ComposerAgentControl,
   state: { agent: RendererAgent; phase: ComposerAgentPhase },
   adapterState: RendererAdapterStatus["state"],
   switching: boolean,
-  availability: Partial<Record<ExternalRendererAgent, RendererAgentAvailability>> = {},
+  availability: Partial<Record<ExternalRendererAgent, PickerAgentAvailability>> = {},
   modelView: ExternalModelControlView = { status: "idle" },
   permissionModeView: RendererPermissionModeControlView = { status: "idle" },
   usage: ThreadUsageSnapshot | null = null,
   accountCredits: AccountCreditsSnapshot | null = null,
   locale: RendererSettingsLocale = "en",
-): void {
+  currentCodexAccount: CodexAccountSummary | null = null,
+  ownershipError = false,
+  accountBalance: AccountBalanceSnapshot | null = null,
+  handoffAvailable = false,
+): boolean {
   if (control.usage === null) {
     control.usage = mountRendererUsageControl(control.composerId, locale);
   }
 
   const selectedModel = modelView.selected;
-  const selectedCatalogModel = modelView.catalog?.models.find(
-    (model) => model.ref.id === selectedModel?.id,
-  );
+  const selectedCatalogModel = catalogModelForRef(modelView.catalog, selectedModel);
   const availableThinkingOptions =
     modelView.thinkingSelectionSupported === false
       ? []
@@ -710,17 +977,27 @@ export function renderComposerAgentControl(
   const modelReady = selectedModel !== undefined && selectedCatalogModel !== undefined;
   const modelBlocked =
     state.agent !== "codex" && (modelView.status === "selecting" || !modelReady || !thinkingReady);
+  // Recording replaces the native footer, including its permission trigger.
+  // Submission depends on confirmed Harness configuration, not that UI slot;
+  // native ownership verification still guards picker visibility and placement.
   const permissionModeBlocked =
-    state.agent !== "codex" &&
-    (!isPermissionModeControlReady(permissionModeView) ||
-      (permissionModeView.status !== "unsupported" &&
-        !control.nativePermissionModeControlVerified));
-  const submissionBlocked = switching || modelBlocked || permissionModeBlocked;
+    state.agent !== "codex" && !isPermissionModeControlReady(permissionModeView);
+  const submissionBlocked =
+    switching ||
+    ownershipError ||
+    (state.agent !== "codex" && adapterState !== "ready") ||
+    modelBlocked ||
+    permissionModeBlocked;
   if (submissionBlocked && control.sendDisabledBeforeSwitch === null) {
     control.sendDisabledBeforeSwitch = control.sendButton.disabled;
     control.sendButton.disabled = true;
   } else if (!submissionBlocked && control.sendDisabledBeforeSwitch !== null) {
-    control.sendButton.disabled = control.sendDisabledBeforeSwitch;
+    // Native blockers, including the Codex usage gate, may have changed while
+    // switching; restore from the latest native props rather than a stale flag.
+    control.sendButton.disabled = nativeSendDisabled(
+      control.sendButton,
+      control.sendDisabledBeforeSwitch,
+    );
     control.sendDisabledBeforeSwitch = null;
   }
   const pickerView = renderRendererAgentPicker(
@@ -729,12 +1006,21 @@ export function renderComposerAgentControl(
     adapterState,
     switching,
     availability,
-    agentModelPaneState(modelView),
+    currentCodexAccount,
+    ownershipError,
+    handoffAvailable,
   );
   reconcileComposerNativeControls(
     control,
     pickerView.nativeModelHidden,
     switching || state.agent !== "codex",
+  );
+  renderRendererModelPicker(
+    control.modelPicker,
+    modelView,
+    state.agent !== "codex",
+    state.agent,
+    locale,
   );
   const permissionModeVisible =
     state.agent !== "codex" &&
@@ -748,22 +1034,37 @@ export function renderComposerAgentControl(
     permissionModeVisible,
     locale,
   );
-  if (control.usage) renderRendererUsageControl(control.usage, usage, locale);
+  control.composerIndicators?.render(
+    permissionModeVisible ? (usage?.composerIndicators ?? []) : [],
+    locale,
+  );
+  if (control.usage) {
+    renderRendererUsageControl(control.usage, usage, locale);
+  }
   control.harnessCommands.setLocale(locale);
-  renderRendererCreditsControl(control.credits, accountCredits);
+  control.harnessCommands.root.hidden = state.agent === "codex";
+  control.harnessCommands.root.style.display = state.agent === "codex" ? "none" : "inline-flex";
+  renderRendererCreditsControl(control.credits, accountCredits, locale, accountBalance);
+  return state.agent !== "codex" && adapterState === "ready" && !submissionBlocked;
 }
 
 export function disposeComposerAgentControl(control: ComposerAgentControl): void {
+  control.stopCompactLayout?.();
   if (control.sendDisabledBeforeSwitch !== null) {
-    control.sendButton.disabled = control.sendDisabledBeforeSwitch;
+    control.sendButton.disabled = nativeSendDisabled(
+      control.sendButton,
+      control.sendDisabledBeforeSwitch,
+    );
   }
   restoreNativeControl(control.nativeModelControl);
   restoreNativeControl(control.nativeContextUsageControl);
   restoreNativeControl(control.nativePermissionModeControl);
+  control.composerIndicators?.dispose();
   control.credits.dispose();
   control.usage?.dispose();
   control.usage = null;
   control.harnessCommands.dispose();
   control.permissionModePicker.dispose();
+  control.modelPicker.dispose();
   control.picker.dispose();
 }

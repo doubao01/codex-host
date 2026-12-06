@@ -7,7 +7,19 @@ import { StringDecoder } from "node:string_decoder";
 
 import WebSocket from "ws";
 
-import { deepSeekProcessInvocation, killDeepSeekProcessTree } from "../executable.js";
+import {
+  deepSeekEnvironment,
+  deepSeekProcessInvocation,
+  killDeepSeekProcessTree,
+} from "../executable.js";
+
+import {
+  createDelegationBridge,
+  delegationEnvironment,
+  DELEGATION_BRIDGE_TOKEN,
+  DELEGATION_ENDPOINT,
+  type DelegationBridge,
+} from "./delegation-bridge.js";
 
 import {
   MODERN_REMOTE_MUX_PATH,
@@ -55,6 +67,8 @@ export interface ModernRemoteConnectionOptions {
   /** Raw arguments placed before the exact managed Web invocation, such as the npx prefix. */
   readonly commandArguments?: readonly string[];
   readonly environment?: NodeJS.ProcessEnv;
+  /** Enable the Host-owned per-Session shellEnv plugin on verified DSH releases. */
+  readonly delegationBridge?: boolean;
   readonly startupTimeoutMs?: number;
   readonly unaryTimeoutMs?: number;
   readonly streamOpenTimeoutMs?: number;
@@ -117,7 +131,9 @@ export interface ModernRemoteConnectionDependencies {
   ) => void;
 }
 
-const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
+// `dsh web` takes about 17 s to print its address when idle and over 50 s on a cold start after a
+// plugin upgrade; while Codex Desktop and other Harnesses start together it often passed 20 s.
+const DEFAULT_STARTUP_TIMEOUT_MS = 90_000;
 const DEFAULT_UNARY_TIMEOUT_MS = 10_000;
 const DEFAULT_STREAM_OPEN_TIMEOUT_MS = 10_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 3_000;
@@ -234,6 +250,7 @@ export class ModernRemoteConnection {
   readonly #maxReadinessBytes: number;
   readonly #faultListeners = new Set<(error: ModernRemoteConnectionError) => void>();
   #child: ChildProcess | undefined;
+  #delegationBridge: DelegationBridge | undefined;
   #closePromise: Promise<void> | undefined;
   #connectPromise: Promise<void> | undefined;
   #cookie: string | undefined;
@@ -247,6 +264,7 @@ export class ModernRemoteConnection {
   #closing = false;
   #stoppingChild = false;
   #stopPromise: Promise<void> | undefined;
+  #processStopped = false;
 
   constructor(
     options: ModernRemoteConnectionOptions,
@@ -297,6 +315,11 @@ export class ModernRemoteConnection {
     return this.#stderrTail;
   }
 
+  /** Managed process tree stop confirmation, independent of socket and file cleanup. */
+  get processStopped(): boolean {
+    return this.#processStopped;
+  }
+
   connect(): Promise<void> {
     if (this.#closing) {
       return Promise.reject(
@@ -343,6 +366,24 @@ export class ModernRemoteConnection {
     };
   }
 
+  async setSessionEnvironment(sessionId: string, environment?: NodeJS.ProcessEnv): Promise<void> {
+    if (!this.#options.delegationBridge) {
+      return;
+    }
+    const selected = delegationEnvironment(environment);
+    await this.connect();
+    if (!this.#delegationBridge) {
+      return;
+    }
+    const result = await this.call(DELEGATION_ENDPOINT, {
+      sessionId,
+      environment: selected ?? null,
+    });
+    if (!result.ok) {
+      throw new ModernRemoteConnectionError("protocolError", "DSH delegation binding failed");
+    }
+  }
+
   async call<T>(
     endpoint: string,
     args: Readonly<Record<string, unknown>>,
@@ -383,6 +424,9 @@ export class ModernRemoteConnection {
         headers: {
           "content-type": "application/json",
           cookie,
+          ...(endpoint === DELEGATION_ENDPOINT && this.#delegationBridge
+            ? { authorization: `Bearer ${this.#delegationBridge.token}` }
+            : {}),
         },
         body: JSON.stringify({
           type: "client-request",
@@ -469,6 +513,94 @@ export class ModernRemoteConnection {
       throw new ModernRemoteConnectionError(
         "protocolError",
         `DeepSeek Harness Remote returned an invalid response: ${messageOf(error)}`,
+      );
+    }
+  }
+
+  /** DSH 015 flushes its live log before replying to the export route's HEAD request. */
+  async flushSession(sessionId: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw new ModernRemoteConnectionError(
+        "cancelled",
+        "DeepSeek Harness Session flush was cancelled before startup",
+      );
+    }
+    if (typeof sessionId !== "string" || sessionId.trim() === "" || sessionId.includes("\0")) {
+      throw new ModernRemoteConnectionError(
+        "protocolError",
+        "DeepSeek Harness Session id is invalid",
+      );
+    }
+    await this.connect();
+    const timeout = AbortSignal.timeout(this.#unaryTimeoutMs);
+    const requestSignal = AbortSignal.any([
+      this.#lifetime.signal,
+      timeout,
+      ...(signal ? [signal] : []),
+    ]);
+    try {
+      requestSignal.throwIfAborted();
+      const url = new URL("/api/session.export", this.#origin);
+      url.searchParams.set("sessionId", sessionId);
+      url.searchParams.set("includeDescendants", "false");
+      const response = await this.#dependencies.fetch(url, {
+        method: "HEAD",
+        redirect: "manual",
+        headers: { cookie: this.#cookie as string },
+        signal: requestSignal,
+      });
+      try {
+        requestSignal.throwIfAborted();
+        if (response.status === 401 || response.status === 403) {
+          throw new ModernRemoteConnectionError(
+            "authenticationRequired",
+            "DeepSeek Harness Web authentication is no longer valid",
+          );
+        }
+        if (response.status >= 300 && response.status < 400) {
+          throw new ModernRemoteConnectionError(
+            "protocolError",
+            "DeepSeek Harness Session flush returned an unexpected redirect",
+          );
+        }
+        if (response.status !== 200) {
+          throw new ModernRemoteConnectionError(
+            response.ok ? "protocolError" : "unavailable",
+            `DeepSeek Harness Session flush failed with HTTP ${String(response.status)}`,
+          );
+        }
+        const mediaType = response.headers
+          .get("content-type")
+          ?.split(";", 1)[0]
+          ?.trim()
+          .toLowerCase();
+        if (mediaType !== "application/zip") {
+          throw new ModernRemoteConnectionError(
+            "protocolError",
+            "DeepSeek Harness Session flush returned an invalid archive response",
+          );
+        }
+      } finally {
+        await cancelResponse(response);
+      }
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new ModernRemoteConnectionError(
+          "cancelled",
+          "DeepSeek Harness Session flush was cancelled",
+        );
+      }
+      if (this.#fault) throw this.#fault;
+      if (timeout.aborted) {
+        throw new ModernRemoteConnectionError(
+          "unavailable",
+          "DeepSeek Harness Session flush timed out",
+        );
+      }
+      if (error instanceof ModernRemoteConnectionError) throw error;
+      throw new ModernRemoteConnectionError(
+        "unavailable",
+        "DeepSeek Harness Session flush transport failed",
       );
     }
   }
@@ -738,9 +870,23 @@ export class ModernRemoteConnection {
   }
 
   async #performConnect(): Promise<void> {
+    if (
+      this.#options.delegationBridge &&
+      this.#environment.CODEXHOST_RUNTIME_ENDPOINT &&
+      this.#environment.CODEXHOST_RUNTIME_TOKEN
+    ) {
+      this.#delegationBridge = await createDelegationBridge();
+    }
+    if (this.#closing) {
+      throw new ModernRemoteConnectionError(
+        "cancelled",
+        "DeepSeek Harness startup was cancelled before process creation",
+      );
+    }
     const rawArguments = [
       ...(this.#options.commandArguments ?? []),
       "web",
+      ...(this.#delegationBridge ? ["--patch", this.#delegationBridge.patchPath] : []),
       "--no-open",
       "--host",
       "127.0.0.1",
@@ -756,7 +902,12 @@ export class ModernRemoteConnection {
     let child: ChildProcess;
     try {
       child = this.#dependencies.spawn(invocation.command, invocation.arguments, {
-        env: this.#environment,
+        env: deepSeekEnvironment(this.#options.command, {
+          ...this.#environment,
+          ...(this.#delegationBridge
+            ? { [DELEGATION_BRIDGE_TOKEN]: this.#delegationBridge.token }
+            : {}),
+        }),
         stdio: "pipe",
         windowsHide: true,
         windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -935,7 +1086,8 @@ export class ModernRemoteConnection {
     } catch (error) {
       throw this.#transportFailure("DeepSeek Harness Web authentication failed", error);
     }
-    if (response.status !== 303 || response.headers.get("location") !== "/") {
+    const location = response.headers.get("location");
+    if (response.status !== 303 || (location !== "/" && location !== "./")) {
       await cancelResponse(response);
       throw new ModernRemoteConnectionError(
         response.status === 401 || response.status === 403
@@ -1008,6 +1160,7 @@ export class ModernRemoteConnection {
       ...socketClosures,
       ...(connect ? [connect] : []),
     ]);
+    this.#processStopped = stopped?.status === "fulfilled";
     const socketResults = remaining.slice(0, socketClosures.length);
     this.#faultListeners.clear();
     if (child) {
@@ -1019,6 +1172,8 @@ export class ModernRemoteConnection {
     this.#launchUrl = undefined;
     this.#origin = undefined;
     this.#cookie = undefined;
+    await this.#delegationBridge?.dispose();
+    this.#delegationBridge = undefined;
     if (stopped?.status === "rejected") throw stopped.reason;
     const socketFailure = socketResults.find((result) => result.status === "rejected");
     if (socketFailure?.status === "rejected") throw socketFailure.reason;

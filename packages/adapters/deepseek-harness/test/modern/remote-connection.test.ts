@@ -1,12 +1,16 @@
-import type { ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
+import type * as childProcess from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 
 import { describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 
+import { killDeepSeekProcessTree } from "../../src/executable.js";
 import {
   ModernRemoteConnection,
   type ModernRemoteConnectionDependencies,
@@ -19,6 +23,16 @@ import {
   parseSessionCookie,
   redactModernCredential,
 } from "../../src/modern/wire.js";
+
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof childProcess>()),
+  spawnSync: vi.fn(),
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...original, rm: vi.fn(original.rm) };
+});
 
 const TOKEN = "A".repeat(43);
 const AUTHORITY = "127.0.0.1:4567";
@@ -144,6 +158,12 @@ function authResponse(authority = AUTHORITY): Response {
   });
 }
 
+function authResponseWithLocation(location: "/" | "./", authority = AUTHORITY): Response {
+  const response = authResponse(authority);
+  response.headers.set("location", location);
+  return response;
+}
+
 function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
     status,
@@ -247,6 +267,231 @@ function harness(
 }
 
 describe("DeepSeek Harness Modern Web Remote connection", () => {
+  it("clears incomplete environments after failed revocation and rejects failed cleanup", async () => {
+    const environment = {
+      CODEXHOST_RUNTIME_ENDPOINT: "http://127.0.0.1:1234",
+      CODEXHOST_RUNTIME_TOKEN: "cht_old-thread.synthetic",
+      CODEXHOST_THREAD_ID: "old-thread",
+      CODEXHOST_CLI_PATH: "/fixture/cli",
+    };
+    type Binding = {
+      sessionId: string;
+      environment: Record<string, string> | null;
+    };
+    const updates: Binding[] = [];
+    let rejectRevocation = false;
+    const fetch = vi.fn<ModernRemoteConnectionDependencies["fetch"]>((_url, init) => {
+      if (init.method === "GET") {
+        return Promise.resolve(authResponse());
+      }
+      const request = JSON.parse(String(init.body)) as {
+        rpcId: string;
+        payload: { args: Binding };
+      };
+      updates.push(request.payload.args);
+      if (request.payload.args.environment === null && rejectRevocation) {
+        return Promise.resolve(jsonResponse({ error: "unavailable" }, 503));
+      }
+      return Promise.resolve(
+        jsonResponse({
+          type: "server-response",
+          rpcId: request.rpcId,
+          result: { ok: true },
+        }),
+      );
+    });
+    const { connection } = harness(fetch, {
+      connectionOptions: { delegationBridge: true, environment },
+    });
+    const sessionId = "reused-session";
+    try {
+      await connection.setSessionEnvironment(sessionId, environment);
+      expect(updates).toEqual([{ sessionId, environment }]);
+
+      rejectRevocation = true;
+      await expect(connection.setSessionEnvironment(sessionId)).rejects.toMatchObject({
+        code: "unavailable",
+      });
+      await expect(
+        connection.setSessionEnvironment(sessionId, { CODEXHOST_THREAD_ID: "new-thread" }),
+      ).rejects.toMatchObject({ code: "unavailable" });
+
+      rejectRevocation = false;
+      for (const incomplete of [{}, { CODEXHOST_THREAD_ID: "new-thread" }]) {
+        updates.length = 0;
+        await connection.setSessionEnvironment(sessionId, incomplete);
+        expect(updates).toEqual([{ sessionId, environment: null }]);
+      }
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("flushes a Session through authenticated HEAD without reading or downloading its archive", async () => {
+    const cancelled = vi.fn();
+    const response = new Response(new ReadableStream({ cancel: cancelled }), {
+      headers: { "content-type": "application/zip", "content-length": "999999999999" },
+    });
+    const read = vi.spyOn(response, "arrayBuffer");
+    const fetch = vi.fn<ModernRemoteConnectionDependencies["fetch"]>((_url, init) =>
+      Promise.resolve(init.method === "GET" ? authResponse() : response),
+    );
+    const setup = harness(fetch);
+    const sessionId = "session & #/?=中文";
+    await expect(setup.connection.flushSession(sessionId)).resolves.toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const request = fetch.mock.calls[1];
+    if (!request) throw new Error("Expected an authenticated HEAD request");
+    const [url, init] = request;
+    expect(url.origin).toBe(`http://${AUTHORITY}`);
+    expect(url.pathname).toBe("/api/session.export");
+    expect([...url.searchParams]).toEqual([
+      ["sessionId", sessionId],
+      ["includeDescendants", "false"],
+    ]);
+    expect(init).toMatchObject({
+      method: "HEAD",
+      redirect: "manual",
+      headers: { cookie: COOKIE },
+      signal: expect.any(AbortSignal),
+    });
+    expect(init.body).toBeUndefined();
+    expect(url.href).not.toContain(TOKEN);
+    expect(cancelled).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+    await setup.connection.close();
+  });
+
+  it.each([
+    [401, "application/zip", "authenticationRequired"],
+    [403, "application/zip", "authenticationRequired"],
+    [302, "application/zip", "protocolError"],
+    [307, "application/zip", "protocolError"],
+    [404, "application/zip", "unavailable"],
+    [500, "application/zip", "unavailable"],
+    [201, "application/zip", "protocolError"],
+    [204, "application/zip", "protocolError"],
+    [200, "application/json", "protocolError"],
+    [200, "text/plain", "protocolError"],
+    [200, null, "protocolError"],
+  ] as const)(
+    "rejects flush HTTP %s / %s as %s without reading its response",
+    async (status, contentType, code) => {
+      const cancelled = vi.fn();
+      const response = new Response(
+        status === 204 ? null : new ReadableStream({ cancel: cancelled }),
+        {
+          status,
+          headers: {
+            ...(contentType ? { "content-type": contentType } : {}),
+            location: `https://untrusted.invalid/?token=${TOKEN}`,
+          },
+        },
+      );
+      const fetch = vi.fn<ModernRemoteConnectionDependencies["fetch"]>((_url, init) =>
+        Promise.resolve(init.method === "GET" ? authResponse() : response),
+      );
+      const setup = harness(fetch);
+      await expect(setup.connection.flushSession("native")).rejects.toMatchObject({
+        code,
+        message: expect.not.stringContaining(TOKEN),
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch.mock.calls[1]?.[1].redirect).toBe("manual");
+      if (status !== 204) expect(cancelled).toHaveBeenCalledOnce();
+      await setup.connection.close();
+    },
+  );
+
+  it.each(["", "   ", "native\0session"])(
+    "rejects invalid flush Session id %j before starting DSH",
+    async (sessionId) => {
+      const setup = harness(vi.fn());
+      await expect(setup.connection.flushSession(sessionId)).rejects.toMatchObject({
+        code: "protocolError",
+      });
+      expect(setup.spawn).not.toHaveBeenCalled();
+      await setup.connection.close();
+    },
+  );
+
+  it("does not start DSH for a pre-cancelled Session flush", async () => {
+    const setup = harness(vi.fn());
+    await expect(
+      setup.connection.flushSession("native", AbortSignal.abort()),
+    ).rejects.toMatchObject({ code: "cancelled" });
+    expect(setup.spawn).not.toHaveBeenCalled();
+    await setup.connection.close();
+  });
+
+  it("does not issue HEAD when the caller cancels during startup", async () => {
+    const caller = new AbortController();
+    const fetch = vi.fn<ModernRemoteConnectionDependencies["fetch"]>(() => {
+      caller.abort();
+      return Promise.resolve(authResponse());
+    });
+    const setup = harness(fetch);
+    await expect(setup.connection.flushSession("native", caller.signal)).rejects.toMatchObject({
+      code: "cancelled",
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    await setup.connection.close();
+  });
+
+  it("redacts credentials from a flush network failure", async () => {
+    const setup = harness(
+      vi.fn((_url, init) =>
+        init.method === "GET"
+          ? Promise.resolve(authResponse())
+          : Promise.reject(new Error(`request failed with token=${TOKEN} Cookie: ${COOKIE}`)),
+      ),
+    );
+    const failure = await setup.connection.flushSession("native").catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "unavailable" });
+    expect((failure as Error).message).not.toContain(TOKEN);
+    expect((failure as Error).message).not.toContain(COOKIE);
+    await setup.connection.close();
+  });
+
+  it.each(["caller", "close", "process", "timeout"] as const)(
+    "bounds an in-flight flush by %s",
+    async (cause) => {
+      const caller = new AbortController();
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const setup = harness(
+        vi.fn((_url, init) => {
+          if (init.method === "GET") return Promise.resolve(authResponse());
+          enter();
+          return new Promise<Response>((_resolve, reject) => {
+            const signal = init.signal as AbortSignal;
+            const abort = () => reject(signal.reason);
+            signal.addEventListener("abort", abort, { once: true });
+            if (signal.aborted) abort();
+          });
+        }),
+        { connectionOptions: { unaryTimeoutMs: cause === "timeout" ? 5 : 100 } },
+      );
+      const pending = setup.connection.flushSession("native", caller.signal);
+      const rejected = expect(pending).rejects.toMatchObject({
+        code:
+          cause === "caller" ? "cancelled" : cause === "process" ? "processExited" : "unavailable",
+        ...(cause === "timeout" ? { message: expect.stringContaining("timed out") } : {}),
+      });
+      await entered;
+      if (cause === "caller") caller.abort();
+      if (cause === "close") await setup.connection.close();
+      if (cause === "process") {
+        Object.assign(setup.child, { exitCode: 1 });
+        setup.child.emit("exit", 1, null);
+      }
+      await rejected;
+      await setup.connection.close();
+    },
+  );
+
   it("starts managed Web, exchanges the token, and sends an authenticated unary envelope", async () => {
     const requests: Array<{ url: string; init: RequestInit }> = [];
     const fetch = vi.fn<ModernRemoteConnectionDependencies["fetch"]>((url, init) => {
@@ -317,6 +562,12 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
     expect(openWebUi).toHaveBeenCalledOnce();
   });
 
+  it("accepts the relative-root bootstrap redirect used by DSH 0.1.7-rc.1", async () => {
+    const setup = harness(vi.fn(() => Promise.resolve(authResponseWithLocation("./"))));
+    await expect(setup.connection.connect()).resolves.toBeUndefined();
+    await setup.connection.close();
+  });
+
   it("redacts the bootstrap token from browser handoff failures", async () => {
     const setup = harness(
       vi.fn(() => Promise.resolve(authResponse())),
@@ -370,6 +621,9 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
     });
     const setup = harness(fetch, {
       readiness: `dsh web: http://${authority}/?token=${TOKEN}`,
+      // This case uses real loopback HTTP, not the fixture's in-memory fetch.
+      // Give a loaded CI worker time to return the redirect being asserted.
+      connectionOptions: { unaryTimeoutMs: 5000 },
     });
 
     try {
@@ -849,6 +1103,31 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
     expect(setup.killProcessTree).toHaveBeenCalledOnce();
   });
 
+  it("does not start a process when closed during delegation bridge preparation", async () => {
+    const setup = harness(vi.fn(), {
+      child: fakeChild({ exitOnTerm: false }),
+      closeTimeoutMs: 1,
+      killProcessTree: () => {
+        throw new Error("Tree termination failed");
+      },
+      connectionOptions: {
+        delegationBridge: true,
+        environment: {
+          CODEXHOST_RUNTIME_ENDPOINT: "http://127.0.0.1:1234",
+          CODEXHOST_RUNTIME_TOKEN: "cht_thread.synthetic",
+        },
+      },
+    });
+
+    const connecting = setup.connection.connect();
+    const closing = setup.connection.close();
+    const [connected, closed] = await Promise.allSettled([connecting, closing]);
+
+    expect(setup.spawn).not.toHaveBeenCalled();
+    expect(connected).toMatchObject({ status: "rejected", reason: { code: "cancelled" } });
+    expect(closed).toMatchObject({ status: "fulfilled" });
+  });
+
   it("rejects close when the managed process survives tree termination", async () => {
     const child = fakeChild({ exitOnTerm: false });
     const { connection, killProcessTree } = harness(
@@ -862,7 +1141,36 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
 
     await connection.connect();
     await expect(connection.close()).rejects.toMatchObject({ code: "unavailable" });
+    expect(connection.processStopped).toBe(false);
     expect(killProcessTree).toHaveBeenCalledOnce();
+  });
+
+  it("confirms process stop even when delegation file cleanup fails", async () => {
+    const { connection, spawn } = harness(
+      vi.fn(() => Promise.resolve(authResponse())),
+      {
+        connectionOptions: {
+          delegationBridge: true,
+          environment: {
+            CODEXHOST_RUNTIME_ENDPOINT: "http://127.0.0.1:1234",
+            CODEXHOST_RUNTIME_TOKEN: "test-runtime",
+          },
+        },
+      },
+    );
+    await connection.connect();
+    const args = spawn.mock.calls[0]![1];
+    expect(args).toContain("--patch");
+    const patchPath = args[args.indexOf("--patch") + 1]!;
+    const cleanupError = new Error("Temporary directory removal failed");
+    vi.mocked(rm).mockRejectedValueOnce(cleanupError);
+    try {
+      await expect(connection.close()).rejects.toBe(cleanupError);
+      expect(connection.processStopped).toBe(true);
+      await expect(connection.close()).rejects.toBe(cleanupError);
+    } finally {
+      await rm(path.dirname(patchPath), { recursive: true, force: true });
+    }
   });
 
   it("builds the complete Windows shim invocation only after appending Web arguments", async () => {
@@ -946,6 +1254,34 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
     expect(setup.killProcessTree).toHaveBeenCalledOnce();
   });
 
+  it("rejects Windows managed cleanup when the wrapper exits and taskkill returns 128", async () => {
+    vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
+    vi.mocked(spawnSync).mockReturnValueOnce({ status: 128, signal: null } as ReturnType<
+      typeof spawnSync
+    >);
+    try {
+      const child = fakeChild({ exitOnTerm: false });
+      Object.assign(child, { pid: 1234 });
+      const { connection } = harness(
+        vi.fn(() => Promise.resolve(authResponse())),
+        {
+          child,
+          command: "dsh.cmd",
+          platform: "win32",
+          killProcessTree: killDeepSeekProcessTree,
+        },
+      );
+      await connection.connect();
+
+      Object.assign(child, { exitCode: 1 });
+      child.emit("exit", 1, null);
+
+      await expect(connection.close()).rejects.toMatchObject({ code: "unavailable" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("validates the exact authority cookie name and attributes", () => {
     expect(parseSessionCookie(authResponse().headers, AUTHORITY)).toBe(COOKIE);
     const wrongLifetime = sessionCookie(AUTHORITY, {
@@ -972,6 +1308,25 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
         "invalid session cookie",
       );
     }
+  });
+
+  it("accepts a dsh-purge port-less cookie name only for the same host", () => {
+    const portlessName = `dsh-auth-${createHash("sha256")
+      .update(AUTHORITY.replace(/:[0-9]+$/u, ""))
+      .digest("base64url")}`;
+    const portlessCookie = SET_COOKIE.replace(COOKIE_NAME, portlessName);
+    expect(parseSessionCookie(new Headers({ "set-cookie": portlessCookie }), AUTHORITY)).toBe(
+      portlessCookie.split(";")[0],
+    );
+    const otherHostName = `dsh-auth-${createHash("sha256")
+      .update("127.0.0.2")
+      .digest("base64url")}`;
+    expect(() =>
+      parseSessionCookie(
+        new Headers({ "set-cookie": SET_COOKIE.replace(COOKIE_NAME, otherHostName) }),
+        AUTHORITY,
+      ),
+    ).toThrow("invalid session cookie");
   });
 
   it("validates Modern endpoint segments without inventing a fixed depth", () => {

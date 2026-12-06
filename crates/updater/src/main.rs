@@ -1,37 +1,33 @@
 #![forbid(unsafe_code)]
 
+mod diagnostics;
+mod handoff;
 mod install;
+mod npm;
+mod prepare_install;
+mod remote;
 mod request;
+mod restart;
+mod services;
+mod ssh;
 mod status;
+#[cfg(target_os = "windows")]
+mod windows_install;
 
 use std::env;
 use std::error::Error;
-use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codexhost_platform::{process_executable_path, process_exists};
-use serde::Deserialize;
 
-use install::{install, relaunch};
+use install::install;
 use request::UpdateRequest;
 use status::write_status;
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(180);
-const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RUNTIME_DESCRIPTOR_BYTES: u64 = 4 * 1024;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeDescriptorProbe {
-    schema_version: u8,
-    launcher_pid: u32,
-    control_port: u16,
-    nonce: String,
-}
-
 fn same_executable(left: &Path, right: &Path) -> bool {
     let normalize = |path: &Path| {
         let value = path.to_string_lossy().replace('/', "\\");
@@ -57,6 +53,12 @@ fn wait_for_launcher_exit(request: &UpdateRequest) -> Result<(), Box<dyn Error>>
         )
         .into());
     }
+    // This is the handoff acknowledgement: the owner must remain alive until
+    // its identity has been checked, not merely until this process was spawned.
+    write_status(request, "waiting-for-exit", None, None)?;
+    if request.service_managed {
+        return handoff::wait_for_ownership(&request.status_path, Duration::from_secs(10));
+    }
     let started = Instant::now();
     while process_exists(request.wait_pid) {
         if started.elapsed() >= WAIT_TIMEOUT {
@@ -67,78 +69,153 @@ fn wait_for_launcher_exit(request: &UpdateRequest) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-fn relaunched_launcher_is_ready(
-    descriptor_launcher_pid: u32,
-    previous_launcher_pid: u32,
-    process_is_alive: impl FnOnce(u32) -> bool,
-) -> bool {
-    descriptor_launcher_pid != previous_launcher_pid && process_is_alive(descriptor_launcher_pid)
-}
-
-fn wait_for_relaunch(request: &UpdateRequest) -> Result<(), Box<dyn Error>> {
-    let descriptor_path = &request.runtime_descriptor_path;
-    let started = Instant::now();
-    while started.elapsed() < RELAUNCH_TIMEOUT {
-        let bytes = match fs::symlink_metadata(descriptor_path) {
-            Ok(metadata)
-                if metadata.is_file()
-                    && !metadata.file_type().is_symlink()
-                    && metadata.len() <= MAX_RUNTIME_DESCRIPTOR_BYTES =>
-            {
-                fs::read(descriptor_path)?
-            }
-            Ok(_) => return Err("runtime descriptor is not a bounded regular file".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let descriptor = serde_json::from_slice::<RuntimeDescriptorProbe>(&bytes)?;
-        if descriptor.schema_version != 1
-            || descriptor.launcher_pid == 0
-            || descriptor.control_port == 0
-            || descriptor.nonce.len() != 32
-            || !descriptor
-                .nonce
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
-            return Err("runtime descriptor is invalid".into());
-        }
-        if relaunched_launcher_is_ready(descriptor.launcher_pid, request.wait_pid, process_exists) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Err("updated codexhost did not become ready after relaunch".into())
-}
-
 fn apply(request_path: &Path) -> Result<(), Box<dyn Error>> {
-    let request = UpdateRequest::parse(request_path)?;
-    write_status(&request, "waiting-for-exit", None)?;
+    let mut request = UpdateRequest::parse(request_path)?;
+    let _independent = request
+        .service_managed
+        .then(codexhost_platform::register_independent_service)
+        .transpose()?;
+    let mut service_stop_output = None;
+    let mut stopping_started = false;
+    let mut services_restored = false;
+    let mut old_shell = None;
+    #[cfg(windows)]
+    let mut windows = None;
+    #[cfg(windows)]
+    let mut installer_started = false;
+    #[cfg(windows)]
+    let mut installation_verified = false;
+    let mut recovery_version = None;
     let result = (|| -> Result<(), Box<dyn Error>> {
+        // A refusal before acknowledgement leaves the owner running.
+        let npm_layout = install::preflight(&request)?;
+        #[cfg(windows)]
+        if let request::Installation::WindowsInstaller(installation) = &request.installation {
+            let transaction = windows_install::WindowsUpdate::inspect(&request, installation)?;
+            recovery_version = Some(transaction.previous_version.clone());
+            windows = Some(transaction);
+        }
+        if matches!(request.installation, request::Installation::Npm(_)) {
+            recovery_version =
+                install::installed_version(&request.installation.resources_root(), "npm").ok();
+        }
+        old_shell = restart::current_desktop_shell(&request)?;
+        // A released Windows Launcher may not set this flag yet.
+        if cfg!(windows) && request.service_managed && old_shell.is_some() {
+            request.restart_desktop_shell = true;
+        }
         wait_for_launcher_exit(&request)?;
-        write_status(&request, "installing", None)?;
-        install(&request)?;
-        write_status(&request, "restarting", None)?;
-        relaunch(&request)?;
-        wait_for_relaunch(&request)?;
-        write_status(&request, "succeeded", None)?;
+        stopping_started = true;
+        service_stop_output = services::stop(&request)?;
+        write_status(&request, "installing", None, service_stop_output.as_deref())?;
+        #[cfg(windows)]
+        if let Some(transaction) = &windows {
+            transaction.backup()?;
+            installer_started = true;
+        }
+        install(&mut request, npm_layout.as_ref())?;
+        recovery_version = Some(request.version.clone());
+        #[cfg(windows)]
+        {
+            installation_verified = true;
+        }
+        write_status(&request, "restarting", None, service_stop_output.as_deref())?;
+        restart::restore(&request, Some(&request.version))?;
+        services_restored = true;
+        if request.restart_desktop_shell {
+            restart::relaunch_desktop_shell(&request, Some(&request.version), old_shell, false)?;
+        }
+        write_status(&request, "succeeded", None, service_stop_output.as_deref())?;
+        #[cfg(windows)]
+        if let Some(transaction) = &windows {
+            transaction.discard_backup();
+        }
         Ok(())
     })();
-    if let Err(error) = &result {
-        let message = error.to_string();
-        let _ = write_status(&request, "failed", Some(&message));
+    if let Err(error) = result {
+        let mut message = error.to_string();
+        let recover = stopping_started && !services_restored;
+        #[cfg(windows)]
+        let recover = match &windows {
+            Some(transaction) if installation_verified => {
+                message.push_str(&format!(
+                    "; previous installation retained at {}",
+                    transaction.backup_path().display()
+                ));
+                false
+            }
+            Some(transaction) if installer_started => match transaction.rollback() {
+                Ok(()) => {
+                    message.push_str(&format!(
+                        "; rolled back to {}",
+                        transaction.previous_version
+                    ));
+                    recover
+                }
+                Err(rollback) => {
+                    message.push_str(&format!(
+                        "; rollback failed: {rollback}; backup path: {}",
+                        transaction.backup_path().display(),
+                    ));
+                    false
+                }
+            },
+            _ => recover,
+        };
+        if recover {
+            match restart::restore(&request, recovery_version.as_deref()) {
+                Ok(()) => {
+                    message.push_str("; service recovery succeeded");
+                    if request.restart_desktop_shell {
+                        let _ = write_status(
+                            &request,
+                            "restarting",
+                            None,
+                            service_stop_output.as_deref(),
+                        );
+                        if let Err(error) = restart::relaunch_desktop_shell(
+                            &request,
+                            recovery_version.as_deref(),
+                            old_shell,
+                            true,
+                        ) {
+                            message.push_str(&format!("; desktop shell recovery failed: {error}"));
+                        }
+                    }
+                }
+                Err(recovery) => {
+                    message.push_str(&format!("; service recovery failed: {recovery}"));
+                }
+            }
+        }
+        let _ = write_status(
+            &request,
+            "failed",
+            Some(&message),
+            service_stop_output.as_deref(),
+        );
+        return Err(message.into());
     }
-    result
+    Ok(())
 }
 
 fn usage() {
-    eprintln!("usage: codexhost-updater apply --request <absolute-json-file>");
+    eprintln!(
+        "usage: codexhost-updater apply --request <absolute-json-file>\n       codexhost-updater prepare-install --install-root <absolute-directory>"
+    );
 }
 
 fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    if arguments.len() == 3 && arguments[0] == "prepare-install" && arguments[1] == "--install-root"
+    {
+        return prepare_install::prepare(Path::new(&arguments[2]));
+    }
+    if arguments == ["ssh"] {
+        return ssh::apply();
+    }
+    if arguments.len() == 3 && arguments[0] == "remote" && arguments[1] == "--request" {
+        return remote::apply(Path::new(&arguments[2]));
+    }
     if arguments.len() != 3 || arguments[0] != "apply" || arguments[1] != "--request" {
         usage();
         return Err("invalid updater arguments".into());
@@ -159,20 +236,40 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::relaunched_launcher_is_ready;
+    use super::wait_for_launcher_exit;
+    use crate::request::{Installation, NpmInstallation, UpdateRequest};
 
     #[test]
-    fn accepts_a_live_relaunched_launcher_without_executable_path_matching() {
-        assert!(relaunched_launcher_is_ready(42, 41, |pid| pid == 42));
-    }
-
-    #[test]
-    fn rejects_the_previous_launcher_descriptor() {
-        assert!(!relaunched_launcher_is_ready(41, 41, |_| true));
-    }
-
-    #[test]
-    fn rejects_a_relaunched_launcher_that_has_exited() {
-        assert!(!relaunched_launcher_is_ready(42, 41, |_| false));
+    fn does_not_acknowledge_handoff_before_owner_identity_is_validated() {
+        let directory =
+            std::env::temp_dir().join(format!("codexhost-handoff-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let wrong_executable = directory.join("not-the-owner");
+        std::fs::write(&wrong_executable, "fixture").unwrap();
+        let status_path = directory.join("status.json");
+        std::fs::write(&status_path, "prepared").unwrap();
+        let request = UpdateRequest {
+            schema_version: 1,
+            version: "1.0.0".into(),
+            wait_pid: std::process::id(),
+            wait_executable: wrong_executable.clone(),
+            runtime_descriptor_path: directory.join("runtime.json"),
+            restart_target: Default::default(),
+            restart_desktop_shell: false,
+            data_directory: None,
+            service_managed: false,
+            status_path: status_path.clone(),
+            installation: Installation::Npm(NpmInstallation {
+                node_path: wrong_executable.clone(),
+                npm_cli_path: wrong_executable.clone(),
+                npm_launcher_path: wrong_executable,
+                npm_package_root: directory.clone(),
+                npm_config_sha256: None,
+            }),
+        };
+        let error = wait_for_launcher_exit(&request).unwrap_err();
+        assert!(error.to_string().contains("not the expected Launcher"));
+        assert_eq!(std::fs::read_to_string(status_path).unwrap(), "prepared");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { DeepSeekBalanceCache, fetchDeepSeekBalances } from "./account-balance.js";
+import { createDshUsageStatistics } from "./modern/usage-statistics.js";
+import { deepSeekHarnessCommandCatalog } from "./harness-commands.js";
 
 import type {
   HarnessAdapter,
@@ -7,30 +9,28 @@ import type {
   HarnessResult,
   HarnessSession,
   HarnessSessionImportCapability,
+  HarnessSessionImportSource,
   HarnessWebUiAction,
   InspectHarnessInput,
   OpenSessionInput,
 } from "@codexhost/harness-adapter";
 import {
   harnessIdSchema,
+  nativeSessionRefSchema,
   type DeepSeekModernSessionCandidate,
+  type AccountBalanceSnapshot,
+  type HarnessAccountSnapshot,
   type HarnessId,
 } from "@codexhost/shared-contracts";
 
 import {
   DeepSeekGenerationProbeError,
   hasDeepSeekModernAuthenticationFingerprint,
-  parseDeepSeekLegacyEndpoint,
+  parseDeepSeekEndpoint,
   probeDeepSeekExecutableGeneration,
   type DeepSeekExecutableGeneration,
   type ProbeDeepSeekGenerationOptions,
 } from "./generation-selector.js";
-import {
-  DeepSeekHarnessAdapter as LegacyDeepSeekHarnessAdapter,
-  type DeepSeekHarnessAdapterDependencies as LegacyAdapterDependencies,
-  type DeepSeekHarnessAdapterOptions as LegacyAdapterOptions,
-} from "./legacy/deepseek-harness-adapter.js";
-import { DeepSeekHarnessTransportError, DeepSeekHostConnection } from "./legacy/host-client.js";
 import {
   ModernDeepSeekHarnessAdapter,
   type ModernDeepSeekHarnessAdapterOptions,
@@ -45,19 +45,15 @@ export interface DeepSeekHarnessAdapterOptions {
   readonly endpoint?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly startupTimeoutMs?: number;
-  readonly commandTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
   readonly toolOutputLimit?: number;
   readonly openWebUi?: (url: URL) => Promise<void>;
 }
 
 export interface DeepSeekHarnessAdapterDependencies {
-  readonly randomUUID?: LegacyAdapterDependencies["randomUUID"];
-  readonly createConnection?: LegacyAdapterDependencies["createConnection"];
   readonly probeExecutable?: (
     options: ProbeDeepSeekGenerationOptions,
   ) => Promise<DeepSeekExecutableGeneration>;
-  readonly createLegacyAdapter?: (options: LegacyAdapterOptions) => HarnessAdapter;
   readonly createModernAdapter?: (
     options: ModernDeepSeekHarnessAdapterOptions,
   ) => ModernDelegateAdapter;
@@ -68,10 +64,12 @@ interface ModernDelegateAdapter extends HarnessAdapter {
 }
 
 interface DelegateOwner {
-  readonly adapter: HarnessAdapter;
-  readonly generation: "legacy" | "modern";
+  readonly adapter: ModernDelegateAdapter;
+  readonly version: DeepSeekExecutableGeneration["version"];
   inspection: HarnessInspection;
+  faultError?: HarnessError;
   closePromise?: Promise<void>;
+  retire?: () => Promise<void>;
 }
 
 interface ActiveSelection {
@@ -86,30 +84,66 @@ class DelegateSelectionError extends Error {
   }
 }
 
-/** Public DeepSeek Adapter that selects one exact DSH protocol generation for its lifetime. */
+/** Public DeepSeek Adapter that gates the local CLI version and delegates to the managed Web. */
 export class DeepSeekHarnessAdapter implements HarnessAdapter {
+  readonly commandCatalog = deepSeekHarnessCommandCatalog();
+  readonly normalizeStoredModelRef: NonNullable<HarnessAdapter["normalizeStoredModelRef"]> = (
+    ref,
+    catalog,
+  ) => this.#delegate?.adapter.normalizeStoredModelRef?.(ref, catalog);
   readonly harnessId: HarnessId = DEEPSEEK_HARNESS_ID;
-  readonly sessionImport: HarnessSessionImportCapability = Object.freeze({
+  readonly usageStatistics: ReturnType<typeof createDshUsageStatistics>;
+  readonly sessionImport = Object.freeze({
     listCandidates: () => this.#listSessionImportCandidates(),
-  });
+    resolveCandidate: async (
+      nativeSessionId: string,
+    ): Promise<HarnessResult<HarnessSessionImportSource>> => {
+      const listed = await this.#listSessionImportCandidates();
+      if (!listed.ok) return listed;
+      const candidate = listed.value.find((entry) => entry.nativeSessionId === nativeSessionId);
+      if (!candidate)
+        return {
+          ok: false,
+          error: {
+            code: "sessionNotFound",
+            message: "DeepSeek Session is no longer available",
+            retryable: false,
+          },
+        };
+      return {
+        ok: true,
+        value: {
+          candidate,
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: this.harnessId,
+            nativeSessionId,
+            formatVersion: 1,
+            ...(this.#delegate ? { locator: { dshVersion: this.#delegate.version } } : {}),
+          }),
+        },
+      };
+    },
+  } satisfies HarnessSessionImportCapability);
   readonly webUi: HarnessWebUiAction = Object.freeze({
     open: () => this.#openWebUi(),
   });
   readonly #options: DeepSeekHarnessAdapterOptions;
+  readonly #balance: DeepSeekBalanceCache;
   readonly #probeExecutable: (
     options: ProbeDeepSeekGenerationOptions,
   ) => Promise<DeepSeekExecutableGeneration>;
-  readonly #createLegacyAdapter: (options: LegacyAdapterOptions) => HarnessAdapter;
   readonly #createModernAdapter: (
     options: ModernDeepSeekHarnessAdapterOptions,
   ) => ModernDelegateAdapter;
-  readonly #randomUUID: NonNullable<DeepSeekHarnessAdapterDependencies["randomUUID"]>;
+  /** Aborted by close() so a balance request in flight does not outlive the Adapter. */
+  readonly #accountInspection = new AbortController();
   #candidate: DelegateOwner | undefined;
-  #cleanupFailedDuringClose = false;
+  #cleanupFailed = false;
   #closePromise: Promise<void> | undefined;
   #closed = false;
   #delegate: DelegateOwner | undefined;
   #failure: HarnessError | undefined;
+  #retiring: Promise<void> | undefined;
   #selection: ActiveSelection | undefined;
   #terminalFailure: HarnessError | undefined;
 
@@ -118,18 +152,16 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
     dependencies: DeepSeekHarnessAdapterDependencies = {},
   ) {
     this.#options = options;
-    this.#randomUUID = dependencies.randomUUID ?? randomUUID;
+    this.#balance = new DeepSeekBalanceCache(() =>
+      fetchDeepSeekBalances({
+        environment: options.environment ?? process.env,
+        signal: this.#accountInspection.signal,
+      }),
+    );
+    // Read-only over dsh's session files; no dsh process is started.
+    this.usageStatistics = createDshUsageStatistics(options.environment ?? process.env);
     this.#probeExecutable =
       dependencies.probeExecutable ?? ((input) => probeDeepSeekExecutableGeneration(input));
-    const legacyDependencies: LegacyAdapterDependencies = {
-      randomUUID: this.#randomUUID,
-      createConnection:
-        dependencies.createConnection ??
-        ((connectionOptions) => new DeepSeekHostConnection(connectionOptions)),
-    };
-    this.#createLegacyAdapter =
-      dependencies.createLegacyAdapter ??
-      ((legacyOptions) => new LegacyDeepSeekHarnessAdapter(legacyOptions, legacyDependencies));
     this.#createModernAdapter =
       dependencies.createModernAdapter ??
       ((modernOptions) => new ModernDeepSeekHarnessAdapter(modernOptions));
@@ -164,23 +196,32 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
     return this.#closePromise;
   }
 
+  /** Report the official DeepSeek API key's prepaid balance, not the DSH sign-in account. */
+  async inspectAccounts(): Promise<readonly HarnessAccountSnapshot[]> {
+    if (this.#closed) return [];
+    return this.#balance.inspect();
+  }
+
+  /** Cached balance for the Composer; refreshed by {@link refreshBalance}. */
+  balance(): AccountBalanceSnapshot | null {
+    return this.#balance.read();
+  }
+
+  refreshBalance(): Promise<AccountBalanceSnapshot | null> {
+    return this.#balance.refresh();
+  }
+
+  async inspectAccount(): Promise<HarnessAccountSnapshot | null> {
+    return (await this.inspectAccounts())[0] ?? null;
+  }
+
   async #listSessionImportCandidates(): Promise<
     HarnessResult<readonly DeepSeekModernSessionCandidate[]>
   > {
     try {
       const selected = await this.#select(false);
       if (this.#closed) return { ok: false, error: closedError() };
-      if (selected.generation !== "modern") {
-        return {
-          ok: false,
-          error: {
-            code: "unsupported",
-            message: "DeepSeek Harness Session import requires the Modern protocol",
-            retryable: false,
-          },
-        };
-      }
-      return (selected.adapter as ModernDelegateAdapter).sessionImport.listCandidates();
+      return selected.adapter.sessionImport.listCandidates();
     } catch (error) {
       return { ok: false, error: this.#selectionError(error) };
     }
@@ -221,6 +262,10 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
           throw new DelegateSelectionError(closedError());
         }
         this.#candidate = undefined;
+        if (selected.faultError) {
+          await this.#closeFailedCandidate(selected);
+          throw new DelegateSelectionError(selected.faultError);
+        }
         this.#delegate = selected;
         return selected;
       })
@@ -238,10 +283,15 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
   }
 
   async #performSelection(signal: AbortSignal): Promise<DelegateOwner> {
+    while (this.#retiring) {
+      await this.#retiring;
+    }
+    if (this.#closed || signal.aborted) throw new DelegateSelectionError(closedError());
+    if (this.#terminalFailure) throw new DelegateSelectionError(this.#terminalFailure);
     const startedAt = Date.now();
     let endpoint: string;
     try {
-      endpoint = parseDeepSeekLegacyEndpoint(this.#options.endpoint);
+      endpoint = parseDeepSeekEndpoint(this.#options.endpoint);
     } catch (error) {
       throw new DelegateSelectionError(
         this.#withSelectionDiagnostics(error, "wire-handshake", startedAt),
@@ -262,7 +312,7 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
           stage: "version",
           durationMs: Math.max(0, Date.now() - startedAt),
         } satisfies HarnessError;
-        if (this.#closed || signal.aborted) this.#cleanupFailedDuringClose = true;
+        if (this.#closed || signal.aborted) this.#cleanupFailed = true;
         else this.#terminalFailure ??= failure;
         throw new DelegateSelectionError(this.#terminalFailure ?? failure);
       }
@@ -275,32 +325,17 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
         durationMs: Math.max(0, Date.now() - startedAt),
       };
     }
-    if (executableFailure?.code === "unsupported") {
-      throw new DelegateSelectionError(executableFailure);
-    }
-
-    try {
-      return await this.#legacyCandidate(endpoint, true, undefined, signal);
-    } catch (error) {
-      let endpointFailure = this.#withSelectionDiagnostics(error, "wire-handshake", startedAt);
-      if (
-        endpointFailure.code === "authenticationRequired" &&
-        (await hasDeepSeekModernAuthenticationFingerprint(endpoint, signal))
-      ) {
-        endpointFailure = {
-          ...endpointFailure,
-          message: EXTERNAL_MODERN_WEB_MESSAGE,
-          retryable: false,
-          diagnostic: "externalModernWeb",
-        };
-      }
-      endpointFailure = {
-        ...endpointFailure,
-        ...(endpointFailure.code === "authenticationRequired" ? { stage: "wire-handshake" } : {}),
+    if (await hasDeepSeekModernAuthenticationFingerprint(endpoint, signal)) {
+      throw new DelegateSelectionError({
+        code: "authenticationRequired",
+        message: EXTERNAL_MODERN_WEB_MESSAGE,
+        retryable: false,
+        diagnostic: "externalModernWeb",
+        stage: "wire-handshake",
         durationMs: Math.max(0, Date.now() - startedAt),
-      };
-      if (endpointFailure.code !== "unavailable") throw new DelegateSelectionError(endpointFailure);
+      });
     }
+    if (signal.aborted) throw new DelegateSelectionError(closedError());
 
     if (!executable) {
       throw new DelegateSelectionError(
@@ -308,60 +343,17 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
           ? { ...executableFailure, durationMs: Math.max(0, Date.now() - startedAt) }
           : {
               code: "notInstalled",
-              message: "No supported local DeepSeek Harness executable was found",
+              message: "No local DeepSeek Harness executable was found",
               retryable: false,
               stage: "resolve-executable",
               durationMs: Math.max(0, Date.now() - startedAt),
             },
       );
     }
-    if (executable.generation === "legacy") {
-      try {
-        return await this.#legacyCandidate(endpoint, false, executable, signal);
-      } catch (error) {
-        throw new DelegateSelectionError(
-          this.#withSelectionDiagnostics(error, "wire-handshake", startedAt),
-        );
-      }
-    }
     try {
       return await this.#modernCandidate(executable, signal);
     } catch (error) {
       throw new DelegateSelectionError(this.#withSelectionDiagnostics(error, "startup", startedAt));
-    }
-  }
-
-  async #legacyCandidate(
-    endpoint: string,
-    attachOnly: boolean,
-    executable: DeepSeekExecutableGeneration | undefined,
-    signal: AbortSignal,
-  ): Promise<DelegateOwner> {
-    const options: LegacyAdapterOptions = {
-      ...legacyOptions(this.#options),
-      endpoint,
-      attachOnly,
-      ...(executable ? { commandInvocation: executable.command } : {}),
-    };
-    const adapter = this.#createLegacyAdapter(options);
-    const owner: DelegateOwner = {
-      adapter,
-      generation: "legacy",
-      inspection: unavailableInspection("DeepSeek Harness Legacy selection is incomplete"),
-    };
-    this.#candidate = owner;
-    try {
-      const inspection = await raceWithAbort(adapter.inspect(), signal, () =>
-        this.#closeOwner(owner),
-      );
-      if (inspection.status !== "ready") {
-        throw new DelegateSelectionError(normalizeInspectionError(inspection.error));
-      }
-      owner.inspection = inspection;
-      return owner;
-    } catch (error) {
-      await this.#closeFailedCandidate(owner);
-      throw error;
     }
   }
 
@@ -371,12 +363,14 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
   ): Promise<DelegateOwner> {
     const adapter = this.#createModernAdapter({
       ...modernOptions(this.#options),
+      version: executable.version,
       command: executable.command.command,
       commandArguments: executable.command.arguments,
+      onFault: (error, retire) => this.#handleDelegateFault(owner, error, retire),
     });
     const owner: DelegateOwner = {
       adapter,
-      generation: "modern",
+      version: executable.version,
       inspection: unavailableInspection("DeepSeek Harness Modern selection is incomplete"),
     };
     this.#candidate = owner;
@@ -391,16 +385,48 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
       owner.inspection = inspection;
       return owner;
     } catch (error) {
-      await this.#closeFailedCandidate(owner);
-      throw error;
+      const firstFault = owner.faultError;
+      const cleanupFailure = await this.#closeFailedCandidate(owner);
+      if (firstFault) throw new DelegateSelectionError(firstFault);
+      throw cleanupFailure ?? error;
     }
+  }
+
+  #handleDelegateFault(
+    owner: DelegateOwner,
+    error: HarnessError,
+    retire?: () => Promise<void>,
+  ): void {
+    owner.faultError ??= error;
+    if (retire) {
+      owner.retire ??= retire;
+    }
+    if (this.#closed || this.#delegate !== owner) return;
+    this.#delegate = undefined;
+    this.#failure = undefined;
+    const previous = this.#retiring ?? Promise.resolve();
+    const retiring = previous
+      .then(() =>
+        this.#closeForReplacement(owner).catch(() => {
+          this.#recordCleanupFailure();
+        }),
+      )
+      .finally(() => {
+        if (this.#retiring === retiring) this.#retiring = undefined;
+      });
+    this.#retiring = retiring;
   }
 
   async #performClose(): Promise<void> {
     this.#closed = true;
+    this.#accountInspection.abort(new Error("DeepSeek Harness account inspection closed"));
+    this.#balance.close();
     let cleanupFailed = false;
     const selection = this.#selection;
     selection?.abort.abort(new Error("DeepSeek Harness generation selection closed"));
+    while (this.#retiring) {
+      await this.#retiring;
+    }
     const candidate = this.#candidate;
     if (candidate) {
       await this.#closeOwner(candidate).catch(() => {
@@ -420,7 +446,7 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
         cleanupFailed = true;
       });
     }
-    if (cleanupFailed || this.#cleanupFailedDuringClose) {
+    if (cleanupFailed || this.#cleanupFailed) {
       throw new Error("DeepSeek Harness Adapter cleanup did not complete");
     }
   }
@@ -430,11 +456,23 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
     return owner.closePromise;
   }
 
-  async #closeFailedCandidate(owner: DelegateOwner): Promise<void> {
+  async #closeForReplacement(owner: DelegateOwner): Promise<void> {
     try {
       await this.#closeOwner(owner);
+    } catch (error) {
+      this.#cleanupFailed = true;
+      if (!owner.retire) {
+        throw error;
+      }
+      await owner.retire();
+    }
+  }
+
+  async #closeFailedCandidate(owner: DelegateOwner): Promise<DelegateSelectionError | undefined> {
+    try {
+      await this.#closeForReplacement(owner);
     } catch {
-      throw this.#recordCleanupFailure();
+      return this.#recordCleanupFailure();
     } finally {
       if (this.#candidate === owner) this.#candidate = undefined;
     }
@@ -447,8 +485,8 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
       retryable: false,
       stage: "cleanup",
     };
-    if (this.#closed) this.#cleanupFailedDuringClose = true;
-    else this.#terminalFailure ??= failure;
+    this.#cleanupFailed = true;
+    if (!this.#closed) this.#terminalFailure ??= failure;
     return new DelegateSelectionError(this.#terminalFailure ?? failure);
   }
 
@@ -462,14 +500,6 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
         retryable: error.retryable,
         diagnostic: error.code,
         ...(error.stderrTail ? { stderrTail: error.stderrTail } : {}),
-      };
-    }
-    if (error instanceof DeepSeekHarnessTransportError) {
-      return {
-        code: error.code === "cancelled" ? "unavailable" : error.code,
-        message: error.message,
-        retryable: error.code === "unavailable" || error.code === "processExited",
-        ...(error.nativeCode ? { diagnostic: error.nativeCode } : {}),
       };
     }
     return {
@@ -514,24 +544,9 @@ async function raceWithAbort<T>(
   }
 }
 
-function legacyOptions(options: DeepSeekHarnessAdapterOptions): LegacyAdapterOptions {
-  return {
-    ...(options.command ? { command: options.command } : {}),
-    ...(options.environment ? { environment: options.environment } : {}),
-    ...(options.startupTimeoutMs === undefined
-      ? {}
-      : { startupTimeoutMs: options.startupTimeoutMs }),
-    ...(options.commandTimeoutMs === undefined
-      ? {}
-      : { commandTimeoutMs: options.commandTimeoutMs }),
-    ...(options.closeTimeoutMs === undefined ? {} : { closeTimeoutMs: options.closeTimeoutMs }),
-    ...(options.toolOutputLimit === undefined ? {} : { toolOutputLimit: options.toolOutputLimit }),
-  };
-}
-
 function modernOptions(
   options: DeepSeekHarnessAdapterOptions,
-): Omit<ModernDeepSeekHarnessAdapterOptions, "command" | "commandArguments"> {
+): Omit<ModernDeepSeekHarnessAdapterOptions, "command" | "commandArguments" | "version"> {
   return {
     ...(options.environment ? { environment: options.environment } : {}),
     ...(options.startupTimeoutMs === undefined
@@ -589,5 +604,3 @@ function closedError(): HarnessError {
     retryable: false,
   };
 }
-
-export type { DeepSeekHostConnectionLike } from "./legacy/deepseek-harness-adapter.js";

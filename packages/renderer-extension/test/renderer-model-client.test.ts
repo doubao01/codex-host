@@ -1,29 +1,30 @@
 import {
+  HARNESS_INSTALLATION_START_METHOD,
+  HARNESS_LAUNCH_SETTINGS_GET_METHOD,
+  HARNESS_LAUNCH_SETTINGS_SET_METHOD,
+  HOST_EXTENSIONS_RPC,
   harnessIdSchema,
   harnessModelRefSchema,
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
-  modelProviderIdSchema,
+  type HarnessInstallationParams,
   type ThreadUsageInspection,
 } from "@codexhost/shared-contracts";
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  DEEPSEEK_MODERN_SESSION_IMPORT_METHOD,
-  DEEPSEEK_MODERN_SESSION_LIST_METHOD,
+  CODEX_ACCOUNT_CHANGED_METHOD,
+  CODEX_ACCOUNT_LIST_METHOD,
+  CODEX_ACCOUNT_REFRESH_METHOD,
+  HARNESS_ACCOUNT_INSPECT_METHOD,
+  HARNESS_ACCOUNT_SOURCES_METHOD,
   HARNESS_INSPECT_METHOD,
+  HARNESS_PLUGIN_LIST_METHOD,
   HARNESS_WEB_UI_OPEN_METHOD,
-  MODEL_PROVIDER_FETCH_MODELS_METHOD,
-  MODEL_PROVIDER_GATEWAY_STATUS_METHOD,
-  MODEL_PROVIDER_LIST_METHOD,
-  MODEL_PROVIDER_POOL_ADD_METHOD,
-  MODEL_PROVIDER_POOL_REMOVE_METHOD,
-  MODEL_PROVIDER_REMOVE_METHOD,
-  MODEL_PROVIDER_SAVE_METHOD,
-  MODEL_PROVIDER_TEST_METHOD,
   THREAD_FORK_METHOD,
+  THREAD_HANDOFF_METHOD,
   THREAD_INSPECT_METHOD,
   THREAD_MODEL_SELECT_METHOD,
   THREAD_PERMISSION_MODE_SELECT_METHOD,
@@ -32,13 +33,15 @@ import {
   THREAD_TOKEN_USAGE_UPDATED_METHOD,
   THREAD_USAGE_INSPECT_METHOD,
   THREAD_USAGE_UPDATED_METHOD,
+  TURN_COMPLETED_METHOD,
   UPDATE_CHECK_METHOD,
   UPDATE_START_METHOD,
   UPDATE_STATUS_METHOD,
-  RendererDeepSeekSessionUnavailableError,
   createRendererModelClient,
   createThreadUsageSubscriptionRelay,
 } from "../src/renderer-model-client.js";
+
+import { RendererSessionImportUnavailableError } from "../src/renderer-session-import-client.js";
 
 const piHarnessId = harnessIdSchema.parse("pi");
 const model = harnessModelRefSchema.parse({ id: "pi-model-v1.synthetic" });
@@ -74,6 +77,421 @@ const inspection = {
 };
 
 describe("Renderer fixed Model request client", () => {
+  it("lists Host extensions and reports a stale selection revision without treating it as a save", async () => {
+    const listing = {
+      revision: 7,
+      configuration: { revision: 7, enabled: ["layout"] },
+      diagnostics: [],
+      extensions: [],
+    };
+    const conflict = { state: "revision-conflict", revision: 8 };
+    const sendRequest = vi.fn().mockResolvedValueOnce(listing).mockResolvedValueOnce(conflict);
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client?.listHostExtensions || !client.enableHostExtension)
+      throw new Error("Missing extension client");
+    await expect(client.listHostExtensions()).resolves.toEqual(listing);
+    await expect(client.enableHostExtension({ id: "badge", expectedRevision: 7 })).resolves.toEqual(
+      conflict,
+    );
+    expect(sendRequest.mock.calls).toEqual([
+      [HOST_EXTENSIONS_RPC.list, { includeOperations: true }],
+      [HOST_EXTENSIONS_RPC.enable, { id: "badge", expectedRevision: 7 }],
+    ]);
+  });
+
+  it("falls back to legacy v0.34.0 params on -32602 for listHostExtensions and updateHostExtension", async () => {
+    const listing = {
+      revision: 1,
+      configuration: { revision: 1, enabled: [] },
+      diagnostics: [],
+      extensions: [],
+    };
+    const updated = {
+      id: "badge",
+      activationId: "00000000-0000-4000-8000-000000000000",
+      digest: "b".repeat(64),
+      installedAt: "2026-12-04T00:00:00.000Z",
+      replaced: true,
+      manifest: {
+        manifestVersion: 2,
+        id: "badge",
+        name: { en: "Badge", "zh-CN": "徽标" },
+        description: { en: "Badge", "zh-CN": "徽标" },
+        version: "2.0.0",
+        desktop: { apiVersion: 1, script: "desktop.js" },
+      },
+    };
+    const invalidParams = Object.assign(new Error("Invalid Host extension parameters"), {
+      code: -32602,
+    });
+    const sendRequest = vi
+      .fn()
+      .mockRejectedValueOnce(invalidParams)
+      .mockResolvedValueOnce(listing)
+      .mockRejectedValueOnce(invalidParams)
+      .mockResolvedValueOnce(updated);
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client?.listHostExtensions || !client.updateHostExtension)
+      throw new Error("Missing extension client");
+
+    await expect(client.listHostExtensions()).resolves.toEqual(listing);
+    await expect(
+      client.updateHostExtension({
+        id: "badge",
+        expectedDigest: "a".repeat(64),
+        expectedVersion: "2.0.0",
+      }),
+    ).resolves.toEqual(updated);
+    expect(sendRequest.mock.calls).toEqual([
+      [HOST_EXTENSIONS_RPC.list, { includeOperations: true }],
+      [HOST_EXTENSIONS_RPC.list, {}],
+      [
+        HOST_EXTENSIONS_RPC.update,
+        { id: "badge", expectedDigest: "a".repeat(64), expectedVersion: "2.0.0" },
+      ],
+      [HOST_EXTENSIONS_RPC.update, { id: "badge", expectedDigest: "a".repeat(64) }],
+    ]);
+  });
+
+  it("validates Host extension catalog, install, and uninstall requests and responses", async () => {
+    const id = "sidebar-thread-tree";
+    const catalog = {
+      schemaVersion: 2,
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      catalogUrl: "https://example.com/catalog.v2.json",
+      fetchedAt: "2026-01-01T00:00:00.000Z",
+      cached: false,
+      extensions: [],
+    };
+    const text = { en: "Thread tree", "zh-CN": "委派树" };
+    const installResult = {
+      id,
+      manifest: {
+        manifestVersion: 2,
+        id,
+        name: text,
+        description: text,
+        version: "0.2.0",
+        desktop: { apiVersion: 1, script: "desktop.js" },
+      },
+      activationId: "00000000-0000-4000-8000-000000000000",
+      digest: "a".repeat(64),
+      installedAt: "2026-01-01T00:00:00.000Z",
+      replaced: false,
+    };
+    const uninstallResult = { id, removed: true };
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce(catalog)
+      .mockResolvedValueOnce(installResult)
+      .mockResolvedValueOnce(uninstallResult);
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (
+      !client?.listHostExtensionCatalog ||
+      !client.installHostExtension ||
+      !client.uninstallHostExtension
+    ) {
+      throw new Error("Missing marketplace extension client methods");
+    }
+    await expect(client.listHostExtensionCatalog({ forceRefresh: true })).resolves.toEqual(catalog);
+    const install = { source: { type: "catalog" as const, id } };
+    await expect(client.installHostExtension(install)).resolves.toEqual(installResult);
+    await expect(client.uninstallHostExtension({ id })).resolves.toEqual(uninstallResult);
+    expect(sendRequest.mock.calls).toEqual([
+      [HOST_EXTENSIONS_RPC.catalog, { forceRefresh: true }],
+      [HOST_EXTENSIONS_RPC.install, install],
+      [HOST_EXTENSIONS_RPC.uninstall, { id }],
+    ]);
+  });
+
+  it.each(["check", "update", "install"] as const)(
+    "routes Harness installation %s through the fixed Host method",
+    async (action) => {
+      const params = { harnessId: piHarnessId, action };
+      const result = {
+        currentVersion: "1.0.0",
+        latestVersion: "1.1.0",
+        updateAvailable: true,
+        canUpdate: true,
+      };
+      const task = { taskId: "00000000-0000-4000-8000-000000000001", status: "succeeded", result };
+      const sendRequest = vi.fn().mockResolvedValue(task);
+      const client = createRendererModelClient([{ sendRequest }]);
+      if (!client?.installation) throw new Error("Missing installation client");
+      await expect(client.installation(params)).resolves.toEqual(result);
+      expect(sendRequest).toHaveBeenCalledExactlyOnceWith(
+        HARNESS_INSTALLATION_START_METHOD,
+        params,
+        {
+          priority: "background",
+          timeoutMs: 15_000,
+        },
+      );
+      sendRequest.mockResolvedValueOnce({ ...task, result: { ...result, currentVersion: 42 } });
+      await expect(client.installation(params)).rejects.toThrow();
+      sendRequest.mockResolvedValueOnce({
+        ...task,
+        result: { ...result, command: "private-command" },
+      });
+      await expect(client.installation(params)).rejects.toThrow();
+    },
+  );
+
+  it.each([
+    { harnessId: "pi", action: "uninstall" },
+    { harnessId: "", action: "check" },
+    { harnessId: "pi", action: "update", command: "evil" },
+  ])("rejects invalid Harness installation params before sending: %j", async (params) => {
+    const sendRequest = vi.fn();
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client?.installation) throw new Error("Missing installation client");
+    await expect(client.installation(params as HarnessInstallationParams)).rejects.toThrow();
+    expect(sendRequest).not.toHaveBeenCalled();
+  });
+
+  it("asks an outdated remote for its runtime status again after it was updated", async () => {
+    const status = {
+      runningVersion: "0.12.0",
+      installedVersion: "0.12.0",
+      restartRequired: false,
+      remote: true,
+      updateSupported: true,
+      update: { phase: "idle", targetVersion: null, error: null },
+    };
+    const sendRequest = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error("Method not found"), { code: -32601 }))
+      .mockResolvedValueOnce(status);
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client?.runtimeStatus) throw new Error("Missing runtime status client");
+    await expect(client.runtimeStatus()).rejects.toMatchObject({ code: -32601 });
+    await expect(client.runtimeStatus()).resolves.toEqual(status);
+    expect(sendRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it("validates launch setting requests and responses on the selected request client", async () => {
+    const harnessId = harnessIdSchema.parse("workbuddy");
+    const result = { path: "D:\\Apps\\WorkBuddy", restartRequired: true };
+    const sendRequest = vi.fn().mockResolvedValue(result);
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client) throw new Error("Expected a model client");
+    expect(await client.getHarnessLaunchSettings?.({ harnessId })).toEqual(result);
+    expect(sendRequest).toHaveBeenLastCalledWith(HARNESS_LAUNCH_SETTINGS_GET_METHOD, { harnessId });
+    expect(await client.setHarnessLaunchSettings?.({ harnessId, path: result.path })).toEqual(
+      result,
+    );
+    expect(sendRequest).toHaveBeenLastCalledWith(HARNESS_LAUNCH_SETTINGS_SET_METHOD, {
+      harnessId,
+      path: result.path,
+    });
+    await client.setHarnessLaunchSettings?.({ harnessId, path: null });
+    expect(sendRequest).toHaveBeenLastCalledWith(HARNESS_LAUNCH_SETTINGS_SET_METHOD, {
+      harnessId,
+      path: null,
+    });
+    await expect(
+      client.setHarnessLaunchSettings?.({ harnessId, path: "bad\npath" }),
+    ).rejects.toThrow();
+    sendRequest.mockResolvedValueOnce({ path: 42 });
+    await expect(client.getHarnessLaunchSettings?.({ harnessId })).rejects.toThrow();
+  });
+  it("reads draft quota for the selected Account without activating it", async () => {
+    const result = {
+      accountId: "account-b",
+      usage: { planFiveHourUsedPercent: 83 },
+      accountCredits: { usedPercent: 83, periodType: "five_hour" },
+      freshness: "cached" as const,
+      observedAt: "2026-09-11T00:00:00.000Z",
+    };
+    const sendRequest = vi.fn().mockResolvedValue(result);
+    const client = createRendererModelClient([{ sendRequest }]);
+    await expect(client?.inspectCodexAccountUsage?.({ accountId: "account-b" })).resolves.toEqual(
+      result,
+    );
+    expect(sendRequest).toHaveBeenCalledExactlyOnceWith("codexhost/account/usage/inspect", {
+      accountId: "account-b",
+    });
+  });
+
+  it("validates Account controls and relays device-login completion", async () => {
+    const notifications = new Map<string, (notification: unknown) => void>();
+    const remove = vi.fn();
+    const addNotificationCallback = vi.fn(
+      (method: string | readonly string[], callback: (notification: unknown) => void) => {
+        if (typeof method === "string") notifications.set(method, callback);
+        return remove;
+      },
+    );
+    const account = {
+      accountId: "work",
+      label: "Work",
+    };
+    const snapshot = {
+      version: 2 as const,
+      currentAccountId: "work",
+      phase: "ready" as const,
+      revision: 4,
+      instanceId: "host-a",
+      accounts: [account],
+    };
+    const sendRequest = vi
+      .fn<(method: string, params: unknown) => Promise<unknown>>()
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce(snapshot);
+    const client = createRendererModelClient([{ addNotificationCallback, sendRequest }]);
+    if (!client) throw new Error("Synthetic Account client was not created");
+
+    await expect(client.listCodexAccounts()).resolves.toEqual(snapshot);
+    await expect(client.refreshCodexAccounts?.()).resolves.toEqual(snapshot);
+    expect(sendRequest.mock.calls).toEqual([
+      [CODEX_ACCOUNT_LIST_METHOD, {}],
+      [CODEX_ACCOUNT_REFRESH_METHOD, {}],
+    ]);
+
+    const listener = vi.fn();
+    if (!client.subscribeCodexAccounts) throw new Error("Missing Account subscription");
+    const unsubscribe = client.subscribeCodexAccounts(listener);
+    expect(addNotificationCallback).toHaveBeenCalledWith(
+      CODEX_ACCOUNT_CHANGED_METHOD,
+      expect.any(Function),
+    );
+    notifications.get(CODEX_ACCOUNT_CHANGED_METHOD)?.({
+      method: CODEX_ACCOUNT_CHANGED_METHOD,
+      params: snapshot,
+    });
+    expect(listener).toHaveBeenCalledWith(snapshot);
+    const stateListener = vi.fn();
+    const unsubscribeState = client.subscribeCodexAccounts?.(stateListener);
+    notifications.get(CODEX_ACCOUNT_CHANGED_METHOD)?.({
+      method: CODEX_ACCOUNT_CHANGED_METHOD,
+      params: snapshot,
+    });
+    expect(stateListener).toHaveBeenCalledWith(snapshot);
+    unsubscribeState?.();
+    unsubscribe();
+    expect(remove).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads and validates progressive read-only accounts from the bound Host", async () => {
+    const account = {
+      harnessId: "sample-agent",
+      harnessName: "Sample Agent",
+      credits: { usedPercent: 0, periodType: "weekly" },
+    };
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({
+        sources: [{ harnessId: "sample-agent", harnessName: "Sample Agent" }],
+      })
+      .mockResolvedValueOnce({
+        harnessId: "sample-agent",
+        harnessName: "Sample Agent",
+        account: { credits: account.credits },
+      })
+      .mockResolvedValueOnce({ accounts: [account] });
+    const client = createRendererModelClient([{ sendRequest }]);
+    await expect(client?.listHarnessAccountSources?.()).resolves.toEqual({
+      sources: [{ harnessId: "sample-agent", harnessName: "Sample Agent" }],
+    });
+    await expect(
+      client?.inspectHarnessAccount?.({
+        harnessId: harnessIdSchema.parse("sample-agent"),
+        refresh: true,
+      }),
+    ).resolves.toEqual({
+      harnessId: "sample-agent",
+      harnessName: "Sample Agent",
+      account: { credits: account.credits },
+    });
+    await expect(client?.listHarnessAccounts?.({ refresh: true })).resolves.toEqual({
+      accounts: [account],
+    });
+    expect(sendRequest.mock.calls).toEqual([
+      [HARNESS_ACCOUNT_SOURCES_METHOD, {}],
+      [HARNESS_ACCOUNT_INSPECT_METHOD, { harnessId: "sample-agent", refresh: true }],
+      ["codexhost/harness/accounts/list", { refresh: true }],
+    ]);
+    sendRequest.mockResolvedValueOnce({
+      harnessId: "sample-agent",
+      harnessName: "Sample Agent",
+      account: { credits: account.credits, token: "private" },
+    });
+    await expect(
+      client?.inspectHarnessAccount?.({ harnessId: harnessIdSchema.parse("sample-agent") }),
+    ).rejects.toThrow();
+  });
+
+  it("reads plugin descriptors from its own target and rejects backend or executable metadata", async () => {
+    const sendLocal = vi
+      .fn()
+      .mockResolvedValue({ plugins: [{ id: "local-agent", name: "Local Agent", version: "1" }] });
+    const sendRemote = vi
+      .fn()
+      .mockResolvedValue({ plugins: [{ id: "remote-agent", name: "Remote Agent", version: "2" }] });
+    const local = createRendererModelClient([{ sendRequest: sendLocal }]);
+    const remote = createRendererModelClient([{ sendRequest: sendRemote }]);
+    expect(await local?.listHarnessPlugins?.()).toMatchObject({ plugins: [{ id: "local-agent" }] });
+    expect(await remote?.listHarnessPlugins?.()).toMatchObject({
+      plugins: [{ id: "remote-agent" }],
+    });
+    expect(sendLocal).toHaveBeenCalledExactlyOnceWith(HARNESS_PLUGIN_LIST_METHOD, {});
+    expect(sendRemote).toHaveBeenCalledExactlyOnceWith(HARNESS_PLUGIN_LIST_METHOD, {});
+    sendRemote.mockResolvedValue({
+      plugins: [{ id: "remote-agent", name: "Remote", version: "1", icon: "javascript:alert(1)" }],
+    });
+    await expect(remote?.listHarnessPlugins?.()).rejects.toThrow();
+    sendRemote.mockResolvedValue({
+      plugins: [{ id: "remote-agent", name: "Remote", version: "1", entry: "/private/plugin.js" }],
+    });
+    await expect(remote?.listHarnessPlugins?.()).rejects.toThrow();
+  });
+
+  it("opens Web through its fixed Host method and validates the result", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ url: "https://example.com/" })
+      .mockRejectedValueOnce(new Error("Host unavailable"));
+    const client = createRendererModelClient([{ addNotificationCallback: vi.fn(), sendRequest }]);
+    if (!client?.openWeb) throw new Error("Synthetic Model client cannot open Web");
+    await expect(client.openWeb()).resolves.toEqual({});
+    expect(sendRequest).toHaveBeenCalledWith("codexhost/web/open", {});
+    await expect(client.openWeb()).rejects.toThrow();
+    await expect(client.openWeb()).rejects.toThrow("Host unavailable");
+  });
+
+  it("opens the CodexHost window through its fixed Host method and validates the result", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ url: "https://example.com/" })
+      .mockRejectedValueOnce(
+        new Error("The CodexHost window can be opened on the local Host only"),
+      );
+    const client = createRendererModelClient([{ addNotificationCallback: vi.fn(), sendRequest }]);
+    if (!client?.openDesktopShell) {
+      throw new Error("Synthetic Model client cannot open the CodexHost window");
+    }
+    await expect(client.openDesktopShell()).resolves.toEqual({});
+    expect(sendRequest).toHaveBeenCalledWith("codexhost/desktop-shell/open", {});
+    await expect(client.openDesktopShell()).rejects.toThrow();
+    await expect(client.openDesktopShell()).rejects.toThrow(
+      "The CodexHost window can be opened on the local Host only",
+    );
+  });
+
+  it("opens the console through its fixed Host method and validates the address", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({ url: "http://127.0.0.1:4399/" })
+      .mockResolvedValueOnce({ url: "https://example.com/" });
+    const client = createRendererModelClient([{ addNotificationCallback: vi.fn(), sendRequest }]);
+    if (!client?.openConsole) throw new Error("Synthetic Model client cannot open the console");
+    await expect(client.openConsole()).resolves.toEqual({ url: "http://127.0.0.1:4399/" });
+    expect(sendRequest).toHaveBeenCalledWith("codexhost/console/open", {});
+    await expect(client.openConsole()).rejects.toThrow();
+  });
+
   it("calls only the fixed inspect and select methods with validated params", async () => {
     let usageNotification: ((notification: unknown) => void) | undefined;
     const removeUsageNotification = vi.fn();
@@ -149,31 +567,86 @@ describe("Renderer fixed Model request client", () => {
     const client = createRendererModelClient([{ addNotificationCallback, sendRequest }]);
     if (!client) throw new Error("Synthetic Model client was not created");
     expect(Object.keys(client).sort()).toEqual([
-      "addModelPoolEntry",
+      "acknowledgeReleaseAnnouncement",
       "checkUpdate",
+      "credentialImports",
+      "disableHostExtension",
+      "enableHostExtension",
       "executeThreadCommand",
-      "fetchModelProviderModels",
       "forkThread",
-      "importDeepSeekModernSession",
+      "getGitHubStarStatus",
+      "getHarnessDisplayCapabilities",
+      "getHarnessDisplaySettings",
+      "getHarnessLaunchSettings",
+      "getHarnessPreferences",
+      "getHostExtensionSettings",
+      "getMacOsSigningStatus",
+      "getReleaseAnnouncement",
+      "handoffThread",
+      "hasDesktopThread",
+      "importHarnessSession",
+      "inspectCodexAccountUsage",
       "inspectHarness",
+      "inspectHarnessAccount",
+      "inspectHarnessCommands",
       "inspectThread",
       "inspectThreadCommands",
       "inspectThreadUsage",
-      "listDeepSeekModernSessions",
-      "listModelProviders",
+      "installHostExtension",
+      "installation",
+      "invokeHostExtensionBackend",
+      "listCodexAccounts",
+      "listHarnessAccountSources",
+      "listHarnessAccounts",
+      "listHarnessPlugins",
+      "listHarnessSessions",
+      "listHostExtensionCatalog",
+      "listHostExtensions",
+      "listLoadedSessions",
+      "listSessionImportSources",
+      "listSkills",
       "listThreadOwnership",
+      "openConsole",
+      "openDesktopShell",
       "openHarnessWebUi",
-      "readModelGatewayStatus",
+      "openWeb",
+      "patchHarnessPreferences",
+      "readDelegationThread",
+      "readDesktopThreadRoute",
+      "readHostExtensionAsset",
+      "readHostExtensionCatalogIcon",
+      "readHostExtensionCatalogScreenshot",
       "readUpdateStatus",
-      "removeModelPoolEntry",
-      "removeModelProvider",
-      "saveModelProvider",
+      "recoverHostExtensions",
+      "refreshCodexAccounts",
+      "removeMacOsSigning",
+      "runtimeStatus",
       "selectThreadModel",
       "selectThreadPermissionMode",
       "selectThreadThinking",
+      "sendDesktopSurfaceRequest",
+      "setHarnessDisplaySettings",
+      "setHarnessLaunchSettings",
+      "setHostExtensionSettings",
+      "setIdleReleaseSettings",
+      "setupMacOsSigning",
+      "setupSsh",
+      "snapshotHostExtensions",
+      "starGitHubRepository",
+      "startRoleThread",
       "startUpdate",
+      "subscribeCodexAccounts",
+      "subscribeGroupsChanged",
+      "subscribeHarnessDisplaySettings",
+      "subscribeHarnessPreferences",
+      "subscribeHostExtensionsChanged",
+      "subscribeSkillsChanged",
       "subscribeThreadUsage",
-      "testModelProvider",
+      "uninstallHostExtension",
+      "updateHostExtension",
+      "updateRemote",
+      "usesIndependentNativeInference",
+      "watchThreadTree",
     ]);
 
     await expect(client.inspectHarness({ harnessId: piHarnessId, refresh: true })).resolves.toEqual(
@@ -266,7 +739,7 @@ describe("Renderer fixed Model request client", () => {
     const onUsage = vi.fn();
     const unsubscribe = client.subscribeThreadUsage?.(onUsage);
     expect(addNotificationCallback).toHaveBeenCalledWith(
-      [THREAD_TOKEN_USAGE_UPDATED_METHOD, THREAD_USAGE_UPDATED_METHOD],
+      [THREAD_TOKEN_USAGE_UPDATED_METHOD, THREAD_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD],
       expect.any(Function),
     );
     usageNotification?.({
@@ -295,81 +768,130 @@ describe("Renderer fixed Model request client", () => {
     expect(sendRequest).toHaveBeenNthCalledWith(12, UPDATE_STATUS_METHOD, {});
   });
 
-  it("uses only the fixed DSH Modern Session import methods and strict shapes", async () => {
+  it("uses fixed generic Session import methods and never accepts a browser-supplied locator", async () => {
     const sendRequest = vi
-      .fn<(method: string, params: unknown) => Promise<unknown>>()
+      .fn()
+      .mockResolvedValueOnce({ harnesses: [{ harnessId: "pi", name: "Pi" }] })
       .mockResolvedValueOnce({
+        total: 1,
         candidates: [
           {
             nativeSessionId: "native-1",
-            title: "Existing session",
+            title: null,
             updatedAt: 1_000,
             cwd: "C:\\work",
-            running: false,
+            running: null,
           },
         ],
       })
       .mockResolvedValueOnce({ threadId: "thread-1" });
     const client = createRendererModelClient([{ sendRequest }]);
-    if (!client?.listDeepSeekModernSessions || !client.importDeepSeekModernSession) {
-      throw new Error("DSH Modern Session client was not created");
+    if (
+      !client?.listSessionImportSources ||
+      !client.listHarnessSessions ||
+      !client.importHarnessSession
+    )
+      throw new Error("Session import client missing");
+    expect(await client.listSessionImportSources()).toEqual({
+      harnesses: [{ harnessId: "pi", name: "Pi" }],
+    });
+    expect(await client.listHarnessSessions({ harnessId: piHarnessId })).toMatchObject({
+      candidates: [{ nativeSessionId: "native-1", running: null }],
+    });
+    expect(
+      await client.importHarnessSession({ harnessId: piHarnessId, nativeSessionId: "native-1" }),
+    ).toEqual({ threadId: "thread-1" });
+    expect(sendRequest.mock.calls).toEqual([
+      ["codexhost/harness/session-import/sources", {}],
+      ["codexhost/harness/session-import/list", { harnessId: "pi" }],
+      ["codexhost/harness/session-import/import", { harnessId: "pi", nativeSessionId: "native-1" }],
+    ]);
+    for (const extra of [{ cwd: "C:\\injected" }, { locator: { sessionFile: "/injected" } }]) {
+      await expect(
+        client.importHarnessSession({
+          harnessId: piHarnessId,
+          nativeSessionId: "native-2",
+          ...extra,
+        }),
+      ).rejects.toThrow();
     }
-
-    await expect(client.listDeepSeekModernSessions({})).resolves.toMatchObject({
-      candidates: [{ nativeSessionId: "native-1" }],
-    });
-    await expect(
-      client.importDeepSeekModernSession({ nativeSessionId: "native-1" }),
-    ).resolves.toEqual({ threadId: "thread-1" });
-    expect(sendRequest).toHaveBeenNthCalledWith(1, DEEPSEEK_MODERN_SESSION_LIST_METHOD, {});
-    expect(sendRequest).toHaveBeenNthCalledWith(2, DEEPSEEK_MODERN_SESSION_IMPORT_METHOD, {
-      nativeSessionId: "native-1",
-    });
-
-    await expect(
-      client.importDeepSeekModernSession({
-        nativeSessionId: "native-2",
-        cwd: "C:\\injected",
-      } as never),
-    ).rejects.toThrow();
-    expect(sendRequest).toHaveBeenCalledTimes(2);
+    expect(sendRequest).toHaveBeenCalledTimes(3);
   });
 
-  it("coalesces an in-flight DSH Modern import across page mounts", async () => {
+  it("coalesces per Harness and native ID across remounts without colliding with other Harnesses", async () => {
     const response = Promise.withResolvers<unknown>();
     const sendRequest = vi.fn(() => response.promise);
     const client = createRendererModelClient([{ sendRequest }]);
-    if (!client?.importDeepSeekModernSession) {
-      throw new Error("DSH Modern Session client was not created");
-    }
-
-    const first = client.importDeepSeekModernSession({ nativeSessionId: "native-1" });
-    const remounted = client.importDeepSeekModernSession({ nativeSessionId: "native-1" });
-
-    expect(sendRequest).toHaveBeenCalledOnce();
+    if (!client?.importHarnessSession) throw new Error("Session import client missing");
+    const first = client.importHarnessSession({
+      harnessId: piHarnessId,
+      nativeSessionId: "native-1",
+    });
+    const remounted = client.importHarnessSession({
+      harnessId: piHarnessId,
+      nativeSessionId: "native-1",
+    });
+    const other = client.importHarnessSession({
+      harnessId: harnessIdSchema.parse("deepseek-harness"),
+      nativeSessionId: "native-1",
+    });
+    expect(sendRequest).toHaveBeenCalledTimes(2);
     response.resolve({ threadId: "thread-1" });
-    await expect(first).resolves.toEqual({ threadId: "thread-1" });
-    await expect(remounted).resolves.toEqual({ threadId: "thread-1" });
+    await expect(Promise.all([first, remounted, other])).resolves.toEqual(
+      Array(3).fill({ threadId: "thread-1" }),
+    );
   });
 
-  it("normalizes only stable unavailable DSH Modern response codes", async () => {
-    const unavailable = Object.assign(new Error("private unavailable detail"), { code: -32076 });
-    const unsupported = Object.assign(new Error("private unsupported detail"), { code: -32077 });
-    const sendRequest = vi
-      .fn()
-      .mockRejectedValueOnce(unavailable)
-      .mockRejectedValueOnce(unsupported);
+  it.each([-32601, -32076])("normalizes unavailable code %s, including old Hosts", async (code) => {
+    const sendRequest = vi.fn(async () => {
+      throw Object.assign(new Error("private detail"), { code });
+    });
     const client = createRendererModelClient([{ sendRequest }]);
-    if (!client?.listDeepSeekModernSessions || !client.importDeepSeekModernSession) {
-      throw new Error("DSH Modern Session client was not created");
-    }
-
-    await expect(client.listDeepSeekModernSessions({})).rejects.toBeInstanceOf(
-      RendererDeepSeekSessionUnavailableError,
+    if (
+      !client?.listSessionImportSources ||
+      !client.listHarnessSessions ||
+      !client.importHarnessSession
+    )
+      throw new Error("Session import client missing");
+    await expect(client.listSessionImportSources()).rejects.toBeInstanceOf(
+      RendererSessionImportUnavailableError,
+    );
+    await expect(client.listHarnessSessions({ harnessId: piHarnessId })).rejects.toBeInstanceOf(
+      RendererSessionImportUnavailableError,
     );
     await expect(
-      client.importDeepSeekModernSession({ nativeSessionId: "native-1" }),
-    ).rejects.toBeInstanceOf(RendererDeepSeekSessionUnavailableError);
+      client.importHarnessSession({ harnessId: piHarnessId, nativeSessionId: "native-1" }),
+    ).rejects.toBeInstanceOf(RendererSessionImportUnavailableError);
+  });
+
+  it("keeps storage failures distinct from unsupported import and validates paging/search requests", async () => {
+    const failure = Object.assign(new Error("private storage detail"), { code: -32077 });
+    const sendRequest = vi.fn(async () => {
+      throw failure;
+    });
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client?.listHarnessSessions) throw new Error("Import client missing");
+    await expect(
+      client.listHarnessSessions({
+        harnessId: piHarnessId,
+        query: "needle",
+        offset: 40,
+        limit: 20,
+      }),
+    ).rejects.toBe(failure);
+    expect(sendRequest).toHaveBeenCalledWith("codexhost/harness/session-import/list", {
+      harnessId: "pi",
+      query: "needle",
+      offset: 40,
+      limit: 20,
+    });
+    await expect(
+      client.listHarnessSessions({ harnessId: piHarnessId, offset: -1 }),
+    ).rejects.toThrow();
+    await expect(
+      client.listHarnessSessions({ harnessId: piHarnessId, limit: 0 }),
+    ).rejects.toThrow();
+    expect(sendRequest).toHaveBeenCalledOnce();
   });
 
   it("opens Harness Web through the pathless Host action", async () => {
@@ -384,6 +906,40 @@ describe("Renderer fixed Model request client", () => {
       client.openHarnessWebUi({ harnessId, url: "http://127.0.0.1/?token=secret" } as never),
     ).rejects.toThrow();
     expect(sendRequest).toHaveBeenCalledOnce();
+  });
+
+  it("re-reads account quota when a Turn completes without a dispatched Usage notification", async () => {
+    // Codex Desktop drops `codexhost/thread/usage/updated` before renderer
+    // callbacks, and `thread/tokenUsage/updated` needs Context usage, so a
+    // completed reply must still refresh the quota pill on its own.
+    let notify: ((notification: unknown) => void) | undefined;
+    const addNotificationCallback = vi.fn(
+      (_method: string | readonly string[], callback: (notification: unknown) => void) => {
+        notify = callback;
+        return () => undefined;
+      },
+    );
+    const accountCredits = { usedPercent: 81, periodType: "five_hour" as const };
+    const sendRequest = vi.fn().mockResolvedValue({
+      threadId: "thread-1",
+      usage: null,
+      accountCredits,
+    });
+    const client = createRendererModelClient([{ addNotificationCallback, sendRequest }]);
+    const onUsage = vi.fn();
+    const unsubscribe = client?.subscribeThreadUsage?.(onUsage);
+
+    notify?.({ method: TURN_COMPLETED_METHOD, params: { threadId: "", turn: {} } });
+    notify?.({
+      method: TURN_COMPLETED_METHOD,
+      params: { threadId: "thread-1", turn: { id: "turn-1" } },
+    });
+
+    await vi.waitFor(() => expect(onUsage).toHaveBeenCalledOnce());
+    expect(sendRequest).toHaveBeenCalledOnce();
+    expect(sendRequest).toHaveBeenCalledWith(THREAD_USAGE_INSPECT_METHOD, { threadId: "thread-1" });
+    expect(onUsage).toHaveBeenCalledWith({ threadId: "thread-1", usage: null, accountCredits });
+    unsubscribe?.();
   });
 
   it("defers Usage notification registration until a request manager is available", () => {
@@ -411,6 +967,60 @@ describe("Renderer fixed Model request client", () => {
     unsubscribe();
     expect(removeNotification).toHaveBeenCalledOnce();
     relay.dispose();
+  });
+
+  it("rebinds Usage to the current connection and ignores retired callbacks", () => {
+    const relay = createThreadUsageSubscriptionRelay();
+    const listener = vi.fn();
+    const unsubscribe = relay.subscribe(listener);
+    const connection = () => {
+      let notify: ((update: ThreadUsageInspection) => void) | undefined;
+      const remove = vi.fn();
+      return {
+        remove,
+        subscribeThreadUsage: vi.fn((callback: (update: ThreadUsageInspection) => void) => {
+          notify = callback;
+          return remove;
+        }),
+        push(usedPercent: number) {
+          notify?.({
+            threadId: hostThreadIdSchema.parse("thread-1"),
+            usage: null,
+            accountCredits: { usedPercent, periodType: "five_hour" },
+          });
+        },
+      };
+    };
+    const previous = connection();
+    const current = connection();
+    relay.connect(previous);
+    previous.push(16);
+    relay.connect(current);
+    relay.connect(current);
+    current.push(20);
+    expect(listener).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        accountCredits: { usedPercent: 20, periodType: "five_hour" },
+      }),
+    );
+    expect(previous.remove).toHaveBeenCalledOnce();
+    expect(current.subscribeThreadUsage).toHaveBeenCalledOnce();
+    previous.push(17);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    relay.connect(null);
+    current.push(21);
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(current.remove).toHaveBeenCalledOnce();
+    relay.connect(current);
+    current.push(22);
+    expect(listener).toHaveBeenCalledTimes(3);
+    expect(current.subscribeThreadUsage).toHaveBeenCalledTimes(2);
+    unsubscribe();
+    current.push(23);
+    expect(listener).toHaveBeenCalledTimes(3);
+    relay.dispose();
+    expect(current.remove).toHaveBeenCalledTimes(2);
   });
 
   it("fails closed when request manager ownership is absent or ambiguous", () => {
@@ -462,7 +1072,14 @@ describe("Renderer fixed Model request client", () => {
     ).rejects.toThrow("does not match");
   });
 
-  it("rejects update results that expose privileged artifact data", async () => {
+  it("accepts a null update check when the Host has no update capability", async () => {
+    const client = createRendererModelClient([{ sendRequest: vi.fn(async () => null) }]);
+    if (!client) throw new Error("Synthetic update client was not created");
+
+    await expect(client.checkUpdate()).resolves.toBeNull();
+  });
+
+  it("strips undeclared privileged artifact fields from update results", async () => {
     const sendRequest = vi.fn(async () => ({
       currentVersion: "1.2.2",
       installation: "npm",
@@ -478,7 +1095,9 @@ describe("Renderer fixed Model request client", () => {
     const client = createRendererModelClient([{ sendRequest }]);
     if (!client) throw new Error("Synthetic update client was not created");
 
-    await expect(client.checkUpdate()).rejects.toThrow();
+    const result = await client.checkUpdate();
+    expect(result).not.toBeNull();
+    expect(result).not.toHaveProperty("artifactUrl");
   });
 
   it("rejects a response that leaks undeclared native Model fields", async () => {
@@ -501,131 +1120,190 @@ describe("Renderer fixed Model request client", () => {
     await expect(client.inspectHarness({ harnessId: piHarnessId })).rejects.toThrow();
   });
 
-  it("routes Model provider, pool, and gateway methods with validated params", async () => {
-    const providerId = modelProviderIdSchema.parse("my-gateway");
+  it("retries an availability inspection without `purpose` on a Host that rejects it", async () => {
     const sendRequest = vi
-      .fn<(method: string, params: unknown) => Promise<unknown>>()
-      .mockResolvedValueOnce({
-        providers: [
-          {
-            id: providerId,
-            name: "My Gateway",
-            wireFormat: "openai-chat",
-            baseUrl: "https://api.example.com/v1",
-            hasApiKey: true,
-          },
-        ],
-        pool: [{ modelId: "gpt-5", providerId, wireFormat: "openai-chat" }],
-        gatewayEndpoint: "http://127.0.0.1:54321",
-      })
-      .mockResolvedValueOnce({
-        providers: [
-          {
-            id: providerId,
-            name: "My Gateway",
-            wireFormat: "openai-chat",
-            baseUrl: "https://api.example.com/v1",
-            hasApiKey: true,
-          },
-        ],
-        pool: [],
-        gatewayEndpoint: "http://127.0.0.1:54321",
-      })
-      .mockResolvedValueOnce({
-        providers: [],
-        pool: [],
-        gatewayEndpoint: "http://127.0.0.1:54321",
-      })
-      .mockResolvedValueOnce({
-        providers: [],
-        pool: [{ modelId: "gpt-5", providerId, wireFormat: "openai-chat" }],
-        gatewayEndpoint: "http://127.0.0.1:54321",
-      })
-      .mockResolvedValueOnce({
-        providers: [],
-        pool: [],
-        gatewayEndpoint: "http://127.0.0.1:54321",
-      })
-      .mockResolvedValueOnce({
-        models: [{ id: "gpt-5", label: "GPT-5" }],
-      })
-      .mockResolvedValueOnce({ ok: true, latencyMs: 120 })
-      .mockResolvedValueOnce({
-        endpoint: "http://127.0.0.1:54321",
-        tokenIssuedAt: 42,
-        defaultRoutes: [{ wireFormat: "openai-chat", providerId }],
-      });
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Invalid Harness inspection params"), { code: -32602 }),
+      )
+      .mockResolvedValueOnce(inspection);
     const client = createRendererModelClient([{ sendRequest }]);
     if (!client) throw new Error("Synthetic Model client was not created");
 
-    const list = await client.listModelProviders();
-    expect(list.gatewayEndpoint).toBe("http://127.0.0.1:54321");
-    expect(list.providers[0]?.id).toBe(providerId);
-    expect(list.providers[0]?.wireFormat).toBe("openai-chat");
-    expect(list.providers[0]?.hasApiKey).toBe(true);
-    expect(list.providers[0]?.apiKey).toBeUndefined();
-    expect(sendRequest).toHaveBeenNthCalledWith(1, MODEL_PROVIDER_LIST_METHOD, {});
+    await expect(
+      client.inspectHarness({ harnessId: piHarnessId, purpose: "availability" }),
+    ).resolves.toEqual(inspection);
+    expect(sendRequest.mock.calls.map(([, params]) => params)).toEqual([
+      { harnessId: piHarnessId, purpose: "availability" },
+      { harnessId: piHarnessId },
+    ]);
+  });
+
+  it("does not retry a full inspection rejected for its params", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error("Invalid params"), { code: -32602 }));
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client) throw new Error("Synthetic Model client was not created");
+
+    await expect(client.inspectHarness({ harnessId: piHarnessId })).rejects.toThrow(
+      "Invalid params",
+    );
+    expect(sendRequest).toHaveBeenCalledOnce();
+  });
+
+  it("validates and sends Thread handoff requests through THREAD_HANDOFF_METHOD", async () => {
+    const handoff = {
+      sourceThreadId: hostThreadIdSchema.parse("thread-src"),
+      sourceHarnessId: harnessIdSchema.parse("codex"),
+      targetHarnessId: piHarnessId,
+      totalTurns: 3,
+      boundaryTurnNumber: 3,
+      includedTurnNumbers: [1, 2, 3],
+      omittedTurns: 0,
+      preview: "Turn 1..3 summary",
+      createdAtMs: 1_764_000_000_000,
+    };
+    const response = {
+      threadId: hostThreadIdSchema.parse("thread-dst"),
+      handoff,
+    };
+    const sendRequest = vi.fn().mockResolvedValueOnce(response);
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client) throw new Error("Synthetic Model client was not created");
+
+    const params = {
+      sourceThreadId: hostThreadIdSchema.parse("thread-src"),
+      targetHarnessId: piHarnessId,
+      targetModel: "pi-model-v1.synthetic",
+    };
+    await expect(client.handoffThread(params)).resolves.toEqual(response);
+    expect(sendRequest).toHaveBeenCalledExactlyOnceWith(THREAD_HANDOFF_METHOD, params);
 
     await expect(
-      client.saveModelProvider({
-        id: providerId,
-        name: "My Gateway",
-        wireFormat: "openai-chat",
-        baseUrl: "https://api.example.com/v1",
-        apiKey: "sk-test",
+      client.handoffThread({
+        sourceThreadId: "" as unknown as ReturnType<typeof hostThreadIdSchema.parse>,
+        targetHarnessId: piHarnessId,
       }),
-    ).resolves.toMatchObject({ pool: [] });
-    expect(sendRequest).toHaveBeenNthCalledWith(2, MODEL_PROVIDER_SAVE_METHOD, {
-      id: providerId,
-      name: "My Gateway",
-      wireFormat: "openai-chat",
-      baseUrl: "https://api.example.com/v1",
-      apiKey: "sk-test",
-    });
+    ).rejects.toThrow();
+    expect(sendRequest).toHaveBeenCalledOnce();
+  });
 
-    await expect(client.removeModelProvider(providerId)).resolves.toMatchObject({
-      providers: [],
-    });
-    expect(sendRequest).toHaveBeenNthCalledWith(3, MODEL_PROVIDER_REMOVE_METHOD, {
-      id: providerId,
-    });
+  it("validates and sends Host extension asset, settings, and backend invoke RPCs", async () => {
+    const asset = { mimeType: "image/png", base64: "AAAA", digest: "a".repeat(64) };
+    const settings = { settingsRevision: 2, values: { opacity: 0.85, theme: "aurora" } };
+    const values = { opacity: 0.6, darkBlur: true };
+    const saved = { settingsRevision: 3, values };
+    const result = { result: { ok: true } };
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce(asset)
+      .mockResolvedValueOnce(settings)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce(result);
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client) throw new Error("Synthetic Host extension client was not created");
 
+    const id = "aurora-theme";
+    const path = "assets/wallpaper.png";
+    const write = { id, expectedSettingsRevision: settings.settingsRevision, values };
+    const invoke = { id, method: "stats.summary", params: { range: "7d" } };
+    await expect(client.readHostExtensionAsset?.({ id, path })).resolves.toEqual(asset);
+    await expect(client.readHostExtensionAsset?.({ id, path: "../secret.png" })).rejects.toThrow();
+    await expect(client.getHostExtensionSettings?.({ id })).resolves.toEqual(settings);
+    await expect(client.setHostExtensionSettings?.(write)).resolves.toEqual(saved);
+    await expect(client.invokeHostExtensionBackend?.(invoke)).resolves.toEqual(result);
+    await expect(client.invokeHostExtensionBackend?.({ id, method: "   " })).rejects.toThrow();
+
+    expect(sendRequest.mock.calls).toEqual([
+      [HOST_EXTENSIONS_RPC.asset, { id, path }],
+      [HOST_EXTENSIONS_RPC.settingsGet, { id }],
+      [HOST_EXTENSIONS_RPC.settingsSet, write],
+      [HOST_EXTENSIONS_RPC.backendInvoke, invoke],
+    ]);
+  });
+
+  it("enforces the Desktop surface method allowlist, starts Role threads, and forwards groups changed events", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({ rooms: [] })
+      .mockResolvedValueOnce({ thread: { id: "thread-role-1" } });
+    let capturedHandler: ((notification: unknown) => void) | undefined;
+    const addNotificationCallback = vi.fn(
+      (_method: string, handler: (notification: unknown) => void) => {
+        capturedHandler = handler;
+        return () => {
+          capturedHandler = undefined;
+        };
+      },
+    );
+    const client = createRendererModelClient([{ sendRequest, addNotificationCallback }]);
+    if (!client) throw new Error("Synthetic Desktop surface client was not created");
+
+    await expect(client.sendDesktopSurfaceRequest?.("codexhost/groups/list", {})).resolves.toEqual({
+      rooms: [],
+    });
+    await expect(client.sendDesktopSurfaceRequest?.("arbitrary/evil/method", {})).rejects.toThrow(
+      /Unsupported Desktop surface method/u,
+    );
     await expect(
-      client.addModelPoolEntry({ modelId: "gpt-5", label: "GPT-5", providerId }),
-    ).resolves.toMatchObject({ pool: [{ modelId: "gpt-5" }] });
-    expect(sendRequest).toHaveBeenNthCalledWith(4, MODEL_PROVIDER_POOL_ADD_METHOD, {
-      modelId: "gpt-5",
-      label: "GPT-5",
-      providerId,
-    });
+      client.startRoleThread?.({ roleSlug: "reviewer", cwd: "/repo/a" }),
+    ).resolves.toEqual({ threadId: "thread-role-1" });
+    await expect(client.startRoleThread?.({ roleSlug: "INVALID SLUG" })).rejects.toThrow();
+    expect(sendRequest.mock.calls).toEqual([
+      ["codexhost/groups/list", {}],
+      ["thread/start", { roleSlug: "reviewer", cwd: "/repo/a" }],
+    ]);
 
-    await expect(
-      client.removeModelPoolEntry({ modelId: "gpt-5", providerId }),
-    ).resolves.toMatchObject({ pool: [] });
-    expect(sendRequest).toHaveBeenNthCalledWith(5, MODEL_PROVIDER_POOL_REMOVE_METHOD, {
-      modelId: "gpt-5",
-      providerId,
-    });
+    const received: { roomId?: string }[] = [];
+    const unsubscribe = client.subscribeGroupsChanged?.((event) => received.push(event));
+    capturedHandler?.({ method: "codexhost/groups/changed", params: { roomId: "room-7" } });
+    capturedHandler?.({ method: "codexhost/groups/changed", params: {} });
+    expect(received).toEqual([{ roomId: "room-7" }, {}]);
+    unsubscribe?.();
+  });
 
-    await expect(client.fetchModelProviderModels(providerId)).resolves.toEqual({
-      models: [{ id: "gpt-5", label: "GPT-5" }],
-    });
-    expect(sendRequest).toHaveBeenNthCalledWith(6, MODEL_PROVIDER_FETCH_MODELS_METHOD, {
-      id: providerId,
-    });
+  it("reads Desktop thread route presence and attached Side Chat source without conflating plain forks", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({ thread: { id: "plain-thread", cwd: "/repo" } })
+      .mockResolvedValueOnce({
+        thread: { id: "ext-side-chat", attachedToThreadId: "ext-main", forkedFromId: "ext-main" },
+      })
+      .mockResolvedValueOnce({
+        thread: {
+          id: "codex-side-chat",
+          attachedToThreadId: "codex-main",
+          forkedFromId: "codex-main",
+        },
+      })
+      .mockResolvedValueOnce({
+        thread: { id: "normal-fork", forkedFromId: "codex-main" },
+      })
+      .mockResolvedValueOnce({ thread: null });
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client) throw new Error("Synthetic route client was not created");
 
-    await expect(client.testModelProvider(providerId)).resolves.toEqual({
-      ok: true,
-      latencyMs: 120,
+    await expect(client.readDesktopThreadRoute?.("plain-thread")).resolves.toEqual({
+      exists: true,
     });
-    expect(sendRequest).toHaveBeenNthCalledWith(7, MODEL_PROVIDER_TEST_METHOD, {
-      id: providerId,
+    await expect(client.readDesktopThreadRoute?.("ext-side-chat")).resolves.toEqual({
+      exists: true,
+      attachedToThreadId: "ext-main",
     });
-
-    await expect(client.readModelGatewayStatus()).resolves.toMatchObject({
-      tokenIssuedAt: 42,
-      defaultRoutes: [{ wireFormat: "openai-chat", providerId }],
+    await expect(client.readDesktopThreadRoute?.("codex-side-chat")).resolves.toEqual({
+      exists: true,
+      attachedToThreadId: "codex-main",
     });
-    expect(sendRequest).toHaveBeenNthCalledWith(8, MODEL_PROVIDER_GATEWAY_STATUS_METHOD, {});
+    await expect(client.readDesktopThreadRoute?.("normal-fork")).resolves.toEqual({
+      exists: true,
+    });
+    await expect(client.readDesktopThreadRoute?.("missing-thread")).resolves.toEqual({
+      exists: false,
+    });
+    expect(sendRequest).toHaveBeenCalledWith("thread/read", {
+      threadId: "ext-side-chat",
+      includeTurns: false,
+    });
   });
 });

@@ -1,3 +1,4 @@
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type {
@@ -16,6 +17,7 @@ import type {
   HostUsage,
   TurnOutcome,
 } from "@codexhost/harness-adapter";
+import { rewriteLocalMediaMarkdown } from "@codexhost/harness-adapter/local-media-markdown";
 import {
   harnessIdSchema,
   hostItemIdSchema,
@@ -31,9 +33,12 @@ import {
   type NativeTurnRef,
 } from "@codexhost/shared-contracts";
 
-import { encodeDeepSeekHarnessModelRef, parseDeepSeekThinkingOptionId } from "../model-catalog.js";
 import {
-  deepSeekUsageKey,
+  encodeDeepSeekHarnessModelRef,
+  parseDeepSeekThinkingOptionId,
+  type DeepSeekModelIndex,
+} from "../model-catalog.js";
+import {
   isRecord,
   mergeDeepSeekUsage,
   nonBlankString,
@@ -45,6 +50,29 @@ import {
   structuredDiffs,
 } from "../projection.js";
 import type { ModernJournalEvent } from "./journal.js";
+import { modernCompactionOutcome } from "./compaction.js";
+import { DEEPSEEK_V4_PROFILE, type DeepSeekModernProfile } from "../profiles/profile.js";
+import {
+  boundedInteger,
+  enumValue,
+  exactKeys,
+  fail,
+  nonNegativeFiniteNumber,
+  nonNegativeInteger,
+  nonNegativeSafeInteger,
+  positiveInteger,
+  requiredOptionalKeys,
+  requiredString,
+  validateLlmFailure,
+} from "../profiles/validation.js";
+export { ModernHistoryError, type ModernHistoryErrorCode } from "../profiles/validation.js";
+import {
+  isPtcProgramTool,
+  ptcDispatchItem,
+  ptcDispatchKey,
+  ptcDispatchOutcome,
+  ptcDispatchOutput,
+} from "./ptc-dispatch.js";
 import { redactModernCredential } from "./wire.js";
 
 export const MODERN_HISTORY_MAX_EVENTS = 1_000_000;
@@ -58,7 +86,7 @@ const KNOWN_EVENT_TYPES = new Set([
   "approval/asked",
   "approval/decided",
   "approval/policy",
-  "assistant/chunk",
+  "assistant/attempt",
   "assistant/message",
   "command/done",
   "command/run",
@@ -66,10 +94,17 @@ const KNOWN_EVENT_TYPES = new Set([
   "compaction/prune",
   "compaction/start",
   "compaction/summary",
+  "deliverables/presented",
+  "developer/message",
   "feedback/record",
+  "feedback/message-put",
+  "feedback/message-delete",
   "goal/change",
   "hook/invoked",
   "hook/result",
+  "image/offload",
+  "job/registered",
+  "job/settled",
   "llm/retry",
   "llm/retry-started",
   "model/selection",
@@ -86,10 +121,13 @@ const KNOWN_EVENT_TYPES = new Set([
   "step/end",
   "step/start",
   "subagent/descriptor",
+  "subagent/catalog",
   "subagent/model-selection-policy",
+  "system/message",
   "team/member",
   "team/message/delivered",
   "team/message/queued",
+  "team/mode",
   "team/task",
   "todo/write",
   "tool-workflow/agent-end",
@@ -97,28 +135,24 @@ const KNOWN_EVENT_TYPES = new Set([
   "tool-workflow/run-end",
   "tool-workflow/run-start",
   "tool/call",
-  "tool/code-dispatch",
-  "tool/code-dispatch-start",
+  "tool/ptc-dispatch",
+  "tool/ptc-dispatch-start",
   "tool/result",
   "turn/end",
   "turn/start",
   "user/message",
   "web/deepseek-search-llm-request",
+  "working-directory/change",
+  "workspace/changes",
 ]);
 
-const SURFACE_EVENT_TYPES = new Set(["user/message", "assistant/message", "tool/result"]);
-
-export type ModernHistoryErrorCode = "limitExceeded" | "protocolError";
-
-export class ModernHistoryError extends Error {
-  constructor(
-    readonly code: ModernHistoryErrorCode,
-    message: string,
-  ) {
-    super(redactModernCredential(message));
-    this.name = "ModernHistoryError";
-  }
-}
+const SURFACE_EVENT_TYPES = new Set([
+  "system/message",
+  "developer/message",
+  "user/message",
+  "assistant/message",
+  "tool/result",
+]);
 
 interface ValidatorTrace {
   count: number;
@@ -127,14 +161,17 @@ interface ValidatorTrace {
   nextTurn: number;
   nextStep: number;
   surface: ModernJournalEvent[];
-  pendingCalls: Set<string>;
   commandStates: Map<string, "running" | "done">;
   commandEventSeqs: Set<number>;
+  requestHeaders: Map<number, Record<string, unknown>>;
+  offloadedImages: Set<string>;
+  toolCalls: Map<string, { name: string; arguments: string; started: boolean }>;
 }
 
 /** Incremental validator shared by the initial history projector and live Session pump. */
 export class ModernEventValidator {
   readonly #maxEvents: number;
+  readonly #profile: DeepSeekModernProfile;
   readonly #trace: ValidatorTrace = {
     count: 0,
     openTurn: null,
@@ -142,13 +179,19 @@ export class ModernEventValidator {
     nextTurn: 1,
     nextStep: 1,
     surface: [],
-    pendingCalls: new Set(),
     commandStates: new Map(),
     commandEventSeqs: new Set(),
+    requestHeaders: new Map(),
+    offloadedImages: new Set(),
+    toolCalls: new Map(),
   };
 
-  constructor(maxEvents = MODERN_HISTORY_MAX_EVENTS) {
+  constructor(
+    maxEvents = MODERN_HISTORY_MAX_EVENTS,
+    profile: DeepSeekModernProfile = DEEPSEEK_V4_PROFILE,
+  ) {
     this.#maxEvents = boundedInteger(maxEvents, "maxEvents", 1);
+    this.#profile = profile;
   }
 
   accept(event: ModernJournalEvent): void {
@@ -157,6 +200,7 @@ export class ModernEventValidator {
     if (event.seq !== trace.count) fail("Modern history is not a contiguous zero-based prefix");
     trace.count += 1;
 
+    if (!KNOWN_EVENT_TYPES.has(event.type) && event.ignorable === true) return;
     if (!SURFACE_EVENT_TYPES.has(event.type)) {
       if (event.surfaceOp !== undefined || event.sourceEventSeqs !== undefined) {
         fail("Modern history has surface metadata on a log-only event");
@@ -165,10 +209,10 @@ export class ModernEventValidator {
       fail("Modern history surface event omitted surfaceOp");
     }
     if (!KNOWN_EVENT_TYPES.has(event.type)) {
-      if (event.ignorable === true) return;
       fail("Modern history contains an unknown required event");
     }
     if (!isRecord(event.data)) fail("Modern history contains malformed known event data");
+    this.#profile.validateEvent(event);
     acceptSurfaceEvent(trace, event);
 
     const data = event.data;
@@ -190,6 +234,9 @@ export class ModernEventValidator {
         if (trace.openTurn !== turn || trace.openStep !== null) {
           fail("Modern history has an invalid turn/end boundary");
         }
+        if (trace.toolCalls.size > 0) {
+          fail("Modern history turn/end leaves unresolved tool calls");
+        }
         trace.openTurn = null;
         trace.nextTurn += 1;
         return;
@@ -206,47 +253,65 @@ export class ModernEventValidator {
       case "step/end": {
         exactKeys(data, ["turn", "step"]);
         requireOpenStep(trace, data, "step/end");
+        if (trace.toolCalls.size > 0) {
+          fail("Modern history step/end leaves unresolved tool calls");
+        }
         trace.openStep = null;
         trace.nextStep += 1;
-        trace.pendingCalls.clear();
         return;
       }
       case "user/message":
-        validateUserMessage(data);
+        validateUserMessage(data, this.#profile);
         return;
-      case "assistant/chunk":
-        exactKeys(data, ["turn", "step", "chunk"]);
-        requireOpenStep(trace, data, "assistant/chunk");
-        validateChunk(data.chunk);
+      case "developer/message":
+        requireOpenStep(trace, data, "developer/message");
+        validateDeveloperHeader(event, trace);
         return;
-      case "assistant/message":
-        requiredOptionalKeys(data, ["turn", "step", "message"], ["usage", "interrupted"]);
+      case "system/message":
+        requireOpenStep(trace, data, "system/message");
+        return;
+      case "assistant/message": {
         requireOpenStep(trace, data, "assistant/message");
-        validateAssistantMessage(data.message);
+        validateAssistantMessage(data.message, this.#profile);
+        registerToolCalls(data.message, trace);
         if (data.interrupted !== undefined && data.interrupted !== true) {
           fail("Modern history assistant/message has invalid interrupted marker");
         }
+        return;
+      }
+      case "assistant/attempt":
+        exactKeys(data, ["turn", "step", "stream"]);
+        requireOpenStep(trace, data, "assistant/attempt");
         return;
       case "tool/call": {
         exactKeys(data, ["turn", "step", "callId", "name", "arguments"]);
         requireOpenStep(trace, data, "tool/call");
         const callId = requiredString(data.callId, "tool/call callId");
-        requiredString(data.name, "tool/call name");
-        if (typeof data.arguments !== "string" || trace.pendingCalls.has(callId)) {
+        const name = requiredString(data.name, "tool/call name");
+        if (typeof data.arguments !== "string") {
           fail("Modern history contains an invalid tool/call");
         }
-        trace.pendingCalls.add(callId);
+        const tool = trace.toolCalls.get(callId);
+        if (!tool || tool.started || tool.name !== name || tool.arguments !== data.arguments) {
+          fail("Modern history tool/call does not match its advertised tool call");
+        }
+        tool.started = true;
         return;
       }
       case "tool/result": {
         requiredOptionalKeys(data, ["turn", "step", "message"], ["error", "meta"]);
-        const callId = validateToolResultMessage(data.message);
+        const callId = validateToolResultMessage(data.message, this.#profile);
         if (data.error !== undefined) validateToolError(data.error);
         if (event.surfaceOp === "append") {
           requireOpenStep(trace, data, "tool/result");
-          if (!trace.pendingCalls.delete(callId)) {
+          const tool = trace.toolCalls.get(callId);
+          if (
+            !tool ||
+            (!tool.started && !isNotStartedToolResult(data, event.sourceEventSeqs, event.seq))
+          ) {
             fail("Modern history contains an unmatched tool/result");
           }
+          trace.toolCalls.delete(callId);
         } else if (trace.openTurn === null) {
           fail("Modern history contains a tool/result replacement outside a Turn");
         }
@@ -255,6 +320,7 @@ export class ModernEventValidator {
       case "request/header":
         validateRequestHeader(data);
         if (trace.openTurn === null) fail("Modern history request/header is outside a Turn");
+        trace.requestHeaders.set(event.seq, data.header as Record<string, unknown>);
         return;
       case "request/context":
         validateRequestContext(data);
@@ -264,14 +330,26 @@ export class ModernEventValidator {
         validateModelSelection(data);
         return;
       case "session/end-seed":
-        exactKeys(data, []);
+        return;
+      case "image/offload":
+        validateImageOffload(data, trace);
+        return;
+      case "workspace/changes":
+        return;
+      case "working-directory/change":
+        exactKeys(data, ["cwd"]);
+        requiredString(data.cwd, "working-directory/change cwd");
+        return;
+      case "job/registered":
+      case "job/settled":
+        validateJobLifecycle(event.type, data);
         return;
       case "agent-preset/selected":
         exactKeys(data, ["agentPreset"]);
         requiredString(data.agentPreset, "agent-preset/selected agentPreset");
         return;
       case "agent/inbox/spliced":
-        validateInboxSplice(data);
+        validateInboxSplice(data, this.#profile);
         return;
       case "approval/asked":
         validateApprovalAsked(data);
@@ -286,6 +364,11 @@ export class ModernEventValidator {
       case "plan/mode":
         exactKeys(data, ["active"]);
         if (typeof data.active !== "boolean") fail("Modern history plan/mode is malformed");
+        return;
+      // DSH 0.2.2-rc.2 records the per-Session Team selection as a required log-only event.
+      case "team/mode":
+        exactKeys(data, ["enabled"]);
+        if (typeof data.enabled !== "boolean") fail("Modern history team/mode is malformed");
         return;
       case "sandbox/mode":
         requiredOptionalKeys(data, ["mode"], ["source"]);
@@ -354,9 +437,9 @@ export class ModernEventValidator {
       case "tool-workflow/run-end":
         validateWorkflow(event.type, data);
         return;
-      case "tool/code-dispatch-start":
-      case "tool/code-dispatch":
-        validateCodeDispatch(event.type, data);
+      case "tool/ptc-dispatch-start":
+      case "tool/ptc-dispatch":
+        validatePtcDispatch(event.type, data, this.#profile);
         return;
       case "compaction/start":
       case "compaction/summary":
@@ -365,8 +448,11 @@ export class ModernEventValidator {
         validateCompaction(event.type, data);
         return;
       case "feedback/record":
-        exactKeys(data, ["text"]);
-        requiredString(data.text, "feedback/record text");
+        return;
+      case "feedback/message-put":
+      case "feedback/message-delete":
+      case "deliverables/presented":
+      case "subagent/catalog":
         return;
       case "goal/change":
         validateGoalChange(data);
@@ -375,7 +461,6 @@ export class ModernEventValidator {
         validateScheduleChange(data);
         return;
       case "session-log-deepseek/delivery-accepted":
-        exactKeys(data, ["sessionId", "throughSeq"]);
         requiredString(data.sessionId, "delivery-accepted sessionId");
         nonNegativeInteger(data.throughSeq, "delivery-accepted throughSeq");
         return;
@@ -400,6 +485,149 @@ export class ModernEventValidator {
   }
 }
 
+function registerToolCalls(value: unknown, trace: ValidatorTrace): void {
+  if (!isRecord(value) || !Array.isArray(value.content)) return;
+  for (const block of value.content) {
+    if (!isRecord(block) || block.type !== "tool-call") continue;
+    const callId = requiredString(block.id, "assistant tool-call id");
+    const name = requiredString(block.name, "assistant tool-call name");
+    if (typeof block.arguments !== "string" || trace.toolCalls.has(callId)) {
+      fail("Modern history assistant/message repeats an advertised tool call");
+    }
+    trace.toolCalls.set(callId, { name, arguments: block.arguments, started: false });
+  }
+}
+
+/**
+ * DSH's `ToolCallRecovery` answers an advertised call that never reached
+ * `tool/call` with one synthetic error result. A Fork seed names it
+ * `forked-tool-result-<callId>-<its own seq>`; a failed live step (0.2.0+) or
+ * crash recovery names it `interrupted-tool-result-<callId>-<integer>`, which
+ * DSH's own format code accepts without tying the integer to the event seq.
+ */
+export function isNotStartedToolResult(
+  data: Readonly<Record<string, unknown>>,
+  sourceEventSeqs: unknown,
+  seq: number,
+): boolean {
+  const message = data.message;
+  if (
+    !isRecord(data.error) ||
+    data.error.name !== "ToolNotStartedError" ||
+    data.error.code !== "TOOL_NOT_STARTED" ||
+    sourceEventSeqs !== undefined ||
+    !isRecord(message) ||
+    message.role !== "tool" ||
+    message.isError !== true ||
+    !isRecord(message.source) ||
+    message.source.kind !== "tool" ||
+    typeof message.source.callId !== "string" ||
+    message.toolCallId !== message.source.callId ||
+    typeof message.id !== "string" ||
+    !Array.isArray(message.content) ||
+    message.content.length !== 1
+  ) {
+    return false;
+  }
+  const content: unknown = message.content[0];
+  if (!isRecord(content) || content.type !== "text" || typeof content.text !== "string") {
+    return false;
+  }
+  const callId = message.source.callId;
+  if (message.id === `forked-tool-result-${callId}-${seq}`) return true;
+  const prefix = `interrupted-tool-result-${callId}-`;
+  if (!message.id.startsWith(prefix)) return false;
+  const suffix = message.id.slice(prefix.length);
+  return /^(?:0|[1-9]\d*)$/u.test(suffix) && Number.isSafeInteger(Number(suffix));
+}
+
+function validateDeveloperHeader(event: ModernJournalEvent, trace: ValidatorTrace): void {
+  const data = event.data as Record<string, unknown>;
+  if (data.headerSeq === undefined) return;
+  const header = trace.requestHeaders.get(data.headerSeq as number);
+  if (!header || !Array.isArray(header.tools)) {
+    fail("Modern history developer/message references an invalid request/header");
+  }
+  const message = data.message as Record<string, unknown>;
+  for (const block of message.content as unknown[]) {
+    if (!isRecord(block) || block.type !== "tool-addition") continue;
+    const matching = header.tools.filter((tool) => isRecord(tool) && tool.name === block.toolName);
+    if (
+      matching.length !== 1 ||
+      !isRecord(matching[0]) ||
+      typeof matching[0].description !== "string" ||
+      !isRecord(matching[0].parameters) ||
+      (matching[0].deferLoading !== undefined && matching[0].deferLoading !== true)
+    ) {
+      fail("Modern history developer/message references an invalid tool definition");
+    }
+  }
+}
+
+function strictIndex(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    Object.is(value, -0)
+  ) {
+    fail(`Modern history ${label} is malformed`);
+  }
+  return value;
+}
+
+function validateImageOffload(data: Record<string, unknown>, trace: ValidatorTrace): void {
+  const seen = new Set<number>();
+  for (const target of data.targets as unknown[]) {
+    if (!isRecord(target)) fail("Modern history image/offload target is malformed");
+    exactKeys(target, ["seq", "imageIndexes"]);
+    const seq = strictIndex(target.seq, "image/offload target seq");
+    if (seen.has(seq)) fail("Modern history image/offload repeats a target");
+    seen.add(seq);
+    const source = trace.surface.find((event) => event.seq === seq);
+    if (!source || (source.type !== "user/message" && source.type !== "tool/result")) {
+      fail("Modern history image/offload target is not a current message");
+    }
+    const sourceData =
+      source.type === "user/message"
+        ? source.data
+        : (source.data as Record<string, unknown>).message;
+    const content = isRecord(sourceData) ? sourceData.content : undefined;
+    if (
+      !Array.isArray(content) ||
+      !Array.isArray(target.imageIndexes) ||
+      !target.imageIndexes.length
+    ) {
+      fail("Modern history image/offload indexes are malformed");
+    }
+    const images: Record<string, unknown>[] = [];
+    const collectImages = (value: unknown): void => {
+      if (!Array.isArray(value)) return;
+      for (const block of value) {
+        if (!isRecord(block)) continue;
+        if (block.type === "image") images.push(block);
+        if (Array.isArray(block.content)) collectImages(block.content);
+      }
+    };
+    collectImages(content);
+    let previous = -1;
+    for (const value of target.imageIndexes) {
+      const index = strictIndex(value, "image/offload index");
+      const image = images[index];
+      if (
+        index <= previous ||
+        !isRecord(image) ||
+        image.offloaded === true ||
+        trace.offloadedImages.has(`${seq}:${index}`)
+      ) {
+        fail("Modern history image/offload references an invalid image occurrence");
+      }
+      trace.offloadedImages.add(`${seq}:${index}`);
+      previous = index;
+    }
+  }
+}
+
 function acceptSurfaceEvent(trace: ValidatorTrace, event: ModernJournalEvent): void {
   if (!SURFACE_EVENT_TYPES.has(event.type)) return;
   const sources = event.sourceEventSeqs;
@@ -410,13 +638,20 @@ function acceptSurfaceEvent(trace: ValidatorTrace, event: ModernJournalEvent): v
         (seq) => !nonNegativeSafeInteger(seq) || Object.is(seq, -0) || seq >= event.seq,
       ) ||
       new Set(sources).size !== sources.length ||
-      (sources.length === 0 && event.type !== "assistant/message"))
+      sources.length === 0)
   ) {
     fail("Modern history surface event has invalid sourceEventSeqs");
   }
 
   const op = event.surfaceOp;
   if (op === "append") {
+    if (
+      event.type === "system/message" &&
+      trace.surface.length > 0 &&
+      !trace.surface.some((surface) => surface.type === "system/message")
+    ) {
+      fail("Modern history system/message must remain the protected surface head");
+    }
     trace.surface.push(event);
     return;
   }
@@ -424,26 +659,33 @@ function acceptSurfaceEvent(trace: ValidatorTrace, event: ModernJournalEvent): v
     !isRecord(op) ||
     Reflect.ownKeys(op).length !== 3 ||
     !Object.hasOwn(op, "op") ||
-    !Object.hasOwn(op, "start") ||
-    !Object.hasOwn(op, "end") ||
+    !Object.hasOwn(op, "startSeq") ||
+    !Object.hasOwn(op, "endSeq") ||
     op.op !== "replace" ||
-    !nonNegativeSafeInteger(op.start) ||
-    Object.is(op.start, -0) ||
-    !nonNegativeSafeInteger(op.end) ||
-    Object.is(op.end, -0)
+    !nonNegativeSafeInteger(op.startSeq) ||
+    Object.is(op.startSeq, -0) ||
+    !nonNegativeSafeInteger(op.endSeq) ||
+    Object.is(op.endSeq, -0)
   ) {
     fail("Modern history surface event has an invalid replacement operation");
   }
 
-  const startIndex = trace.surface.findIndex(({ seq }) => seq === op.start);
-  const endIndex = trace.surface.findIndex(({ seq }) => seq === op.end);
+  const startIndex = trace.surface.findIndex(({ seq }) => seq === op.startSeq);
+  const endIndex = trace.surface.findIndex(({ seq }) => seq === op.endSeq);
   if (startIndex === -1 || endIndex === -1 || startIndex > endIndex) {
     fail("Modern history surface replacement has an invalid current range");
   }
   const shadowed = trace.surface.slice(startIndex, endIndex + 1);
-  const sourceSet = new Set(sources ?? []);
+  const sourceSet = new Set(Array.isArray(sources) ? sources : []);
   if (shadowed.some(({ seq }) => !sourceSet.has(seq))) {
     fail("Modern history surface replacement omitted a shadowed source event");
+  }
+  if (
+    startIndex === 0 &&
+    shadowed[0]?.type === "system/message" &&
+    (event.type !== "system/message" || shadowed.length !== 1)
+  ) {
+    fail("Modern history system head may only be replaced by one system/message");
   }
   if (event.type === "tool/result") {
     if (
@@ -457,23 +699,13 @@ function acceptSurfaceEvent(trace: ValidatorTrace, event: ModernJournalEvent): v
   trace.surface.splice(startIndex, endIndex - startIndex + 1, event);
 }
 
+/** A result replacement may change only the blocks stored on the Tool message. */
 function comparableToolResultData(event: ModernJournalEvent): Record<string, unknown> {
   const data = event.data;
-  if (
-    !isRecord(data) ||
-    !isRecord(data.message) ||
-    !Array.isArray(data.message.content) ||
-    !isRecord(data.message.content[0])
-  ) {
+  if (!isRecord(data) || !isRecord(data.message) || !Array.isArray(data.message.content)) {
     fail("Modern history tool/result replacement is malformed");
   }
-  return {
-    ...data,
-    message: {
-      ...data.message,
-      content: [{ ...data.message.content[0], content: null }],
-    },
-  };
+  return { ...data, message: { ...data.message, content: null } };
 }
 
 export interface ModernIncompleteTurn {
@@ -497,8 +729,12 @@ export interface ModernForkBoundary {
   readonly events: readonly ModernJournalEvent[];
 }
 
-export function parseModernCheckpointSeq(checkpointId: string): number | null {
-  const match = /^turn-end:(0|[1-9]\d*)$/u.exec(checkpointId);
+export function parseModernCheckpointSeq(
+  checkpointId: string,
+  profile: DeepSeekModernProfile = DEEPSEEK_V4_PROFILE,
+): number | null {
+  if (!checkpointId.startsWith(profile.checkpointPrefix)) return null;
+  const match = /^(0|[1-9]\d*)$/u.exec(checkpointId.slice(profile.checkpointPrefix.length));
   if (!match) return null;
   const seq = Number(match[1]);
   return Number.isSafeInteger(seq) ? seq : null;
@@ -508,41 +744,25 @@ export function parseModernCheckpointSeq(checkpointId: string): number | null {
 export function resolveModernForkBoundary(
   events: readonly ModernJournalEvent[],
   checkpointId: string,
+  profile: DeepSeekModernProfile = DEEPSEEK_V4_PROFILE,
 ): ModernForkBoundary | null {
-  const atSeq = parseModernCheckpointSeq(checkpointId);
+  const atSeq = parseModernCheckpointSeq(checkpointId, profile);
   if (atSeq === null || events[atSeq]?.seq !== atSeq || events[atSeq]?.type !== "turn/end") {
     return null;
   }
-  let cut = atSeq + 1;
-  while (cut < events.length && events[cut]?.type !== "turn/start") cut += 1;
-  return { atSeq, events: events.slice(0, cut) };
+  return { atSeq, events: events.slice(0, atSeq + 1) };
 }
 
 /** Verify the inherited raw prefix and the child's one legal seed marker. */
 export function matchesModernForkHistory(
   expectedPrefix: readonly ModernJournalEvent[],
   childEvents: readonly ModernJournalEvent[],
+  profile: DeepSeekModernProfile = DEEPSEEK_V4_PROFILE,
 ): boolean {
   if (!expectedPrefix.every((event, index) => isDeepStrictEqual(event, childEvents[index]))) {
     return false;
   }
-  const childOwned = [...childEvents.slice(expectedPrefix.length)];
-  if (expectedPrefix.at(-1)?.type !== "session/end-seed") {
-    const marker = childOwned.shift();
-    if (
-      marker?.type !== "session/end-seed" ||
-      marker.seq !== expectedPrefix.length ||
-      !isDeepStrictEqual(marker.data, {}) ||
-      marker.ignorable !== undefined ||
-      marker.sourceEventSeqs !== undefined ||
-      marker.surfaceOp !== undefined
-    ) {
-      return false;
-    }
-  }
-  return childOwned.every(
-    (event) => event.type !== "turn/start" && event.type !== "session/end-seed",
-  );
+  return profile.matchesForkTail(expectedPrefix, childEvents);
 }
 
 interface HistoryTool {
@@ -556,7 +776,11 @@ interface HistoryTurn {
   startIndex: number;
   input: HostTextInput[];
   items: HostItemSnapshot[];
+  compaction?: { nativeId: string; itemIndex: number };
   tools: Map<string, HistoryTool>;
+  /** Open PTC program calls, which project no Item of their own. */
+  programCalls: Set<string>;
+  advertisedTools: Map<string, { toolName: string; arguments: string }>;
   model: HarnessModelRef | undefined;
 }
 
@@ -565,27 +789,42 @@ export interface ProjectModernHistoryInput {
   readonly events: readonly ModernJournalEvent[];
   readonly harnessId?: HarnessId;
   readonly fallbackModel?: HarnessModelRef;
+  readonly modelIndex?: DeepSeekModelIndex;
   readonly fallbackThinkingOptionId?: HarnessThinkingOptionId;
   readonly toolOutputLimit?: number;
   readonly maxEvents?: number;
+  readonly profile?: DeepSeekModernProfile;
+  /**
+   * Session working directory from the journal header. Relative media paths in agent messages
+   * resolve against it when {@link media} is on.
+   */
+  readonly cwd?: string;
+  /**
+   * Rewrite local media in agent messages exactly as live output does, so a reloaded Thread
+   * shows the same images. Defaults to on when `cwd` is given.
+   */
+  readonly media?: boolean;
 }
 
 /** Strictly validate and project one complete authoritative Modern journal prefix. */
 export function projectModernHistory(input: ProjectModernHistoryInput): ModernHistoryProjection {
   if (!nonBlankString(input.sessionId)) throw new TypeError("sessionId must be a non-empty string");
   const harnessId = input.harnessId ?? DEEPSEEK_HARNESS_ID;
+  const profile = input.profile ?? DEEPSEEK_V4_PROFILE;
   const toolOutputLimit = boundedInteger(
     input.toolOutputLimit ?? MODERN_TOOL_OUTPUT_LIMIT,
     "toolOutputLimit",
     0,
   );
-  const validator = new ModernEventValidator(input.maxEvents);
+  const validator = new ModernEventValidator(input.maxEvents, profile);
   const turns: HostTurnSnapshot[] = [];
   let active: HistoryTurn | null = null;
   let effectiveModel = input.fallbackModel;
   let effectiveThinkingOptionId = input.fallbackThinkingOptionId;
   let contextWindowTokens: number | undefined;
   let usage: HostUsage | null = null;
+  let workingDirectory = input.cwd;
+  const media = input.media ?? input.cwd !== undefined;
   const rawUsageByStep = new Map<string, unknown>();
 
   const rebuildUsage = (): void => {
@@ -595,9 +834,10 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
       if (parsed) usage = mergeDeepSeekUsage(usage, parsed);
     }
   };
-  const recordUsage = (data: Record<string, unknown>, raw: unknown, fallback: string): void => {
+  const recordSettlementUsage = (data: Record<string, unknown>, eventSeq: number): void => {
+    const raw = profile.settlementUsage(data);
     if (!validUsage(raw) || !parseDeepSeekUsage(raw, contextWindowTokens)) return;
-    rawUsageByStep.set(deepSeekUsageKey(data, fallback), raw);
+    rawUsageByStep.set(`settlement:${eventSeq}`, raw);
     rebuildUsage();
   };
 
@@ -605,6 +845,7 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
     validator.accept(event);
     if (!KNOWN_EVENT_TYPES.has(event.type) || !isRecord(event.data)) continue;
     const data = event.data;
+    workingDirectory = modernWorkingDirectory(workingDirectory, event);
     switch (event.type) {
       case "turn/start":
         active = {
@@ -613,18 +854,20 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
           input: [],
           items: [],
           tools: new Map(),
+          programCalls: new Set(),
+          advertisedTools: new Map(),
           model: effectiveModel,
         };
         break;
       case "model/selection": {
-        const selection = selectionFrom(data);
+        const selection = selectionFrom(data, input.modelIndex);
         effectiveModel = selection.model;
         effectiveThinkingOptionId = selection.thinking;
         if (active) active.model = selection.model;
         break;
       }
       case "request/header": {
-        const selection = selectionFromHeader(data);
+        const selection = selectionFromHeader(data, input.modelIndex);
         effectiveModel = selection.model;
         effectiveThinkingOptionId = selection.thinking;
         if (active) active.model = selection.model;
@@ -644,17 +887,45 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
           active.input.push(...textInputs(data.content));
         }
         break;
-      case "assistant/chunk":
-        if (isRecord(data.chunk) && data.chunk.type === "usage") {
-          recordUsage(data, data.chunk.usage, `event:${event.seq}`);
-        }
+      case "assistant/attempt":
+        recordSettlementUsage(data, event.seq);
         break;
       case "assistant/message":
-        if (event.surfaceOp === "append" && data.usage !== undefined) {
-          recordUsage(data, data.usage, `event:${event.seq}`);
+        if (event.surfaceOp === "append") {
+          recordSettlementUsage(data, event.seq);
+          if (active) {
+            projectAssistantMessage(
+              active,
+              input.sessionId,
+              data,
+              media ? modernMediaRoots(workingDirectory, input.cwd) : undefined,
+            );
+          }
         }
-        if (active && event.surfaceOp === "append") {
-          projectAssistantMessage(active, input.sessionId, data);
+        break;
+      case "compaction/start":
+        if (active && data.turn === active.turn && data.sourceCommandId === undefined) {
+          if (active.compaction) fail("Modern compactions overlap");
+          const nativeId = data.compactionId as string;
+          active.compaction = { nativeId, itemIndex: active.items.length };
+          active.items.push({
+            item: {
+              type: "contextCompaction",
+              itemId: modernItemId(input.sessionId, `compaction:${nativeId}`),
+            },
+            outcome: { status: "succeeded" },
+          });
+        }
+        break;
+      case "compaction/end":
+        if (active && data.turn === active.turn && data.sourceCommandId === undefined) {
+          if (!active.compaction || active.compaction.nativeId !== data.compactionId)
+            fail("Modern compaction ended without its start");
+          const index = active.compaction.itemIndex;
+          const snapshot = active.items[index];
+          if (!snapshot) fail("Modern compaction Item is missing");
+          active.items[index] = { ...snapshot, outcome: modernCompactionOutcome(data) };
+          delete active.compaction;
         }
         break;
       case "tool/call":
@@ -662,16 +933,38 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
         break;
       case "tool/result":
         if (active && event.surfaceOp === "append") {
-          projectToolResultEvent(active, input.sessionId, data, event.seq, toolOutputLimit);
+          projectToolResultEvent(active, input.sessionId, event, toolOutputLimit);
+        }
+        break;
+      case "tool/ptc-dispatch-start":
+        if (active) projectPtcDispatchStart(active, input.sessionId, data, event.seq);
+        break;
+      case "tool/ptc-dispatch":
+        if (active) {
+          projectPtcDispatchSettle(active, input.sessionId, data, event.seq, toolOutputLimit);
         }
         break;
       case "turn/end":
         if (active) {
           const terminal = safeTurnReason(data.reason);
           finishIncompleteTools(active, itemOutcome(terminal.outcome));
+          if (active.compaction) {
+            const index = active.compaction.itemIndex;
+            const snapshot = active.items[index];
+            if (!snapshot) fail("Modern compaction Item is missing");
+            active.items[index] = {
+              ...snapshot,
+              outcome:
+                terminal.outcome.status === "succeeded"
+                  ? modernCompactionOutcome({
+                      error: "DeepSeek Harness compaction ended without a terminal event",
+                    })
+                  : itemOutcome(terminal.outcome),
+            };
+          }
           turns.push({
             nativeTurnRef: modernNativeTurnRef(harnessId, input.sessionId, active.turn),
-            checkpoint: modernCheckpointRef(harnessId, input.sessionId, event.seq),
+            checkpoint: modernCheckpointRef(harnessId, input.sessionId, event.seq, profile),
             input: active.input,
             items: active.items,
             outcome: terminal.history,
@@ -689,6 +982,7 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
     harnessId,
     nativeSessionId: input.sessionId,
     formatVersion: 1,
+    locator: { dshVersion: profile.version },
   });
   const state: HarnessSessionState = {
     nativeRef,
@@ -726,12 +1020,14 @@ export function modernCheckpointRef(
   harnessId: HarnessId,
   sessionId: string,
   seq: number,
+  profile: DeepSeekModernProfile = DEEPSEEK_V4_PROFILE,
 ): NativeCheckpointRef {
   return nativeCheckpointRefSchema.parse({
     harnessId,
     nativeSessionId: sessionId,
-    checkpointId: `turn-end:${seq}`,
+    checkpointId: `${profile.checkpointPrefix}${seq}`,
     formatVersion: 1,
+    locator: { dshVersion: profile.version },
   });
 }
 
@@ -739,12 +1035,55 @@ export function modernItemId(sessionId: string, key: string): HostItemId {
   return hostItemIdSchema.parse(`dsh-modern:${sessionId}:${key}`);
 }
 
+/** Working directory after `event`; DSH records each change its `working_directory` tool makes. */
+export function modernWorkingDirectory(
+  current: string | undefined,
+  event: ModernJournalEvent,
+): string | undefined {
+  if (
+    event.type !== "working-directory/change" ||
+    !isRecord(event.data) ||
+    typeof event.data.cwd !== "string"
+  ) {
+    return current;
+  }
+  const next = event.data.cwd;
+  if (path.isAbsolute(next)) return path.resolve(next);
+  return current === undefined ? undefined : path.resolve(current, next);
+}
+
+/** Directories that resolve a relative media path: the current, then the Session's. */
+export function modernMediaRoots(
+  workingDirectory: string | undefined,
+  sessionDirectory: string | undefined,
+): string[] {
+  return [
+    ...new Set(
+      [workingDirectory ?? sessionDirectory, sessionDirectory].filter((root) => root !== undefined),
+    ),
+  ];
+}
+
 function projectAssistantMessage(
   turn: HistoryTurn,
   sessionId: string,
   data: Record<string, unknown>,
+  mediaRoots: readonly string[] | undefined,
 ): void {
   const message = data.message as Record<string, unknown>;
+  if (Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (
+        isRecord(block) &&
+        block.type === "tool-call" &&
+        typeof block.id === "string" &&
+        typeof block.name === "string" &&
+        typeof block.arguments === "string"
+      ) {
+        turn.advertisedTools.set(block.id, { toolName: block.name, arguments: block.arguments });
+      }
+    }
+  }
   const reasoning = contentByType(message.content, "reasoning");
   if (reasoning) {
     const item: HostReasoningItem = {
@@ -759,7 +1098,7 @@ function projectAssistantMessage(
     const item: HostAgentMessageItem = {
       type: "agentMessage",
       itemId: modernItemId(sessionId, `turn:${turn.turn}:step:${String(data.step)}:assistant`),
-      text,
+      text: mediaRoots ? rewriteLocalMediaMarkdown(text, mediaRoots) : text,
     };
     turn.items.push({ item, outcome: { status: "succeeded" } });
   }
@@ -771,8 +1110,13 @@ function projectToolCall(
   data: Record<string, unknown>,
   seq: number,
 ): void {
-  if (turn.tools.has(data.callId as string)) {
+  if (turn.tools.has(data.callId as string) || turn.programCalls.has(data.callId as string)) {
     fail("Modern history reused an unfinished Tool callId");
+  }
+  if (isPtcProgramTool(data.name as string)) {
+    turn.programCalls.add(data.callId as string);
+    turn.advertisedTools.delete(data.callId as string);
+    return;
   }
   const item: HostToolExecutionItem = {
     type: "toolExecution",
@@ -783,20 +1127,48 @@ function projectToolCall(
   const itemIndex = turn.items.length;
   turn.items.push({ item, outcome: incompleteToolOutcome(item.toolName) });
   turn.tools.set(data.callId as string, { itemIndex, item, toolName: item.toolName });
+  turn.advertisedTools.delete(data.callId as string);
 }
 
 function projectToolResultEvent(
   turn: HistoryTurn,
   sessionId: string,
-  data: Record<string, unknown>,
-  seq: number,
+  event: ModernJournalEvent,
   limit: number,
 ): void {
+  const data = event.data as Record<string, unknown>;
+  const seq = event.seq;
   const result = projectToolResult(data.message, limit);
   if (!result) fail("Modern history contains an unprojectable tool/result");
-  const tool = turn.tools.get(result.callId);
-  if (!tool) fail("Modern history contains an unmatched projected tool/result");
+  const advertised = turn.advertisedTools.get(result.callId);
+  const notStarted =
+    advertised !== undefined && isNotStartedToolResult(data, event.sourceEventSeqs, seq);
+  if (
+    turn.programCalls.delete(result.callId) ||
+    (notStarted && isPtcProgramTool(advertised.toolName))
+  ) {
+    turn.advertisedTools.delete(result.callId);
+    return;
+  }
+  let tool = turn.tools.get(result.callId);
+  if (!tool) {
+    if (notStarted) {
+      const item: HostToolExecutionItem = {
+        type: "toolExecution",
+        itemId: modernItemId(sessionId, `event:${seq}:tool`),
+        toolName: advertised.toolName,
+        arguments: parseArguments(advertised.arguments),
+      };
+      const itemIndex = turn.items.length;
+      turn.items.push({ item, outcome: incompleteToolOutcome(item.toolName) });
+      tool = { itemIndex, item, toolName: item.toolName };
+    }
+  }
+  if (!tool) {
+    fail("Modern history contains an unmatched projected tool/result");
+  }
   turn.tools.delete(result.callId);
+  turn.advertisedTools.delete(result.callId);
   const item = { ...tool.item, ...(result.output ? { output: result.output } : {}) };
   turn.items[tool.itemIndex] = {
     item,
@@ -818,11 +1190,45 @@ function projectToolResultEvent(
       const fileItem: HostFileChangeItem = {
         type: "fileChange",
         itemId: modernItemId(sessionId, `event:${seq}:file-change`),
+        sourceItemIds: [item.itemId],
         changes,
       };
       turn.items.push({ item: fileItem, outcome: { status: "succeeded" } });
     }
   }
+}
+
+function projectPtcDispatchStart(
+  turn: HistoryTurn,
+  sessionId: string,
+  data: Record<string, unknown>,
+  seq: number,
+): HistoryTool {
+  const key = ptcDispatchKey(data);
+  if (turn.tools.has(key)) fail("Modern history reused an unfinished PTC dispatch");
+  const item = ptcDispatchItem(modernItemId(sessionId, `event:${seq}:tool`), data);
+  const tool = { itemIndex: turn.items.length, item, toolName: item.toolName };
+  turn.items.push({ item, outcome: incompleteToolOutcome(item.toolName) });
+  turn.tools.set(key, tool);
+  return tool;
+}
+
+function projectPtcDispatchSettle(
+  turn: HistoryTurn,
+  sessionId: string,
+  data: Record<string, unknown>,
+  seq: number,
+  limit: number,
+): void {
+  // Dispatch events are log-only; a settle without its start still shows the call.
+  const tool =
+    turn.tools.get(ptcDispatchKey(data)) ?? projectPtcDispatchStart(turn, sessionId, data, seq);
+  turn.tools.delete(ptcDispatchKey(data));
+  const output = ptcDispatchOutput(data, limit);
+  turn.items[tool.itemIndex] = {
+    item: { ...tool.item, ...(output ? { output } : {}) },
+    outcome: ptcDispatchOutcome(data, tool.toolName),
+  };
 }
 
 function finishIncompleteTools(turn: HistoryTurn, outcome: HostItemOutcome): void {
@@ -841,25 +1247,34 @@ function incompleteToolOutcome(toolName: string): HostItemOutcome {
   };
 }
 
-function selectionFrom(data: Record<string, unknown>): {
+function selectionFrom(
+  data: Record<string, unknown>,
+  index?: DeepSeekModelIndex,
+): {
   model: HarnessModelRef;
   thinking: HarnessThinkingOptionId | undefined;
 } {
   return {
-    model: encodeDeepSeekHarnessModelRef({
-      provider: data.provider as string,
-      model: data.model as string,
-    }),
+    model: encodeDeepSeekHarnessModelRef(
+      {
+        provider: data.provider as string,
+        model: data.model as string,
+      },
+      index,
+    ),
     thinking: parseDeepSeekThinkingOptionId(data.reasoningEffort as string | undefined),
   };
 }
 
-function selectionFromHeader(data: Record<string, unknown>): {
+function selectionFromHeader(
+  data: Record<string, unknown>,
+  index?: DeepSeekModelIndex,
+): {
   model: HarnessModelRef;
   thinking: HarnessThinkingOptionId | undefined;
 } {
   const header = data.header as Record<string, unknown>;
-  return selectionFrom(header.config as Record<string, unknown>);
+  return selectionFrom(header.config as Record<string, unknown>, index);
 }
 
 function textInputs(value: unknown): HostTextInput[] {
@@ -936,12 +1351,16 @@ function stepPosition(
   };
 }
 
-function validateUserMessage(data: Record<string, unknown>): void {
-  exactKeys(data, ["id", "role", "content", "source"]);
+function validateUserMessage(data: Record<string, unknown>, profile: DeepSeekModernProfile): void {
+  requiredFields(data, ["id", "role", "content", "source"]);
   requiredString(data.id, "user/message id");
   if (data.role !== "user") fail("Modern history user/message has an invalid role");
-  validateContent(data.content);
-  if (!isRecord(data.source) || !requiredString(data.source.kind, "user/message source kind")) {
+  profile.validateContent(data.content);
+  if (
+    !isRecord(data.source) ||
+    !requiredString(data.source.kind, "user/message source kind") ||
+    data.source.kind === "plugin"
+  ) {
     fail("Modern history user/message has an invalid source");
   }
   if (data.source.kind === "user" && data.source.rpcId !== undefined) {
@@ -949,12 +1368,12 @@ function validateUserMessage(data: Record<string, unknown>): void {
   }
 }
 
-function validateAssistantMessage(value: unknown): void {
+function validateAssistantMessage(value: unknown, profile: DeepSeekModernProfile): void {
   if (!isRecord(value)) fail("Modern history assistant/message is malformed");
-  exactKeys(value, ["id", "role", "content", "source"]);
+  requiredFields(value, ["id", "role", "content", "source"]);
   requiredString(value.id, "assistant/message id");
   if (value.role !== "assistant") fail("Modern history assistant/message has an invalid role");
-  validateContent(value.content);
+  profile.validateContent(value.content);
   if (
     !isRecord(value.source) ||
     value.source.kind !== "model" ||
@@ -965,111 +1384,28 @@ function validateAssistantMessage(value: unknown): void {
   }
 }
 
-function validateToolResultMessage(value: unknown): string {
+/** V4 stores result blocks directly on a `tool` role message. */
+function validateToolResultMessage(value: unknown, profile: DeepSeekModernProfile): string {
   if (!isRecord(value)) fail("Modern history tool/result message is malformed");
-  exactKeys(value, ["id", "role", "content", "source"]);
+  requiredFields(value, ["id", "role", "content", "source", "toolCallId"]);
   requiredString(value.id, "tool/result message id");
-  if (value.role !== "user" || !isRecord(value.source) || value.source.kind !== "tool") {
+  if (value.role !== "tool" || !isRecord(value.source) || value.source.kind !== "tool") {
     fail("Modern history tool/result message has an invalid role or source");
   }
   const callId = requiredString(value.source.callId, "tool/result source callId");
-  if (!Array.isArray(value.content) || value.content.length !== 1 || !isRecord(value.content[0])) {
-    fail("Modern history tool/result message has invalid content");
-  }
-  const block = value.content[0];
-  requiredOptionalKeys(block, ["type", "toolCallId", "content"], ["isError"]);
   if (
-    block.type !== "tool-result" ||
-    block.toolCallId !== callId ||
-    !Array.isArray(block.content)
+    value.toolCallId !== callId ||
+    (value.isError !== undefined && typeof value.isError !== "boolean")
   ) {
-    fail("Modern history tool/result block is malformed");
+    fail("Modern history tool/result message has invalid callId or isError");
   }
-  validateContent(block.content);
-  if (block.isError !== undefined && typeof block.isError !== "boolean") {
-    fail("Modern history tool/result block has invalid isError");
-  }
+  profile.validateContent(value.content);
   return callId;
 }
 
-function validateContent(value: unknown): void {
-  if (!Array.isArray(value)) fail("Modern history message content must be an array");
-  for (const block of value) {
-    if (!isRecord(block) || typeof block.type !== "string") {
-      fail("Modern history message contains a malformed content block");
-    }
-    switch (block.type) {
-      case "text":
-      case "reasoning":
-        exactKeys(block, ["type", "text"]);
-        if (typeof block.text !== "string") fail("Modern history text content is malformed");
-        break;
-      case "image":
-        exactKeys(block, ["type", "attachment"]);
-        if (!isRecord(block.attachment)) fail("Modern history image content is malformed");
-        break;
-      case "tool-call":
-        exactKeys(block, ["type", "id", "name", "arguments"]);
-        requiredString(block.id, "tool-call content id");
-        requiredString(block.name, "tool-call content name");
-        if (typeof block.arguments !== "string")
-          fail("Modern history tool-call content is malformed");
-        break;
-      default:
-        fail("Modern history contains an unknown required content block");
-    }
-  }
-}
-
-function validateChunk(value: unknown): void {
-  if (!isRecord(value) || typeof value.type !== "string") {
-    fail("Modern history assistant/chunk is malformed");
-  }
-  switch (value.type) {
-    case "block-start":
-      exactKeys(value, ["type", "index", "blockType"]);
-      nonNegativeInteger(value.index, "block-start index");
-      requiredString(value.blockType, "block-start blockType");
-      return;
-    case "text-delta":
-    case "reasoning-delta":
-      exactKeys(value, ["type", "index", "text"]);
-      nonNegativeInteger(value.index, "delta index");
-      if (typeof value.text !== "string") fail("Modern history text delta is malformed");
-      return;
-    case "tool-call-delta":
-      requiredOptionalKeys(value, ["type", "index", "id", "argumentsDelta"], ["name"]);
-      nonNegativeInteger(value.index, "tool-call-delta index");
-      requiredString(value.id, "tool-call-delta id");
-      if (value.name !== undefined) requiredString(value.name, "tool-call-delta name");
-      if (typeof value.argumentsDelta !== "string") {
-        fail("Modern history tool-call delta is malformed");
-      }
-      return;
-    case "block-end":
-      exactKeys(value, ["type", "index", "block"]);
-      nonNegativeInteger(value.index, "block-end index");
-      validateContent([value.block]);
-      return;
-    case "usage":
-      exactKeys(value, ["type", "usage"]);
-      return;
-    case "finish":
-      requiredOptionalKeys(value, ["type", "reason"], ["replayState"]);
-      if (!isRecord(value.reason) || !requiredString(value.reason.kind, "finish reason kind")) {
-        fail("Modern history finish chunk is malformed");
-      }
-      enumValue(
-        value.reason.kind,
-        ["stop", "tool-calls", "max-tokens", "aborted", "error"],
-        "finish reason kind",
-      );
-      if (["aborted", "error"].includes(value.reason.kind as string)) {
-        validateLlmFailure(value.reason.failure, "finish failure");
-      }
-      return;
-    default:
-      fail("Modern history contains an unknown required chunk type");
+function requiredFields(value: Record<string, unknown>, fields: readonly string[]): void {
+  if (fields.some((field) => !Object.hasOwn(value, field))) {
+    fail("Modern history known event omitted a required field");
   }
 }
 
@@ -1109,6 +1445,7 @@ function validateTurnReason(value: unknown): void {
     case "max-tokens":
     case "blocked":
     case "interrupted":
+    case "forked":
       exactKeys(value, ["kind"]);
       return;
     case "aborted":
@@ -1174,11 +1511,13 @@ function validateRequestHeader(data: Record<string, unknown>): void {
 }
 
 function validateRequestContext(data: Record<string, unknown>): void {
-  requiredOptionalKeys(data, ["provider", "model"], ["contextWindow"]);
+  requiredOptionalKeys(data, ["provider", "model"], ["contextWindow", "systemPromptUpdate"]);
   if (!nonBlankString(data.provider) || !nonBlankString(data.model)) {
     fail("Modern history request/context has an invalid Model route");
   }
   if (data.contextWindow !== undefined) positiveInteger(data.contextWindow, "contextWindow");
+  if (data.systemPromptUpdate !== undefined && data.systemPromptUpdate !== "in-history")
+    fail("Modern history request/context systemPromptUpdate is malformed");
 }
 
 function validateModelSelection(data: Record<string, unknown>): void {
@@ -1193,12 +1532,15 @@ function validateModelSelection(data: Record<string, unknown>): void {
 
 function validateToolError(value: unknown): void {
   if (!isRecord(value)) fail("Modern history tool/result error is malformed");
-  exactKeys(value, ["name", "code"]);
+  requiredOptionalKeys(value, ["name", "code"], ["reason"]);
   requiredString(value.name, "tool/result error name");
   requiredString(value.code, "tool/result error code");
+  if (value.reason !== undefined && typeof value.reason !== "string") {
+    fail("Modern history tool/result error reason is malformed");
+  }
 }
 
-function validateInboxSplice(data: Record<string, unknown>): void {
+function validateInboxSplice(data: Record<string, unknown>, profile: DeepSeekModernProfile): void {
   requiredOptionalKeys(data, ["target", "start", "inserted"], ["removedCount", "outcome"]);
   enumValue(data.target, ["next-turn", "next-step"], "agent/inbox target");
   nonNegativeInteger(data.start, "agent/inbox start");
@@ -1208,7 +1550,7 @@ function validateInboxSplice(data: Record<string, unknown>): void {
   if (!Array.isArray(data.inserted)) fail("Modern history agent/inbox inserted is malformed");
   for (const message of data.inserted) {
     if (!isRecord(message)) fail("Modern history agent/inbox message is malformed");
-    validateUserMessage(message);
+    validateUserMessage(message, profile);
   }
   if (data.outcome !== undefined && data.outcome !== "canceled") {
     fail("Modern history agent/inbox outcome is malformed");
@@ -1216,13 +1558,26 @@ function validateInboxSplice(data: Record<string, unknown>): void {
 }
 
 function validateApprovalAsked(data: Record<string, unknown>): void {
-  requiredOptionalKeys(data, ["id", "toolName"], ["callId", "reason"]);
+  requiredOptionalKeys(data, ["id", "toolName"], ["callId", "reason", "displayReason"]);
   requiredString(data.id, "approval/asked id");
   requiredString(data.toolName, "approval/asked toolName");
   if (data.callId !== undefined) requiredString(data.callId, "approval/asked callId");
   if (data.reason !== undefined && typeof data.reason !== "string") {
     fail("Modern history approval/asked reason is malformed");
   }
+  if (data.displayReason !== undefined && !isApprovalDisplayReason(data.displayReason)) {
+    fail("Modern history approval/asked displayReason is malformed");
+  }
+}
+
+function isApprovalDisplayReason(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length === 0) return false;
+  return entries.every(
+    ([locale, text]) =>
+      locale.length > 0 && typeof text === "string" && text.length > 0 && nonBlankString(text),
+  );
 }
 
 function validateApprovalDecided(data: Record<string, unknown>): void {
@@ -1294,7 +1649,13 @@ function validateHookResult(data: Record<string, unknown>): void {
   requiredString(data.point, "hook/result point");
   requiredString(data.handlerId, "hook/result handlerId");
   requiredString(data.decision, "hook/result decision");
-  nonNegativeInteger(data.durationMs, "hook/result durationMs");
+  if (
+    typeof data.durationMs !== "number" ||
+    !Number.isFinite(data.durationMs) ||
+    data.durationMs < 0
+  ) {
+    fail("Modern history hook/result durationMs must be a non-negative finite number");
+  }
   if (data.exitCode !== undefined && !Number.isSafeInteger(data.exitCode)) {
     fail("Modern history hook/result exitCode is malformed");
   }
@@ -1327,7 +1688,8 @@ function validateRetry(data: Record<string, unknown>): void {
   requiredString(data.provider, "llm/retry provider");
   requiredString(data.policyKey, "llm/retry policyKey");
   positiveInteger(data.retry, "llm/retry retry");
-  nonNegativeInteger(data.delayMs, "llm/retry delayMs");
+  // DSH applies jittered exponential backoff and records the raw fractional delay.
+  nonNegativeFiniteNumber(data.delayMs, "llm/retry delayMs");
   if (mode === "normal") positiveInteger(data.maxRetries, "llm/retry maxRetries");
   validateLlmFailure(data.failure, "llm/retry failure");
 }
@@ -1338,19 +1700,6 @@ function validateRetryStarted(data: Record<string, unknown>): void {
   positiveInteger(data.turn, "llm/retry-started turn");
   positiveInteger(data.step, "llm/retry-started step");
   positiveInteger(data.retry, "llm/retry-started retry");
-}
-
-function validateLlmFailure(value: unknown, label: string): void {
-  if (!isRecord(value)) fail(`Modern history ${label} is malformed`);
-  requiredOptionalKeys(value, ["message", "code"], ["status", "providerRetryAfterMs", "requestId"]);
-  if (typeof value.message !== "string" || typeof value.code !== "string") {
-    fail(`Modern history ${label} is malformed`);
-  }
-  if (value.status !== undefined) nonNegativeInteger(value.status, `${label} status`);
-  if (value.providerRetryAfterMs !== undefined) {
-    nonNegativeInteger(value.providerRetryAfterMs, `${label} providerRetryAfterMs`);
-  }
-  if (value.requestId !== undefined) requiredString(value.requestId, `${label} requestId`);
 }
 
 function validateSessionTitle(data: Record<string, unknown>): void {
@@ -1371,7 +1720,11 @@ function validateSessionTitle(data: Record<string, unknown>): void {
 }
 
 function validateSessionTitleRequest(data: Record<string, unknown>): void {
-  exactKeys(data, ["titleProvider", "messageSeqs", "route", "system", "messages", "maxTokens"]);
+  requiredOptionalKeys(
+    data,
+    ["titleProvider", "messageSeqs", "route", "system", "messages", "maxTokens"],
+    ["reasoningEffort"],
+  );
   requiredString(data.titleProvider, "session/title request provider");
   validateSeqArray(data.messageSeqs, "session/title request messageSeqs");
   validateModelRoute(data.route, "session/title request route");
@@ -1385,6 +1738,10 @@ function validateSessionTitleRequest(data: Record<string, unknown>): void {
     }
   }
   positiveInteger(data.maxTokens, "session/title request maxTokens");
+  // DSH 0.2.1 records the effort it selected when the title route exposes reasoning.
+  if (data.reasoningEffort !== undefined && !nonBlankString(data.reasoningEffort)) {
+    fail("Modern history session/title request reasoningEffort is invalid");
+  }
 }
 
 function validateTodoWrite(data: Record<string, unknown>): void {
@@ -1428,18 +1785,68 @@ function validateWorkflow(type: string, data: Record<string, unknown>): void {
   enumValue(data.stopReason, ["completed", "cancelled", "error"], "workflow stopReason");
 }
 
-function validateCodeDispatch(type: string, data: Record<string, unknown>): void {
-  const required = ["rootCallId", "parentCallId", "subCallId", "name", "arguments"];
-  if (type === "tool/code-dispatch") required.push("isError", "content");
-  exactKeys(data, required);
-  for (const key of ["rootCallId", "parentCallId", "subCallId", "name"]) {
-    requiredString(data[key], `tool/code-dispatch ${key}`);
+/**
+ * DSH 0.2.1 logs every owned job (foreground and background shell commands,
+ * workflows) as a registration and a settlement repeating its identity. Both
+ * are log-only: the tool/call and tool/result around them carry the Item.
+ */
+function validateJobLifecycle(type: string, data: Record<string, unknown>): void {
+  const settled = type === "job/settled";
+  requiredOptionalKeys(
+    data,
+    [
+      "jobId",
+      "owner",
+      "kind",
+      "label",
+      "startedAt",
+      ...(settled ? ["finishedAt", "status", "cause", "producerReported"] : []),
+    ],
+    settled ? ["toolCall", "detail"] : ["toolCall"],
+  );
+  requiredString(data.jobId, `${type} jobId`);
+  requiredString(data.owner, `${type} owner`);
+  requiredString(data.kind, `${type} kind`);
+  if (typeof data.label !== "string") fail(`Modern history ${type} label is invalid`);
+  nonNegativeInteger(data.startedAt, `${type} startedAt`);
+  if (data.toolCall !== undefined) {
+    if (!isRecord(data.toolCall)) fail(`Modern history ${type} toolCall is malformed`);
+    exactKeys(data.toolCall, ["callId", "rootCallId"]);
+    requiredString(data.toolCall.callId, `${type} toolCall callId`);
+    requiredString(data.toolCall.rootCallId, `${type} toolCall rootCallId`);
   }
-  if (type === "tool/code-dispatch") {
+  if (!settled) return;
+  nonNegativeInteger(data.finishedAt, "job/settled finishedAt");
+  enumValue(data.status, ["completed", "killed", "failed"], "job/settled status");
+  enumValue(data.cause, ["producer", "kill", "teardown"], "job/settled cause");
+  if (typeof data.producerReported !== "boolean") {
+    fail("Modern history job/settled producerReported is invalid");
+  }
+  if (data.detail !== undefined && typeof data.detail !== "string") {
+    fail("Modern history job/settled detail is invalid");
+  }
+}
+
+function validatePtcDispatch(
+  type: string,
+  data: Record<string, unknown>,
+  profile: DeepSeekModernProfile,
+): void {
+  const settle = type === "tool/ptc-dispatch";
+  const required = ["rootCallId", "parentCallId", "subCallId", "name", "arguments"];
+  if (settle) required.push("isError", "content");
+  // A failed sub-call settles with tool/result's optional error identity; DSH
+  // 0.2.1 also keeps the sub-tool's presentation metadata, which is opaque here.
+  requiredOptionalKeys(data, required, settle ? ["error", "meta"] : []);
+  for (const key of ["rootCallId", "parentCallId", "subCallId", "name"]) {
+    requiredString(data[key], `tool/ptc-dispatch ${key}`);
+  }
+  if (settle) {
     if (typeof data.isError !== "boolean" || !Array.isArray(data.content)) {
-      fail("Modern history tool/code-dispatch result is malformed");
+      fail("Modern history tool/ptc-dispatch result is malformed");
     }
-    validateContent(data.content);
+    profile.validateContent(data.content);
+    if (data.error !== undefined) validateToolError(data.error);
   }
 }
 
@@ -1573,7 +1980,7 @@ function validateSubagentModelPolicy(data: Record<string, unknown>): void {
 }
 
 function validateTeamEvent(type: string, data: Record<string, unknown>): void {
-  if (data.version !== 1) fail("Modern history team event version is malformed");
+  if (data.version !== 2) fail("Modern history team event version is malformed");
   requiredString(data.teamId, "team event teamId");
   if (type === "team/message/delivered") {
     exactKeys(data, ["version", "teamId", "messageId", "targetId"]);
@@ -1591,11 +1998,18 @@ function validateSearchRequest(data: Record<string, unknown>): void {
   requiredString(data.endpoint, "search request endpoint");
   requiredString(data.apiVersion, "search request apiVersion");
   if (!isRecord(data.body)) fail("Modern history search request body is malformed");
-  requiredOptionalKeys(data.body, ["model", "max_tokens", "messages", "tools"], []);
+  requiredOptionalKeys(data.body, ["model", "max_tokens", "messages", "tools"], ["thinking"]);
   requiredString(data.body.model, "search request model");
   positiveInteger(data.body.max_tokens, "search request max_tokens");
   if (!Array.isArray(data.body.messages) || !Array.isArray(data.body.tools)) {
     fail("Modern history search request arrays are malformed");
+  }
+  // DSH 0.2.1-rc.2 always sends `thinking: disabled` on the auxiliary search turn.
+  if (data.body.thinking !== undefined) {
+    const { thinking } = data.body;
+    if (!isRecord(thinking)) fail("Modern history search request thinking is malformed");
+    exactKeys(thinking, ["type"]);
+    if (thinking.type !== "disabled") fail("Modern history search request thinking is invalid");
   }
 }
 
@@ -1614,57 +2028,4 @@ function validateSeqArray(value: unknown, label: string): void {
 
 function optionalDelegationSource(value: unknown, label: string): void {
   if (value !== undefined && value !== "delegation") fail(`Modern history ${label} is malformed`);
-}
-
-function enumValue<T extends string>(value: unknown, allowed: readonly T[], label: string): T {
-  if (typeof value !== "string" || !allowed.includes(value as T)) {
-    fail(`Modern history ${label} is invalid`);
-  }
-  return value as T;
-}
-
-function exactKeys(value: Record<string, unknown>, required: readonly string[]): void {
-  requiredOptionalKeys(value, required, []);
-}
-
-function requiredOptionalKeys(
-  value: Record<string, unknown>,
-  required: readonly string[],
-  optional: readonly string[],
-): void {
-  const allowed = new Set([...required, ...optional]);
-  if (
-    required.some((key) => !Object.hasOwn(value, key)) ||
-    Reflect.ownKeys(value).some((key) => typeof key !== "string" || !allowed.has(key))
-  ) {
-    fail("Modern history known event has an incompatible schema");
-  }
-}
-
-function requiredString(value: unknown, label: string): string {
-  if (!nonBlankString(value)) fail(`Modern history ${label} is invalid`);
-  return value;
-}
-
-function positiveInteger(value: unknown, label: string): number {
-  return boundedInteger(value, label, 1);
-}
-
-function nonNegativeInteger(value: unknown, label: string): number {
-  return boundedInteger(value, label, 0);
-}
-
-function nonNegativeSafeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function boundedInteger(value: unknown, label: string, minimum: number): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
-    throw new TypeError(`${label} must be a safe integer greater than or equal to ${minimum}`);
-  }
-  return value;
-}
-
-function fail(message: string, code: ModernHistoryErrorCode = "protocolError"): never {
-  throw new ModernHistoryError(code, message);
 }

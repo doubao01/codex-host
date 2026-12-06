@@ -1,260 +1,439 @@
 <div align="center">
 
-# CodexHost
-
-**在 Codex Desktop 中运行 Pi 和其他 Harness**
-
-我们认为 **Codex Desktop** 提供了目前最好的桌面开发交互体验。
-
-但 **Codex** 并不是唯一优秀的 **Agent Harness**，也有人偏好 **Claude Code** 和 **Pi Agent**。
-
-**CodexHost** 让你在 **Codex Desktop** 中选择真正执行任务的 **Agent**，同时保留 **Codex** 的原生体验，并让它们协作完成任务
-
-⭐ 如果这个项目对你有帮助，请给我们一个 Star！⭐
-
 <p>
-  <a href="https://opensource.org/licenses/MIT"><img alt="license MIT" src="https://img.shields.io/badge/license-MIT-1f6feb?logo=open-source-initiative&logoColor=white" /></a>
-  <a href="https://linux.do"><img alt="LINUX DO" src="https://shorturl.at/ggSqS" /></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-lockup-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-lockup-light.png" />
+    <img src="docs/imgs/readme-lockup-light.png" alt="CodexHost" width="420" />
+  </picture>
 </p>
 
 <p>
-  <a href="https://pi.dev/"><img alt="Pi" src="https://img.shields.io/badge/Pi-000000?logo=pi&logoColor=white" /></a>
-  <a href="https://openai.com/codex/"><img alt="Codex" src="docs/imgs/badge-codex.svg" /></a>
-  <a href="https://code.claude.com/docs/en/quickstart"><img alt="Claude Code" src="https://img.shields.io/badge/Claude_Code-D97757?logo=claudecode&logoColor=white" /></a>
-  <a href="https://opencode.ai/docs/"><img alt="OpenCode" src="docs/imgs/badge-opencode.svg" /></a>
-  <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DeepSeek Harness" src="https://img.shields.io/badge/DeepSeek-4D6BFE?logo=deepseek&logoColor=white" /></a>
-  <a href="https://grok.com/"><img alt="Grok" src="https://img.shields.io/badge/Grok-000000?logo=x&logoColor=white" /></a>
-  <a href="https://github.com/can1357/oh-my-pi"><img alt="Oh My Pi" src="docs/imgs/badge-omp-v5.svg" /></a>
-  <a href="https://antigravity.google/product/antigravity-cli"><img alt="AGY" src="docs/imgs/badge-agy.svg" /></a>
+  <strong>English</strong> ·
+  <a href="docs/project/README.zh-CN.md">简体中文</a> ·
+  <a href="docs/project/README.ko.md">한국어</a>
 </p>
 
-<p align="center">
-  <sub>简体中文 · <a href="docs/README.en.md">English</a> · <a href="docs/README.ko.md">한국어</a></sub>
+<h2>Orchestrate every coding agent, right inside Codex.</h2>
+
+<p>
+  Unify <b>Codex</b>, <b>Claude Code</b>, <b>Antigravity</b>, <b>Pi</b>, <b>Grok</b>, and 19+ coding agents in one workbench —<br />
+  ships with a standalone desktop app (no official Codex Desktop required), optionally enhances the official client, and syncs live across Web, Mobile, and remote machines.
 </p>
+
+<p>
+  <b><a href="#download--install">Download CodexHost</a></b> &nbsp;·&nbsp;
+  <b><a href="https://chost.dev/en">Website →</a></b> &nbsp;·&nbsp;
+  <a href="#微信交流群">微信交流群</a>
+</p>
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-hero-en-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-hero-en-light.png" />
+  <img src="docs/imgs/readme-hero-en-light.png" alt="CodexHost desktop workbench with Sidebar Thread Tree and parallel multi-agent delegation across Codex, Claude Code, and Grok" width="100%" />
+</picture>
+
 </div>
 
-<p align="center">
-  <strong>快速导航：</strong>
-  <a href="#界面预览">界面预览</a> •
-  <a href="#快速使用">快速使用</a> •
-  <a href="#功能状态">功能状态</a> •
-  <a href="#跨-agent-协作">跨 Agent 协作</a> •
-  <a href="#远程连接-harness">远程连接</a> •
-  <a href="#加入交流群">加入交流群</a> •
-  <a href="#开发">开发</a>
-</p>
+---
 
+<a id="sponsors"></a>
 
-## 界面预览
+<details open>
+<summary><b>Sponsors</b></summary>
 
-无需切换应用，**Pi、Claude Code、OpenCode、OMP、Grok Build 和 DeepSeek Harness** 都可以在同一个 Codex Desktop 窗口中直接使用。
+<br />
 
-https://github.com/user-attachments/assets/c48192d7-23ff-4f6e-b61a-6345a655bb76
-
-### 界面
-
-<div align="center">
-  <img width="90%" src="docs/imgs/codexhost-interface-overview.png" alt="Pi、Claude Code、OpenCode、Oh My Pi、Grok Build 和 DeepSeek Harness 作为独立 Thread 运行在 Codex Desktop 中">
-</div>
-
-## 快速使用
-
-**使用 npm**
-
-> 支持 macOS、Windows 和 [x64/ARM64 Linux](docs/linux.zh-CN.md)。
-
-```bash
-npm install -g @codexhost/cli
-codexhost
-```
-
-**或下载** [安装包](https://github.com/BytePioneer-AI/codex-host/releases)（macOS、Windows）
-
-<details>
-<summary>安装问题排查</summary>
-
-**macOS** - Apple 验证问题
-
-首次打开时如提示应用无法验证，请执行：
-
-```bash
-xattr -dr com.apple.quarantine /Applications/codexhost.app
-```
-
-**Windows** - 绿色解压版 Codex Desktop
-
-如使用绿色版本，将 `CODEXHOST_INSTALL_ROOT` 设置为 Codex Desktop 的解压目录：
-
-```powershell
-[Environment]::SetEnvironmentVariable("CODEXHOST_INSTALL_ROOT", "D:\CodexPortable", "User")
-```
-
-然后完全退出 Codex Desktop，重新打开终端并启动 codexhost。
+<table>
+<tr>
+<td width="160" align="center"><a href="https://vibeapi.cc/sign-up?aff=AOYp"><img src="docs/imgs/sponsors/vibeapi.jpg" alt="VibeAPI" width="145" /></a></td>
+<td>Thanks to <b>VibeAPI</b> for sponsoring CodexHost! Built for developers and teams, VibeAPI provides unified access to Codex, Claude, and leading AI models with a traceable self-managed account pool, 99.9% SLA, 95%+ cache hit rate, 24/7 human support, and enterprise invoicing. <a href="https://vibeapi.cc/sign-up?aff=AOYp">Learn more about VibeAPI →</a></td>
+</tr>
+<tr>
+<td width="160" align="center"><a href="https://mtnapi.com/r/chosde"><img src="docs/imgs/sponsors/mtnapi.png" alt="Mountains API" width="145" /></a></td>
+<td>Thanks to <b>Mountains API</b> for sponsoring CodexHost! Try Mountains API to access ChatGPT models at lower prices. Check in daily to earn credits, and look out for occasional top-up deals. Sign up now and submit a support ticket to claim 1.00 in API credit! <a href="https://mtnapi.com/r/chosde">Sign up for Mountains API →</a></td>
+</tr>
+</table>
 
 </details>
 
-### 交互展示
+---
+
+## Key Capabilities
+
+<table>
+<tr>
+
+<td width="25%" valign="top">
+
+### Lightweight & Synced
+
+Ships with a lightweight standalone app and also enhances official Codex Desktop.
+
+Standalone, official Desktop, Web, and mobile stay live-synced in real time.
+
+</td>
+
+<td width="25%" valign="top">
+
+### Real Agent Teamwork
+
+Type `#` to dispatch parallel native child sessions that report back automatically.
+
+Hand off full context across agents mid-task.
+
+</td>
+
+<td width="25%" valign="top">
+
+### Multi-Machine Delegation
+
+One-click two-way mesh across Mac, Linux, and Windows — agents on different machines delegate tasks directly to each other.
+
+Approve and steer from your phone anywhere.
+
+</td>
+
+<td width="25%" valign="top">
+
+### Native First-Class
+
+Built on each agent's native **SDK / RPC**; even over **ACP**, native APIs and CLIs fill in full capabilities.
+
+Reuses your local logins—no extra account or third-party proxy.
+
+</td>
+
+</tr>
+</table>
+
+---
+
+<a id="download--install"></a>
+
+## Download & Install
+
+### 1. Installers & Apps (Recommended)
+
+<table>
+<tr>
+<td width="50%" align="center">
+
+[**Download from Website (Recommended) →**](https://chost.dev/en/download)<br /><sub>macOS · Windows · Linux · Android · iOS (PWA)</sub>
+
+</td>
+<td width="50%" align="center">
+
+[**GitHub Releases →**](https://github.com/BytePioneer-AI/codex-host/releases/latest)<br /><sub>All release binaries · <a href="docs/platforms/linux/linux.md">Linux Guide</a></sub>
+
+</td>
+</tr>
+</table>
+
+Windows WinGet: `winget install --id BytePioneer-AI.CodexHost --exact`
+
+macOS one-line install (recommended, no Gatekeeper prompt):
+
+```bash
+curl -fsSL https://chost.dev/install.sh | bash
+```
+
+> [!NOTE]
+> **macOS manual `.dmg` shows "App can't be verified"**: run `xattr -dr com.apple.quarantine /Applications/codexhost.app`, or click **Open Anyway** in **System Settings → Privacy & Security**.
+> **Keep macOS permissions across updates**: enable **Keep macOS permissions after updates** in **Settings → Updates**.
+
+### 2. npm
+
+```bash
+npm install -g @codexhost/cli
+```
+
+```bash
+codexhost          # Launch desktop (standalone app or enhanced official Codex Desktop)
+codexhost app      # Open the lightweight standalone app directly
+codexhost web      # Start local Web UI
+codexhost web pair # Set up remote access on a server or over SSH
+codexhost status   # Check service status
+codexhost update   # Upgrade to the latest release
+codexhost shortcut install|remove|status  # Manage macOS/Windows desktop icon
+codexhost stop     # Stop background services (run before npm reinstall)
+```
+
+<details>
+<summary><b>More troubleshooting (Local Console / Windows portable Codex Desktop)</b></summary>
+
+<br />
+
+- **Launch failed or official Codex Desktop opened without CodexHost**: run `codexhost console` (Windows: Start Menu → `codexhost console`) to open `http://127.0.0.1:4399/` for logs, version detection, and updates.
+- **Windows: portable unpacked Codex Desktop**: set `CODEXHOST_INSTALL_ROOT` to your unpacked directory, exit all running processes, reopen your terminal, and run `codexhost`:
+  ```powershell
+  [Environment]::SetEnvironmentVariable("CODEXHOST_INSTALL_ROOT", "D:\CodexPortable", "User")
+  ```
+
+</details>
+
+---
+
+## One Host, Three Ways to Work
+
+A single local Host keeps sessions, approvals, queues, and extensions as one source of truth across every client:
+
+<table>
+<tr>
+
+<td width="33%" valign="top">
+
+### Lightweight Standalone App
+
+**Ready out of the box, lighter footprint.**
+
+Native Tauri desktop client that works on macOS, Windows, and Linux without requiring official Codex Desktop.
+
+</td>
+
+<td width="33%" valign="top">
+
+### Official Codex Enhanced
+
+**Keep your habits, multiply your agents.**
+
+Enhances official Codex Desktop non-invasively without modifying its installer—preserving native diff review, worktrees, and approvals.
+
+</td>
+
+<td width="33%" valign="top">
+
+### Web & Mobile
+
+**Stay in reach away from your desk.**
+
+Full responsive Web UI paired with the native Android APK and iOS PWA to inspect progress, approve commands, and reply anywhere.
+
+</td>
+
+</tr>
+</table>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-ch-desktop-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-ch-desktop-en-light.png" />
+    <img src="docs/imgs/readme-ch-desktop-en-light.png" alt="Lightweight CodexHost standalone desktop app sharing the same local Host with official Codex Desktop, syncing the exact same sessions, delegation trees, and inline # agent chips" width="100%" />
+  </picture>
+  <sub>Lightweight CodexHost standalone desktop app — shares one local Host with the Codex Desktop view above, syncing the exact same sessions, delegation trees, and live status in real time.</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-mobile-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-mobile-en-light.png" />
+    <img src="docs/imgs/readme-feat-mobile-en-light.png" alt="CodexHost Mobile UI (Android APK & iOS PWA) syncing workspace delegation trees, live multi-agent replies, and one-tap cross-agent handoff" width="100%" />
+  </picture>
+  <sub><b>Mobile Companion (Android APK / iOS PWA)</b> — browse workspaces &amp; delegation trees, review multi-agent updates, and trigger cross-agent handoffs right from your phone.</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-diagram-arch-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-diagram-arch-en-light.svg" />
+    <img src="docs/imgs/readme-diagram-arch-en-light.svg" alt="CodexHost Architecture: One Shared Local Host syncing Standalone App, Official Codex Desktop, Web, and Mobile" width="100%" />
+  </picture>
+</p>
+
+---
+
+## Multi-Agent Teamwork: Delegate & Hand Off
+
+When one agent isn't enough—or different tasks fit different models—type `#` in the composer to spin up isolated native child sessions in parallel, or use **[Cross-Harness Handoff](docs/architecture/cross-harness-handoff.md)** to transfer full conversation context cleanly to another agent mid-thread.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-diagram-teamwork-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-diagram-teamwork-en-light.svg" />
+    <img src="docs/imgs/readme-diagram-teamwork-en-light.svg" alt="Multi-Agent Parallel Delegation and Lossless Cross-Agent Handoff" width="100%" />
+  </picture>
+</p>
+
+> Ask `#claude-code` to review this diff independently and call out compatibility risks.  
+> Ask `#grok` to audit concurrency and edge-case risks in this module.  
+> Ask `#antigravity` to build the frontend view and update the docs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-hash-menu-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-hash-menu-en-light.png" />
+    <img src="docs/imgs/readme-feat-hash-menu-en-light.png" alt="Type # in the composer to summon all locally detected coding agents (Codex, Antigravity CLI, Claude Code, DeepSeek Harness, Grok, OpenCode, Pi) for parallel delegation" width="100%" />
+  </picture>
+  <sub>Type <code>#</code> to summon every locally available agent (Codex, Antigravity CLI, Claude Code, DeepSeek Harness, Grok, OpenCode, Pi, and more) and delegate parallel child sessions right from the composer.</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-handoff-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-handoff-en-light.png" />
+    <img src="docs/imgs/readme-feat-handoff-en-light.png" alt="One-click Cross-Agent Context Handoff modal transferring full conversation context from Codex to Grok 4.6" width="100%" />
+  </picture>
+  <sub><b>Cross-Agent Context Handoff</b> — pick a target agent and model on any turn to continue with full conversation context intact.</sub>
+</p>
+
+---
+
+## Native Workbench: Diff Review, Plugins & Usage
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-diff-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-diff-en-light.png" />
+    <img src="docs/imgs/readme-feat-diff-en-light.png" alt="Native Git Diff review side-by-side with multi-agent conversation, showing unstaged changes (+604 -12), syntax-highlighted hunks, and changed files tree" width="100%" />
+  </picture>
+  <sub><b>Native Git Diff Review</b> — inspect unstaged changes (<code>+604 -12</code>), changed files tree, and line-by-line hunks right next to active multi-agent sessions, with one-click stage or revert.</sub>
+</p>
 
 <table>
   <tr>
-    <td colspan="2" valign="top">
-      <p><strong>完整工作界面</strong></p>
-      <div align="center">
-        <img width="90%" src="docs/imgs/codexhost-full-workspace.png" alt="Codex Desktop 中 codexhost 的完整工作界面，展示项目结构、对话区域和多个 Agent 选择器">
-      </div>
-    </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
-      <p><strong>Agent 与 Model 选择</strong></p>
-      <img src="docs/imgs/agent-harness-selector.png" alt="提交前选择真正执行任务的 Agent 与 Model，Codex、Pi、Claude Code、OpenCode、DeepSeek Harness、Grok 和 Oh My Pi 均可选择">
+      <p><strong>Cross-Client Plugin Marketplace</strong><br /><sub>Install themes, MCP Sync Hub, Sidebar Thread Tree, and Context Insights across both Codex Desktop and CH Web</sub></p>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-plugins-en-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-plugins-en-light.png" />
+        <img src="docs/imgs/readme-feat-plugins-en-light.png" alt="CodexHost Plugin Center Marketplace for Codex Desktop and CH Web" />
+      </picture>
     </td>
     <td width="50%" valign="top">
-      <p><strong>Usage 与费用信息</strong></p>
-      <img src="docs/imgs/usage-panel.png" alt="Usage 面板展示上下文、缓存命中与费用估算">
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" valign="top">
-      <img src="docs/imgs/grok-usage-limits.png" alt="五小时与七天窗口的剩余额度和重置时间">
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" valign="top">
-      <p><strong>Mermaid 图表可视化渲染</strong></p>
-      <div align="center">
-        <img width="90%" src="docs/imgs/codex-vs-pi-agent-tui.png" alt="Pi + Codex Desktop 与 Pi Agent TUI 的 Mermaid 图表可视化渲染对比">
-      </div>
+      <p><strong>Unified Multi-Agent Usage & Cost</strong><br /><sub>Track spend, tokens, cache hit rate, and trends across Codex, Grok, Claude Code, and OpenCode — exportable to CSV</sub></p>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-usage-en-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-usage-en-light.png" />
+        <img src="docs/imgs/readme-feat-usage-en-light.png" alt="Unified multi-agent usage dashboard showing spend, total tokens, cache hit rate, and per-harness breakdown" />
+      </picture>
     </td>
   </tr>
 </table>
 
-## 功能状态
+---
 
-| 能力 | <a href="https://openai.com/codex/"><img alt="Codex" src="docs/imgs/badge-codex.svg" /></a> | <a href="https://pi.dev/"><img alt="Pi" src="https://img.shields.io/badge/Pi-000000?logo=pi&logoColor=white" /></a> | <a href="https://github.com/can1357/oh-my-pi"><img alt="Oh My Pi" src="docs/imgs/badge-omp-v5.svg" /></a> | <a href="https://code.claude.com/docs/en/quickstart"><img alt="Claude Code" src="https://img.shields.io/badge/Claude_Code-D97757?logo=claudecode&logoColor=white" /></a> | <a href="https://opencode.ai/docs/"><img alt="OpenCode" src="docs/imgs/badge-opencode.svg" /></a> | <a href="https://grok.com/"><img alt="Grok" src="https://img.shields.io/badge/Grok-000000?logo=x&logoColor=white" /></a> | <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DeepSeek Harness" src="https://img.shields.io/badge/DeepSeek-4D6BFE?logo=deepseek&logoColor=white" /></a> | <a href="https://antigravity.google/product/antigravity-cli"><img alt="AGY" src="docs/imgs/badge-agy.svg" /></a> |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 流式回复 | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 工具状态 | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Edit Diff | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅* |
-| 提问 / 取消 | 原生 | ✅ | — / ✅ | ✅ | ✅ | ✅ | ✅ | — / ✅ |
-| Model / Thinking 选择 | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 工具审批 | 原生 | ✅ | — | ✅ | ✅ | ✅ | ✅ | — |
-| 权限模式 | 原生 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Agent 间任务协作 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Usage | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Fork | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| 上下文压缩 | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| 斜杠命令 | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅* |
-| 修订上一条消息 | 原生 | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+## Multi-Machine Mesh & Cross-Node Delegation
 
-> **Antigravity 当前状态：**接入仍在完善中。Turn 已显式传递 `--cwd <thread-cwd>`，将 AGY 的 workspace 对齐到 Thread 工作目录；若 AGY 仍将写入限制在 scratch 目录，可在 `~/.gemini/antigravity-cli/settings.json` 的 `permissions.allow` 中按项目预放行（详见 `docs/antigravity-integration.md`）。
->
-> \* AGY 的 Edit Diff 由 Adapter 在工具步骤结束后向 agy 的 Language Server 认领实际 Code Action 生成；若 Language Server 不可达而无法读到已应用的补丁，该步骤保持为 Tool Execution 卡片，不伪造空 File Change。斜杠命令通过 CLI 的 print 模式（`--print=/<command>`）执行，仅限 `/help`、`/config`、`/permissions`、`/hooks`、`/usage` 等由 CLI 自身应答的只读命令。
+More than viewing another computer remotely — with **one-click bidirectional mesh**, your Mac, Linux servers, and Windows rigs form a live peer network where **agents on different machines delegate work directly to each other**. For example, Codex on your laptop can dispatch builds to Claude Code on a Linux GPU box and compatibility checks to Grok on a Windows test rig, streaming results back automatically.
 
-## 跨 Agent 协作
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-mesh-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-mesh-en-light.png" />
+    <img src="docs/imgs/readme-feat-mesh-en-light.png" alt="CodexHost Remote Hosts and 4-node bidirectional mesh topology linking Local, Linux GPU Server, Windows Test Rig, and Mac Studio for cross-machine agent delegation" width="100%" />
+  </picture>
+  <sub><b>Live Multi-Machine Connection Topology</b> — link Local, Linux GPU Server, Windows Test Rig, and Mac Studio with one-click bidirectional peering so agents delegate seamlessly across machines.</sub>
+</p>
 
-你可以让当前 Agent 把独立任务交给另一个 Harness。例如：
-
-> 让 `claude-code` 独立审查这次修改，并指出兼容性风险。
->
-> 让 `pi` 调查这个测试为什么偶发失败。
->
-> 让 `omp` 实现这个功能，我继续整理文档。
->
-> 让 `opencode` 在独立 Thread 中验证这个修复，并运行相关测试。
-
-CodexHost 会为目标 Harness 创建独立的 Native Session。委派会话将出现在 Codex Desktop 的会话列表中，你可以随时打开、查看进度或继续对话。
+- **[Multi-Machine Interconnection & Cross-Node Delegation](docs/product/multi-remote-peers.md)**: Bring Macs, Linux servers, and Windows workstations into one unified sidebar over LAN, Tailscale, or encrypted Relay with bidirectional peering.
+- **[Scan-to-Connect Mobile Access](docs/product/web-remote-access.md)**: Connect with zero port forwarding and keep approving or steering from your phone; deploy a **[Self-Hosted Relay](docs/product/self-hosted-relay.md)** whenever compliance requires it.
+- **Local-First Privacy**: Your code, threads, and agent credentials stay on your own machines and connect directly to official providers—never proxied through third-party servers.
 
 <details>
-<summary><h3 id="远程连接-harness">远程连接 Harness</h3></summary>
+<summary><b>Advanced: SSH Remote & Windows Remote Control</b></summary>
 
+<br />
 
-在本机的 Codex Desktop 中使用远程节点上的 Harness，在远程机器执行任务，同时继续使用 Codex Desktop 的统一界面。两端需要安装相同版本的 codexhost。
-
-**支持两种连接方式：**
-
-#### 1️⃣ SSH 远程（推荐用于 Mac/Linux 服务器）
-
-通过 SSH 连接并控制其他开发节点上的 Harness，需要 Codex Desktop 原生 SSH 工作区。
-
-| 客户端 ↓ / 远程 Host → | macOS | Linux | Windows |
-| --- | --- | --- | --- |
-| macOS | ✅ | ✅ | ❌ |
-| Linux | ✅ | ✅ | ❌ |
-| Windows | ✅ | ✅ | ❌ |
-
-在 SSH 远程主机上执行：
-
-```bash
-npm install -g @codexhost/cli
-codexhost remote install
-codexhost remote start
-codexhost remote status
-```
-
-然后通过本地 codexhost 启动 Codex Desktop，打开 SSH 工作区，在远程输入框的 Agent/Model 选择器中选择目标 Harness。
-
-[查看 SSH 配置、诊断与卸载文档 →](docs/remote-ssh-host.zh-CN.md)
-
-#### 2️⃣ Remote Control 远程（实验 · 推荐用于 Windows）
-
-Windows 作为被控 Host 时，可以保留 Codex Desktop 官方配对、账号认证和 relay，在另一台已配对电脑的 Codex Desktop 中使用 Windows 上的 Harness。需先确保官方 Remote Control 已经可以运行原生 Codex 任务。
-
-这条链路不新增公网服务或 TCP 端口；Harness 凭据仍保留在被控 Windows 上。
-
-[查看 Remote Control 配置、传输边界与诊断文档 →](docs/remote-control-host.zh-CN.md)
+You can also reuse official Codex Desktop remote channels to control agents on another machine (both sides must run the same CodexHost version):
+- **macOS / Linux (SSH Remote)**: run `codexhost remote install && codexhost remote start` on the remote host — see [SSH Remote Guide →](docs/platforms/remote/remote-ssh-host.md)
+- **Windows (Remote Control · Experimental)**: reuses official Remote Control pairing without opening public ports — see [Remote Control Guide →](docs/platforms/remote/remote-control-host.md)
 
 </details>
 
+---
+
+<a id="supported-agents"></a>
+
+## Supported Agents
+
+Native **Codex** plus **19+ preinstalled coding agents** connected through official SDKs, RPC, and [ACP](https://agentclientprotocol.com/)—reusing the CLIs and credentials already logged in on your machine:
+
+<p align="center">
+  <a href="https://openai.com/codex/"><img alt="Codex" src="docs/imgs/badge-codex.svg" /></a>
+  <a href="https://code.claude.com/docs/en/quickstart"><img alt="Claude Code" src="https://img.shields.io/badge/Claude_Code-D97757?logo=claudecode&logoColor=white" /></a>
+  <a href="https://pi.dev/"><img alt="Pi" src="https://img.shields.io/badge/Pi-000000?logo=pi&logoColor=white" /></a>
+  <a href="https://opencode.ai/docs/"><img alt="OpenCode" src="docs/imgs/badge-opencode.svg" /></a>
+  <a href="https://grok.com/"><img alt="Grok" src="https://img.shields.io/badge/Grok-000000?logo=x&logoColor=white" /></a>
+  <a href="https://github.com/can1357/oh-my-pi"><img alt="Oh My Pi" src="docs/imgs/badge-omp-v5.svg" /></a><br />
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DSH" src="https://img.shields.io/badge/DSH-4D6BFE?logo=deepseek&logoColor=white" /></a>
+  <a href="https://github.com/QwenLM/qwen-code"><img alt="Qwen Code" src="https://img.shields.io/badge/Qwen_Code-6950EF?logo=qwen&logoColor=white" /></a>
+  <a href="https://docs.devin.ai/cli"><img alt="Devin" src="docs/imgs/badge-devin.svg" /></a>
+  <a href="https://antigravity.google/product/antigravity-cli"><img alt="AGY" src="docs/imgs/badge-agy.svg" /></a>
+  <a href="https://kiro.dev/docs/cli/"><img alt="Kiro CLI" src="docs/imgs/badge-kiro.svg" /></a>
+  <a href="https://www.codebuddy.cn/home/"><img alt="CodeBuddy" src="docs/imgs/badge-codebuddy.svg" /></a><br />
+  <a href="https://www.workbuddy.ai/docs/workbuddy/Quickstart"><img alt="WorkBuddy" src="docs/imgs/badge-workbuddy.svg" /></a>
+  <a href="https://cursor.com/docs/cli/overview"><img alt="Cursor" src="docs/imgs/badge-cursor.svg" /></a>
+  <a href="https://hermes-agent.nousresearch.com/docs"><img alt="Hermes" src="docs/imgs/badge-hermes.svg" /></a>
+  <a href="https://qoder.com/cli"><img alt="Qoder" src="docs/imgs/badge-qoder.svg" /></a>
+  <a href="https://moonshotai.github.io/kimi-code/"><img alt="Kimi Code" src="docs/imgs/badge-kimi.svg" /></a>
+  <a href="https://zcode.z.ai/"><img alt="ZCode" src="docs/imgs/badge-zcode.svg" /></a>
+  <a href="docs/harnesses/copilot/copilot-harness-integration.md"><img alt="GitHub Copilot" src="https://img.shields.io/badge/Copilot-181717?logo=githubcopilot&logoColor=white" /></a>
+  <a href="docs/harnesses/doubao/doubao-harness-integration.md"><img alt="Doubao" src="https://img.shields.io/badge/Doubao-3C6CF0" /></a>
+</p>
+
+<p align="center">
+  <a href="docs/harnesses/capability-boundaries.md"><strong>Capability Boundaries →</strong></a> &nbsp;·&nbsp;
+  <a href=".agents/skills/codexhost-add-harness/SKILL.md">Build a custom Harness →</a>
+</p>
+
+---
+
+<a id="微信交流群"></a>
+
+## 微信交流群
+
+- **微信交流群**：扫码加入微信交流群；也可添加个人微信 `a28417416`（备注「CodexHost」）拉你进群。
+- **GitHub**: Report bugs or request new agent adapters via [Issues](https://github.com/BytePioneer-AI/codex-host/issues), and share workflows or ideas in [Discussions](https://github.com/BytePioneer-AI/codex-host/discussions).
+
+<p align="center">
+  <img width="210" alt="WeChat Group QR Code" src="docs/imgs/wechat-group-qrcode.jpg" />
+</p>
+
 <details>
-<summary><h3>怎么做的</h3></summary>
+<summary><b>Build from Source & Development</b></summary>
 
-多数「多 Agent 客户端」通过 [ACP](https://agentclientprotocol.com/) 协议接入不同 Harness。接入快，但工具、审批、权限、Diff、提问等原生能力会先被削平。
+<br />
 
-CodexHost 尽量不走这条路：
-
-- **Desktop 侧**：用 CDP / Electron Inspector 在官方 Codex Desktop 上增强 Agent 选择与会话界面，不重做聊天壳，也不改官方安装包
-- **协议侧**：用 CLI Shim 透明接入官方 app-server；Codex 请求原样转发
-- **Harness 侧**：按各自原生接口接入。Pi 走官方 RPC，Claude Code 走 Agent SDK / CLI，再投影到 Desktop 已有的流式输出、工具、Diff、审批和提问
-- **编排侧**：为被委派的 Harness 创建独立 Native Session 与普通可写 Thread，并单独保存委派关系。创建与结果观察彼此分离，发起方显式选择读取、等待或后台运行
-
-目标是保真，不只「能聊」。流式、工具状态、可靠 Patch、原生审批和提问，都尽量来自 Harness 自己，而不是 Host 猜测或伪造。
-
-</details>
-
-## 加入交流群
-
-<table align="center">
-  <tr>
-    <td>
-      <strong>加入交流群</strong><br />
-      <sub>对 CodexHost 用法、功能感兴趣的开发者可以扫码加入微信群交流。</sub>
-      <ul>
-        <li><sub>安装问题可以加群询问</sub></li>
-        <li><sub>功能建议与反馈</sub></li>
-        <li><sub>开发问题讨论</sub></li>
-        <li><sub>Bug 问题建议提交 <strong>issue</strong></sub></li>
-      </ul>
-      <sub><strong>欢迎一起贡献~ </strong></sub>
-    </td>
-    <td align="center">
-      <img width="230" alt="7ba6eda891ba4c8d091f2a71a8b8e81d" src="https://github.com/user-attachments/assets/e40b162e-a961-43ac-9728-af59890c4d72" />
-    </td>
-  </tr>
-</table>
-
-## 开发
-
-环境要求：官方 Codex Desktop、Node.js 22.19+ 或 24、Rust。
+Requirements: Node.js 22.19+ or 24, Rust (plus official Codex Desktop if developing the enhanced desktop mode). See [CONTRIBUTING.md](CONTRIBUTING.md) and [Repository Maintenance](docs/operations/repository-maintenance.md).
 
 ```bash
 git clone https://github.com/BytePioneer-AI/codex-host
 cd codex-host
 npm ci
-npm start
+npm run start:app   # Launch standalone Desktop
 ```
 
-## 鸣谢
+| Command | Purpose |
+| :--- | :--- |
+| `npm run start:app` | Build and launch standalone Desktop |
+| `npm run start:web` | Build and launch standalone Web UI (hot reload enabled) |
+| `npm start` | Build and launch official Codex Desktop enhanced mode |
+| `npm stop` | Stop local codexhost background services for the current user |
 
-- 感谢 [LINUX DO](https://linux.do/) 社区一直以来的支持。
-- 感谢 [Paseo](https://github.com/getpaseo/paseo) 项目在多 Harness 接入思路与架构设计方面带来的启发与参考。
+</details>
+
+---
+
+## Acknowledgements & Contributors
+
+Thanks to the [LINUX DO](https://linux.do/) community, [Paseo](https://github.com/getpaseo/paseo) (multi-harness architecture inspiration), [DSH (DeepSeek Harness)](https://github.com/deepseek-ai/deepseek-harness) (Web UI foundation), and everyone contributing to CodexHost.
+
+<a href="https://github.com/BytePioneer-AI/codex-host/graphs/contributors">
+  <img alt="CodexHost Contributors" src="https://contrib.rocks/image?repo=BytePioneer-AI/codex-host" />
+</a>
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=bytepioneer-ai%2Fcodex-host&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=bytepioneer-ai/codex-host&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=bytepioneer-ai/codex-host&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=bytepioneer-ai/codex-host&type=date&legend=top-left" />
+  </picture>
+</a>
+
+## License
+
+Released under the [LGPL-3.0](LICENSE) License.

@@ -19,6 +19,20 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Only locally classified handshake facts are safe to include in private-channel diagnostics. */
+export class PrivateOfficialHandshakeError extends Error {
+  constructor(cause: unknown) {
+    const message = errorMessage(cause);
+    const status = /^Unexpected server response: ([1-5]\d{2})$/u.exec(message)?.[1];
+    const reason = status
+      ? `HTTP ${status}`
+      : message === "Opening handshake has timed out"
+        ? "timeout"
+        : "transport unavailable";
+    super(`Private official connection failed (${reason})`);
+  }
+}
+
 /**
  * Adapts one native app-server WebSocket client to the LF-delimited streams
  * consumed by AppServerHost. Every remote Desktop client gets its own socket,
@@ -27,7 +41,11 @@ function errorMessage(error: unknown): string {
  */
 export async function createRemoteOfficialAppServerConnection(
   endpoint: string,
+  options: { capabilityToken?: string; handshakeTimeoutMs?: number } = {},
 ): Promise<OfficialAppServerConnection> {
+  const describeError = options.capabilityToken
+    ? (): string => "Private official connection failed"
+    : errorMessage;
   const stdout = new PassThrough();
   const stderr = new PassThrough();
   const closed = Promise.withResolvers<OfficialAppServerExit>();
@@ -37,10 +55,17 @@ export async function createRemoteOfficialAppServerConnection(
   let outputPaused = false;
 
   const webSocketOptions = {
-    maxPayload: 128 * 1024 * 1024,
+    // This private native listener can return large history pages, including
+    // images. Match stdio instead of retiring the connection at an arbitrary
+    // response size; ws uses zero for an unlimited payload.
+    maxPayload: 0,
     // The native Codex daemon client uses tokio-tungstenite without offering
     // permessage-deflate. Keep the same handshake for every private listener.
     perMessageDeflate: false,
+    handshakeTimeout: options.handshakeTimeoutMs,
+    ...(options.capabilityToken === undefined
+      ? {}
+      : { headers: { Authorization: `Bearer ${options.capabilityToken}` } }),
   } as const;
   let socket: WebSocket;
   if (endpoint.startsWith("ws://")) {
@@ -71,7 +96,7 @@ export async function createRemoteOfficialAppServerConnection(
 
   const fail = (error: Error): void => {
     if (settled) return;
-    stderr.write(`codexhost shared official connection: ${error.message}\n`);
+    stderr.write(`codexhost shared official connection: ${describeError(error)}\n`);
     if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
       socket.terminate();
     }
@@ -102,7 +127,7 @@ export async function createRemoteOfficialAppServerConnection(
       })().then(
         () => callback(),
         (error: unknown) => {
-          const cause = error instanceof Error ? error : new Error(String(error));
+          const cause = new Error(describeError(error));
           fail(cause);
           callback(cause);
         },
@@ -120,7 +145,7 @@ export async function createRemoteOfficialAppServerConnection(
     },
   });
   stdin.on("error", (error) => {
-    if (!settled) stderr.write(`codexhost shared official connection: ${error.message}\n`);
+    if (!settled) stderr.write(`codexhost shared official connection: ${describeError(error)}\n`);
   });
 
   const opened = new Promise<void>((resolve, reject) => {
@@ -151,11 +176,12 @@ export async function createRemoteOfficialAppServerConnection(
     }
   });
   socket.on("error", (error) => {
-    if (!settled) stderr.write(`codexhost shared official connection: ${error.message}\n`);
+    if (!settled) stderr.write(`codexhost shared official connection: ${describeError(error)}\n`);
   });
   socket.once("close", (code, reason) => {
     const normal = code === 1000 || closeRequested;
-    const detail = reason.length > 0 ? `: ${reason.toString("utf8")}` : "";
+    const detail =
+      !options.capabilityToken && reason.length > 0 ? `: ${reason.toString("utf8")}` : "";
     finish({
       code: normal ? 0 : 1,
       signal: null,
@@ -172,9 +198,10 @@ export async function createRemoteOfficialAppServerConnection(
     finish({
       code: null,
       signal: null,
-      error: error instanceof Error ? error : new Error(String(error)),
+      error: new Error(describeError(error)),
     });
-    throw new Error(`Shared official app-server connection failed: ${errorMessage(error)}`);
+    if (options.capabilityToken) throw new PrivateOfficialHandshakeError(error);
+    throw new Error(`Shared official app-server connection failed: ${describeError(error)}`);
   }
 
   return {
