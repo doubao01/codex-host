@@ -361,6 +361,102 @@ export interface RendererSettingsMessages {
   readonly aboutConsoleOpening: string;
   readonly aboutConsoleFailed: string;
   readonly pageLabels: Readonly<Record<DefaultRendererSettingsPageId, string>>;
+  // [fork:model-services] restored after upstream merge — 61 entries
+  readonly connectionErrorCode: string;
+  readonly connectionRetryable: string;
+  readonly connectionFailureStage: string;
+  readonly connectionDuration: string;
+  readonly connectionDiagnostic: string;
+  readonly connectionOpenInstallation: string;
+  readonly updateWindowsManualRequired: string;
+  readonly updateWindowsNpmDescription: string;
+  readonly agentsDescription: string;
+  readonly agentsEmpty: string;
+  readonly agentsReset: string;
+  readonly modelServicesDescription: string;
+  readonly modelServicesGatewayTitle: string;
+  readonly modelServicesGatewayEndpointLabel: string;
+  readonly modelServicesGatewayDefaultRouteLabel: string;
+  readonly modelServicesGatewayNotConfigured: string;
+  readonly modelServicesNewThreadNote: string;
+  readonly modelServicesSourcesTitle: string;
+  readonly modelServicesAddProvider: string;
+  readonly modelServicesEditProvider: string;
+  readonly modelServicesProviderWireFormat: string;
+  readonly modelServicesWireFormatOpenAiChat: string;
+  readonly modelServicesWireFormatOpenAiResponses: string;
+  readonly modelServicesWireFormatAnthropic: string;
+  readonly modelServicesProviderName: string;
+  readonly modelServicesBindModel: string;
+  readonly modelServicesModelSettings: string;
+  readonly modelServicesApplyModel: string;
+  readonly modelServicesModelName: string;
+  readonly modelServicesDisplayName: string;
+  readonly modelServicesContextLength: string;
+  readonly modelServicesOutputLength: string;
+  readonly modelServicesInherit: string;
+  readonly modelServicesReasoning: string;
+  readonly modelServicesReasoningEnabled: string;
+  readonly modelServicesReasoningDisabled: string;
+  readonly modelServicesReasoningDefault: string;
+  readonly modelServicesReasoningLow: string;
+  readonly modelServicesReasoningMedium: string;
+  readonly modelServicesReasoningHigh: string;
+  readonly modelServicesVision: string;
+  readonly modelServicesVisionOn: string;
+  readonly modelServicesVisionOff: string;
+  readonly modelServicesDiscoverModels: string;
+  readonly modelServicesDiscoveryReady: string;
+  readonly modelServicesDiscoveryEmpty: string;
+  readonly modelServicesDiscoveryHint: string;
+  readonly modelServicesListEmpty: string;
+  readonly modelServicesListNoMatch: string;
+  readonly modelServicesDefaultBadge: string;
+  readonly modelServicesSetDefault: string;
+  readonly modelServicesView: string;
+  readonly modelServicesDeleteAsk: string;
+  readonly modelServicesCancel: string;
+  readonly modelServicesSave: string;
+  readonly modelServicesClose: string;
+  readonly modelServicesBadUrl: string;
+  readonly modelServicesRequired: string;
+  readonly modelServicesBadNumber: string;
+  readonly modelServicesSaved: string;
+  readonly modelServicesProviderBaseUrl: string;
+  readonly modelServicesProviderApiKey: string;
+  readonly modelServicesProviderApiKeyHint: string;
+  readonly modelServicesProviderApiKeySaved: string;
+  readonly modelServicesProviderApiKeyMissing: string;
+  readonly modelServicesApiKeyShow: string;
+  readonly modelServicesApiKeyHide: string;
+  readonly modelServicesModelsTitle: string;
+  readonly modelServicesAddModel: string;
+  readonly modelServicesModelLabelPlaceholder: string;
+  readonly modelServicesContextWindow: string;
+  readonly modelServicesAdvanced: string;
+  readonly modelServicesProviderPath: string;
+  readonly modelServicesPathHint: string;
+  readonly modelServicesInvalidPath: string;
+  readonly modelServicesHeaders: string;
+  readonly modelServicesAddHeader: string;
+  readonly modelServicesHeaderName: string;
+  readonly modelServicesHeaderValue: string;
+  readonly modelServicesHeaderValueSaved: string;
+  readonly modelServicesRemoveHeader: string;
+  readonly modelServicesNoHeaders: string;
+  readonly modelServicesModelsNotFetched: string;
+  readonly modelServicesFetchModels: string;
+  readonly modelServicesFetchingModels: string;
+  readonly modelServicesTest: string;
+  readonly modelServicesTesting: string;
+  readonly modelServicesRemoveProvider: string;
+  readonly modelServicesTestSuccess: string;
+  readonly modelServicesTestFailed: string;
+  readonly modelServicesCandidateRemove: string;
+  readonly modelServicesNoModels: string;
+  readonly modelServicesNoProviders: string;
+  readonly modelServicesSaveFailed: string;
+  readonly modelServicesRequestFailed: string;
 }
 
 const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
@@ -746,6 +842,8 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   aboutConsoleFailed: "The console could not be opened",
   pageLabels: Object.freeze({
     connections: "Agents",
+    agents: "Agent visibility",
+    "model-services": "Model services",
     "mobile-web": "Phone & browser",
     "remote-connections": "Other computers (SSH)",
     appearance: "General",
@@ -757,6 +855,106 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     updates: "Updates",
     about: "About",
   }),
+  // [fork:model-services] restored after upstream merge — 61 entries
+  connectionErrorCode: "Error code",
+  connectionRetryable: "Retryable",
+  connectionFailureStage: "Failure stage",
+  connectionDuration: "Duration",
+  connectionDiagnostic: "Diagnostic",
+  connectionOpenInstallation: "Open official installation page",
+  updateWindowsManualRequired:
+    "Automatic updates are unavailable on Windows. Update manually below.",
+  updateWindowsNpmDescription:
+    "Automatic updates are unavailable on Windows. Quit codexhost and run this command in a terminal:",
+  agentsDescription: "Choose which agents appear in the agent picker. Codex is always available.",
+  agentsEmpty: "No External agents are installed.",
+  agentsReset: "Reset to Default",
+  modelServicesDescription:
+    "Configure the sources models come from. Every source is reached through the local codexhost gateway, so provider keys never leave this device.",
+  modelServicesGatewayTitle: "Local gateway",
+  modelServicesGatewayEndpointLabel: "Endpoint",
+  modelServicesGatewayDefaultRouteLabel: "Default sources",
+  modelServicesGatewayNotConfigured: "No source configured yet.",
+  modelServicesNewThreadNote:
+    "Changes apply to new Threads. Restart the Host to update the Codex native agent.",
+  modelServicesSourcesTitle: "Sources",
+  modelServicesAddProvider: "Add source",
+  modelServicesEditProvider: "Edit source",
+  modelServicesProviderWireFormat: "Wire format",
+  modelServicesWireFormatOpenAiChat: "OpenAI Chat",
+  modelServicesWireFormatOpenAiResponses: "OpenAI Responses",
+  modelServicesWireFormatAnthropic: "Anthropic",
+  modelServicesProviderName: "Remark",
+  modelServicesBindModel: "Bind model",
+  modelServicesModelSettings: "Model",
+  modelServicesApplyModel: "Apply",
+  modelServicesModelName: "Model ID",
+  modelServicesDisplayName: "Display name",
+  modelServicesContextLength: "Context length",
+  modelServicesOutputLength: "Max output",
+  modelServicesInherit: "Inherit",
+  modelServicesReasoning: "Reasoning",
+  modelServicesReasoningEnabled: "Enabled",
+  modelServicesReasoningDisabled: "Disabled",
+  modelServicesReasoningDefault: "Default",
+  modelServicesReasoningLow: "Low",
+  modelServicesReasoningMedium: "Medium",
+  modelServicesReasoningHigh: "High",
+  modelServicesVision: "Image recognition",
+  modelServicesVisionOn: "Enabled",
+  modelServicesVisionOff: "Disabled",
+  modelServicesDiscoverModels: "Fetch models",
+  modelServicesDiscoveryReady: "Found {n} models",
+  modelServicesDiscoveryEmpty: "No models were returned",
+  modelServicesDiscoveryHint: "Fetch the provider's model list, or type an ID.",
+  modelServicesListEmpty: "No models fetched yet",
+  modelServicesListNoMatch: "No match",
+  modelServicesDefaultBadge: "Default",
+  modelServicesSetDefault: "Set as default",
+  modelServicesView: "View",
+  modelServicesDeleteAsk: "Delete {name}?",
+  modelServicesCancel: "Cancel",
+  modelServicesSave: "Save",
+  modelServicesClose: "Close",
+  modelServicesBadUrl: "Enter a valid http(s) URL",
+  modelServicesRequired: "Required",
+  modelServicesBadNumber: "Enter a positive integer",
+  modelServicesSaved: "Saved",
+  modelServicesProviderBaseUrl: "API base URL",
+  modelServicesProviderApiKey: "API token",
+  modelServicesProviderApiKeyHint: "Optional. Leave blank to keep the saved key.",
+  modelServicesProviderApiKeySaved: "Key saved",
+  modelServicesProviderApiKeyMissing: "No key",
+  modelServicesApiKeyShow: "Show",
+  modelServicesApiKeyHide: "Hide",
+  modelServicesModelsTitle: "Models",
+  modelServicesAddModel: "Add model",
+  modelServicesModelLabelPlaceholder: "Label (optional)",
+  modelServicesContextWindow: "Context token",
+  modelServicesAdvanced: "Advanced",
+  modelServicesProviderPath: "Path",
+  modelServicesPathHint: "Linked to the wire format; override for an exact request path.",
+  modelServicesInvalidPath: "Path must start with /",
+  modelServicesHeaders: "Headers",
+  modelServicesAddHeader: "Add header",
+  modelServicesHeaderName: "Header name",
+  modelServicesHeaderValue: "Header value",
+  modelServicesHeaderValueSaved: "Stored value; leave blank to keep",
+  modelServicesRemoveHeader: "Remove header",
+  modelServicesNoHeaders: "No custom headers.",
+  modelServicesModelsNotFetched: "Click “Get models” to load the model list.",
+  modelServicesFetchModels: "Get models",
+  modelServicesFetchingModels: "Getting models...",
+  modelServicesTest: "Test",
+  modelServicesTesting: "Testing...",
+  modelServicesRemoveProvider: "Remove",
+  modelServicesTestSuccess: "Connected",
+  modelServicesTestFailed: "Failed",
+  modelServicesCandidateRemove: "Remove from pool",
+  modelServicesNoModels: "No models returned.",
+  modelServicesNoProviders: "No sources configured yet.",
+  modelServicesSaveFailed: "Remark and API base URL are required.",
+  modelServicesRequestFailed: "Request failed.",
 });
 
 const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
@@ -1116,6 +1314,8 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   aboutConsoleFailed: "控制台打开失败",
   pageLabels: Object.freeze({
     connections: "Agent 与引擎",
+    agents: "Agent 显示",
+    "model-services": "模型服务",
     "mobile-web": "手机与浏览器",
     "remote-connections": "其他电脑（SSH）",
     appearance: "通用",
@@ -1127,6 +1327,104 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
     updates: "更新",
     about: "关于",
   }),
+  // [fork:model-services] restored after upstream merge — 61 entries
+  connectionErrorCode: "错误码",
+  connectionRetryable: "可重试",
+  connectionFailureStage: "失败阶段",
+  connectionDuration: "检查耗时",
+  connectionDiagnostic: "诊断信息",
+  connectionOpenInstallation: "前往官方安装页面",
+  updateWindowsManualRequired: "Windows 暂不支持自动更新，请在下方手动更新。",
+  updateWindowsNpmDescription:
+    "Windows 暂不支持自动更新。请退出 codexhost，在终端运行以下命令完成更新。",
+  agentsDescription: "选择在代理选择器中显示哪些代理。Codex 始终可用。",
+  agentsEmpty: "尚未安装外部 Agent。",
+  agentsReset: "恢复默认",
+  modelServicesDescription:
+    "配置模型的来源。所有来源都经由本地 codexhost 网关转发，供应商密钥不会离开本机。",
+  modelServicesGatewayTitle: "本地网关",
+  modelServicesGatewayEndpointLabel: "端点",
+  modelServicesGatewayDefaultRouteLabel: "默认来源",
+  modelServicesGatewayNotConfigured: "尚未配置来源。",
+  modelServicesNewThreadNote: "更改对新 Thread 生效。重启 Host 以更新 Codex 原生代理。",
+  modelServicesSourcesTitle: "来源",
+  modelServicesAddProvider: "添加来源",
+  modelServicesEditProvider: "编辑来源",
+  modelServicesProviderWireFormat: "接口格式",
+  modelServicesWireFormatOpenAiChat: "OpenAI Chat",
+  modelServicesWireFormatOpenAiResponses: "OpenAI Responses",
+  modelServicesWireFormatAnthropic: "Anthropic",
+  modelServicesProviderName: "备注",
+  modelServicesBindModel: "绑定模型",
+  modelServicesModelSettings: "模型",
+  modelServicesApplyModel: "应用",
+  modelServicesModelName: "模型 ID",
+  modelServicesDisplayName: "显示名称",
+  modelServicesContextLength: "上下文长度",
+  modelServicesOutputLength: "最大输出",
+  modelServicesInherit: "继承",
+  modelServicesReasoning: "推理",
+  modelServicesReasoningEnabled: "已启用",
+  modelServicesReasoningDisabled: "已禁用",
+  modelServicesReasoningDefault: "默认",
+  modelServicesReasoningLow: "低",
+  modelServicesReasoningMedium: "中",
+  modelServicesReasoningHigh: "高",
+  modelServicesVision: "图像识别",
+  modelServicesVisionOn: "已启用",
+  modelServicesVisionOff: "已禁用",
+  modelServicesDiscoverModels: "获取模型",
+  modelServicesDiscoveryReady: "找到 {n} 个模型",
+  modelServicesDiscoveryEmpty: "未返回任何模型",
+  modelServicesDiscoveryHint: "获取供应商的模型列表，或直接输入 ID。",
+  modelServicesListEmpty: "尚未获取模型",
+  modelServicesListNoMatch: "无匹配",
+  modelServicesDefaultBadge: "默认",
+  modelServicesSetDefault: "设为默认",
+  modelServicesView: "查看",
+  modelServicesDeleteAsk: "删除 {name}？",
+  modelServicesCancel: "取消",
+  modelServicesSave: "保存",
+  modelServicesClose: "关闭",
+  modelServicesBadUrl: "请输入有效的 http(s) 地址",
+  modelServicesRequired: "必填",
+  modelServicesBadNumber: "请输入正整数",
+  modelServicesSaved: "已保存",
+  modelServicesProviderBaseUrl: "API 地址",
+  modelServicesProviderApiKey: "API Token",
+  modelServicesProviderApiKeyHint: "可选。留空则保留已保存的密钥。",
+  modelServicesProviderApiKeySaved: "已保存密钥",
+  modelServicesProviderApiKeyMissing: "未设置",
+  modelServicesApiKeyShow: "显示",
+  modelServicesApiKeyHide: "隐藏",
+  modelServicesModelsTitle: "模型",
+  modelServicesAddModel: "添加模型",
+  modelServicesModelLabelPlaceholder: "标签（可选）",
+  modelServicesContextWindow: "上下文 token",
+  modelServicesAdvanced: "高级设置",
+  modelServicesProviderPath: "精确路径",
+  modelServicesPathHint: "与接口格式联动，可覆盖为精确请求路径。",
+  modelServicesInvalidPath: "路径需以 / 开头",
+  modelServicesHeaders: "请求头",
+  modelServicesAddHeader: "添加请求头",
+  modelServicesHeaderName: "请求头名称",
+  modelServicesHeaderValue: "请求头值",
+  modelServicesHeaderValueSaved: "已保存值，留空保留",
+  modelServicesRemoveHeader: "删除请求头",
+  modelServicesNoHeaders: "尚未配置自定义请求头。",
+  modelServicesModelsNotFetched: "点击「获取模型」拉取模型列表。",
+  modelServicesFetchModels: "获取模型",
+  modelServicesFetchingModels: "正在获取...",
+  modelServicesTest: "测试",
+  modelServicesTesting: "测试中...",
+  modelServicesRemoveProvider: "删除",
+  modelServicesTestSuccess: "连接成功",
+  modelServicesTestFailed: "连接失败",
+  modelServicesCandidateRemove: "移出模型",
+  modelServicesNoModels: "未返回任何模型。",
+  modelServicesNoProviders: "尚未配置任何来源。",
+  modelServicesSaveFailed: "备注与 API 地址为必填项。",
+  modelServicesRequestFailed: "请求失败。",
 });
 
 export const DEFAULT_RENDERER_SETTINGS_MESSAGES = ENGLISH_MESSAGES;

@@ -357,6 +357,8 @@ export {
   MODEL_PROVIDER_MODEL_ID_MAX_LENGTH,
   MODEL_PROVIDER_NAME_MAX_LENGTH,
   MODEL_PROVIDER_PATH_MAX_LENGTH,
+  MODEL_PROVIDER_MAX_OUTPUT_MAX,
+  MODEL_PROVIDER_CONTEXT_WINDOW_MAX,
   defaultModelProviderPath,
   isAnthropicWireFormat,
   isOpenAiWireFormat,
@@ -364,6 +366,7 @@ export {
   modelPoolEntryAddParamsSchema,
   modelPoolEntryRemoveParamsSchema,
   modelPoolEntrySchema,
+  modelPoolThinkingSchema,
   modelProviderBaseUrlSchema,
   modelProviderConfigSchema,
   modelProviderDefaultRouteSchema,
@@ -392,6 +395,7 @@ export type {
   ModelProviderSaveParams,
   ModelProviderTestResult,
   ModelProviderWireFormat,
+  ModelPoolThinking,
 } from "./model-providers.js";
 export {
   nativeCheckpointRefSchema,

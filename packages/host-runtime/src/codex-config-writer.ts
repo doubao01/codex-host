@@ -1,7 +1,10 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { parse as parseToml, stringify as stringifyToml, type JsonMap } from "@iarna/toml";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
+
+/** Loose TOML table shape: smol-toml has no exported table alias. */
+type TomlTable = Record<string, unknown>;
 
 export const CODEX_GATEWAY_PROVIDER_ID = "codexhost-gateway";
 
@@ -36,7 +39,7 @@ export async function writeCodexGatewayProvider(
   fileSystem: CodexConfigFileSystem = { readFile, writeFile },
 ): Promise<CodexConfigWriterResult> {
   await mkdir(path.dirname(input.configPath), { recursive: true }).catch(() => undefined);
-  const existing: JsonMap = {};
+  const existing: TomlTable = {};
   let wroteBackup = false;
   let originalText: string | null = null;
   try {
@@ -45,7 +48,7 @@ export async function writeCodexGatewayProvider(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (originalText !== null && originalText.trim().length > 0) {
-    Object.assign(existing, parseToml(originalText));
+    Object.assign(existing, parseToml(originalText) as TomlTable);
     await fileSystem.writeFile(
       `${input.configPath}.codexhost-${Date.now()}.bak`,
       originalText,
@@ -54,7 +57,7 @@ export async function writeCodexGatewayProvider(
     wroteBackup = true;
   }
 
-  const modelProviders = (existing.model_providers as JsonMap | undefined) ?? {};
+  const modelProviders = (existing.model_providers as TomlTable | undefined) ?? {};
   modelProviders[CODEX_GATEWAY_PROVIDER_ID] = {
     base_url: input.endpoint,
     wire_api: "responses",
@@ -93,8 +96,8 @@ export async function removeCodexGatewayProvider(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (originalText === null || originalText.trim().length === 0) return false;
-  const existing: JsonMap = parseToml(originalText);
-  const modelProviders = existing.model_providers as JsonMap | undefined;
+  const existing: TomlTable = parseToml(originalText) as TomlTable;
+  const modelProviders = existing.model_providers as TomlTable | undefined;
   if (!modelProviders || !(CODEX_GATEWAY_PROVIDER_ID in modelProviders)) return false;
   const remaining = Object.fromEntries(
     Object.entries(modelProviders).filter(([id]) => id !== CODEX_GATEWAY_PROVIDER_ID),

@@ -314,6 +314,9 @@ export class ModelProviderRegistry {
       providerId: provider.id,
       wireFormat: provider.wireFormat,
       ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
+      ...(input.maxOutput !== undefined ? { maxOutput: input.maxOutput } : {}),
+      ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
+      ...(input.vision !== undefined ? { vision: input.vision } : {}),
     });
     const previous = this.store.pool.find(
       (existing) => existing.modelId === entry.modelId && existing.providerId === entry.providerId,

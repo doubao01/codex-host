@@ -1,29 +1,27 @@
-import { KNOWN_RENDERER_AGENTS, type ExternalRendererAgent } from "../agent-selection-state.js";
+import { rendererAgentLabel } from "../renderer-agent-icon.js";
+import { createRendererAgentIcon } from "../renderer-agent-icon.js";
 import {
   getSharedAgentVisibilityStore,
   type AgentVisibilityStore,
 } from "../agent-visibility-store.js";
-import { createRendererAgentIcon, RENDERER_AGENT_LABELS } from "../renderer-agent-icon.js";
 import type { RendererSettingsPageDefinition, RendererSettingsPageMountContext } from "./core.js";
 import { createRendererSettingsIcon } from "./icons.js";
 import type { RendererSettingsMessages } from "./localization.js";
 
-const EXTERNAL_AGENTS: readonly ExternalRendererAgent[] = KNOWN_RENDERER_AGENTS.filter(
-  (agent): agent is ExternalRendererAgent => agent !== "codex",
-);
+/** One External agent the page can toggle, discovered from installed Harness plugins. */
+export interface AgentVisibilityEntry {
+  readonly agent: string;
+  readonly label: string;
+  readonly description: string;
+}
 
-const AGENT_DESCRIPTIONS: Readonly<Record<ExternalRendererAgent, string>> = Object.freeze({
-  pi: "Pi · JSON-RPC",
-  "claude-code": "Claude Code · Anthropic Agent SDK",
-  "deepseek-harness": "DeepSeek Harness · DSH Host API",
-  opencode: "OpenCode · OpenCode SDK",
-  grok: "Grok · Agent Client Protocol",
-  omp: "Oh My Pi · JSON-RPC",
-  antigravity: "Antigravity · CLI Agent",
-});
+export interface AgentVisibilityPageOptions {
+  /** Agent ids to offer. Defaults to the ids the settings shell already knows about. */
+  agents?: readonly AgentVisibilityEntry[];
+}
 
 function createAgentRow(
-  agent: ExternalRendererAgent,
+  entry: AgentVisibilityEntry,
   messages: RendererSettingsMessages,
   store: AgentVisibilityStore,
   document: Document,
@@ -40,14 +38,14 @@ function createAgentRow(
   iconContainer.style.justifyContent = "center";
   iconContainer.style.width = "36px";
   iconContainer.style.height = "36px";
-  iconContainer.append(createRendererAgentIcon(agent, 28, document));
+  iconContainer.append(createRendererAgentIcon(entry.agent, 28, document));
 
   const copy = document.createElement("div");
   copy.className = "settings-preference-row__copy";
   const name = document.createElement("strong");
-  name.textContent = RENDERER_AGENT_LABELS[agent];
+  name.textContent = entry.label;
   const description = document.createElement("span");
-  description.textContent = AGENT_DESCRIPTIONS[agent];
+  description.textContent = entry.description;
   copy.append(name, description);
 
   const toggle = document.createElement("button");
@@ -67,18 +65,18 @@ function createAgentRow(
     toggle.setAttribute("aria-checked", String(visible));
     toggle.setAttribute(
       "aria-label",
-      `${RENDERER_AGENT_LABELS[agent]}: ${visible ? messages.enabled : messages.disabled}`,
+      `${entry.label}: ${visible ? messages.enabled : messages.disabled}`,
     );
     statusLabel.textContent = visible ? messages.enabled : messages.disabled;
     statusLabel.style.color = visible ? "#4ade80" : "var(--settings-muted)";
     row.style.opacity = visible ? "1" : "0.55";
   };
 
-  applyState(store.isVisible(agent));
+  applyState(store.isVisible(entry.agent));
 
   toggle.addEventListener("click", () => {
-    const next = !store.isVisible(agent);
-    store.setVisible(agent, next);
+    const next = !store.isVisible(entry.agent);
+    store.setVisible(entry.agent, next);
     applyState(next);
   });
 
@@ -96,6 +94,7 @@ function createAgentRow(
 export function createAgentsSettingsPage(
   messages: RendererSettingsMessages,
   getStore: () => AgentVisibilityStore | null = () => getSharedAgentVisibilityStore(),
+  options: AgentVisibilityPageOptions = {},
 ): RendererSettingsPageDefinition {
   return Object.freeze({
     id: "agents",
@@ -126,13 +125,21 @@ export function createAgentsSettingsPage(
         return undefined;
       }
 
+      const entries = options.agents ?? [];
       const list = document.createElement("div");
-      const rows = new Map<ExternalRendererAgent, HTMLElement>();
+      const rows = new Map<string, HTMLElement>();
 
-      for (const agent of EXTERNAL_AGENTS) {
-        const row = createAgentRow(agent, messages, store, document);
-        rows.set(agent, row);
+      for (const entry of entries) {
+        const row = createAgentRow(entry, messages, store, document);
+        rows.set(entry.agent, row);
         list.append(row);
+      }
+
+      if (entries.length === 0) {
+        const empty = document.createElement("p");
+        empty.style.color = "var(--settings-muted)";
+        empty.textContent = messages.agentsEmpty;
+        context.content.append(empty);
       }
 
       const footer = document.createElement("div");
@@ -141,42 +148,22 @@ export function createAgentsSettingsPage(
       resetButton.type = "button";
       resetButton.className = "settings-command-button settings-command-button--secondary";
       resetButton.append(createRendererSettingsIcon("undo", 16), messages.agentsReset);
-      resetButton.addEventListener("click", () => {
-        store.resetToDefault();
-        for (const agent of EXTERNAL_AGENTS) {
-          const row = rows.get(agent);
-          if (!row) continue;
-          const toggle = row.querySelector(".settings-preference-switch");
-          if (toggle) {
-            toggle.setAttribute("aria-checked", "true");
-            toggle.setAttribute(
-              "aria-label",
-              `${RENDERER_AGENT_LABELS[agent]}: ${messages.enabled}`,
-            );
-          }
-          const label = row.querySelector("span[style*='min-width']") as HTMLElement | null;
-          if (label) {
-            label.textContent = messages.enabled;
-            label.style.color = "#4ade80";
-          }
-          row.style.opacity = "1";
-        }
-      });
+      resetButton.addEventListener("click", () => store.resetToDefault());
       footer.append(resetButton);
 
       context.content.append(list, footer);
 
-      const unsubscribe = store.subscribe(() => {
-        for (const agent of EXTERNAL_AGENTS) {
-          const row = rows.get(agent);
+      return store.subscribe(() => {
+        for (const entry of entries) {
+          const row = rows.get(entry.agent);
           if (!row) continue;
-          const visible = store.isVisible(agent);
+          const visible = store.isVisible(entry.agent);
           const toggle = row.querySelector(".settings-preference-switch");
           if (toggle) {
             toggle.setAttribute("aria-checked", String(visible));
             toggle.setAttribute(
               "aria-label",
-              `${RENDERER_AGENT_LABELS[agent]}: ${visible ? messages.enabled : messages.disabled}`,
+              `${entry.label}: ${visible ? messages.enabled : messages.disabled}`,
             );
           }
           const label = row.querySelector("span[style*='min-width']") as HTMLElement | null;
@@ -187,8 +174,17 @@ export function createAgentsSettingsPage(
           row.style.opacity = visible ? "1" : "0.55";
         }
       });
-
-      return unsubscribe;
     },
   });
+}
+
+/** Builds page entries from Harness plugin descriptors the renderer already knows. */
+export function agentVisibilityEntries(
+  agents: readonly { agent: string; description?: string }[],
+): readonly AgentVisibilityEntry[] {
+  return agents.map(({ agent, description }) => ({
+    agent,
+    label: rendererAgentLabel(agent),
+    description: description ?? agent,
+  }));
 }

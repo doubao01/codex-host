@@ -26,6 +26,7 @@ import type {
   RendererSessionImportClient,
   RendererImportedThreadOpener,
 } from "./settings/session-import-page.js";
+import type { RendererModelProviderClient } from "./settings/model-services-page.js";
 import { installRendererSettingsShell, type RendererSettingsShell } from "./settings/shell.js";
 import {
   openReleaseAnnouncementDialog,
@@ -48,6 +49,7 @@ export interface RendererSettingsLifecycleOptions {
   getConnectionDiagnostics?(): RendererConnectionDiagnostics | null;
   getAccountClient?(): RendererCodexAccountClient | null;
   getDelegationClient?(): RendererDelegationClient | null;
+  getModelProviderClient?(): RendererModelProviderClient | null;
   getSessionImportClient?(hostId?: string): RendererSessionImportClient | null;
   getLoadedSessionsClient?(): LoadedSessionsClient | null;
   getDesktopExtensionsClient?(): RendererDesktopExtensionsClient | null;
@@ -206,6 +208,7 @@ export function installRendererSettingsLifecycle(
       getDesktopExtensionsClient,
       nextPluginPages,
       options.getDelegationClient ?? (() => null),
+      options.getModelProviderClient ?? (() => null),
     );
     const nextShell = installRendererSettingsShell(definitions, messages, ownerWindow.document, {
       pluginPages: nextPluginPages,

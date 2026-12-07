@@ -428,16 +428,17 @@ describe("Unified Host extensions settings page", () => {
     const enPages = createDefaultRendererSettingsPages(rendererSettingsMessages("en"));
     expect(zhPages.map(({ id }) => id).slice(0, 3)).toEqual([
       "connections",
-      "desktop-extensions",
-      "mobile-web",
+      "agents",
+      "model-services",
     ]);
     expect(enPages.map(({ id }) => id).slice(0, 3)).toEqual([
       "connections",
-      "desktop-extensions",
-      "mobile-web",
+      "agents",
+      "model-services",
     ]);
-    expect(zhPages[1]?.label).toBe("插件");
-    expect(enPages[1]?.label).toBe("Plugins");
+    const pluginsIndex = zhPages.findIndex(({ id }) => id === "desktop-extensions");
+    expect(zhPages[pluginsIndex]?.label).toBe("插件");
+    expect(enPages[pluginsIndex]?.label).toBe("Plugins");
   });
 
   it("renders custom extension icons, blocks unsafe protocols, falls back on image error, and maps all 6 categories", async () => {

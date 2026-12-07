@@ -38,6 +38,11 @@ import {
   createConnectionsSettingsPage,
   type RendererConnectionDiagnostics,
 } from "./connections-page.js";
+import { createAgentsSettingsPage } from "./agents-page.js";
+import {
+  createModelServicesSettingsPage,
+  type RendererModelProviderClient,
+} from "./model-services-page.js";
 import {
   createSessionImportSettingsPage,
   type RendererSessionImportClient,
@@ -118,6 +123,8 @@ function windowsInstallerDownloadUrl(window: Window | null | undefined, version:
 
 export const DEFAULT_RENDERER_SETTINGS_PAGE_IDS = [
   "connections",
+  "agents",
+  "model-services",
   "desktop-extensions",
   "mobile-web",
   "remote-connections",
@@ -1169,9 +1176,12 @@ export function createDefaultRendererSettingsPages(
   getDesktopExtensionsClient: () => RendererDesktopExtensionsClient | null = () => null,
   pluginPages?: RendererSettingsPluginPagesSource,
   getDelegationClient: () => RendererDelegationClient | null = () => null,
+  getModelProviderClient: () => RendererModelProviderClient | null = () => null,
 ): readonly RendererSettingsPageDefinition[] {
   return Object.freeze([
     createConnectionsSettingsPage(messages, getDiagnostics, undefined, getRemoteConnections),
+    createAgentsSettingsPage(messages),
+    createModelServicesSettingsPage(messages, getModelProviderClient),
     createDesktopExtensionsSettingsPage(messages, getDesktopExtensionsClient, pluginPages),
     createMobileWebPage(messages, () => {
       const client = getUpdateClient();
@@ -1213,6 +1223,7 @@ export function createDefaultRendererSettingsRegistry(
   usageStatisticsHosts?: RendererUsageStatisticsHostsProvider,
   getDesktopExtensionsClient?: () => RendererDesktopExtensionsClient | null,
   getDelegationClient?: () => RendererDelegationClient | null,
+  getModelProviderClient?: () => RendererModelProviderClient | null,
 ): RendererSettingsPageRegistry {
   return createRendererSettingsPageRegistry(
     createDefaultRendererSettingsPages(
@@ -1230,6 +1241,7 @@ export function createDefaultRendererSettingsRegistry(
       getDesktopExtensionsClient,
       undefined,
       getDelegationClient,
+      getModelProviderClient,
     ),
   );
 }

@@ -1,17 +1,19 @@
-import { KNOWN_RENDERER_AGENTS, type ExternalRendererAgent } from "./agent-selection-state.js";
+/**
+ * Per-agent visibility for the agent picker.
+ *
+ * The set of External agents is discovered at runtime (Harness plugins), so this
+ * store is agent-agnostic: any id that was never hidden is visible, and a
+ * persisted entry only matters for agents the caller asks about.
+ */
 
 export interface AgentVisibilityStore {
-  isVisible(agent: ExternalRendererAgent): boolean;
-  setVisible(agent: ExternalRendererAgent, visible: boolean): void;
+  isVisible(agent: string): boolean;
+  setVisible(agent: string, visible: boolean): void;
   resetToDefault(): void;
   subscribe(listener: () => void): () => void;
 }
 
 export const AGENT_VISIBILITY_STORAGE_KEY = "codexhost.agentVisibility.v1";
-
-const EXTERNAL_AGENTS: readonly ExternalRendererAgent[] = KNOWN_RENDERER_AGENTS.filter(
-  (agent): agent is ExternalRendererAgent => agent !== "codex",
-);
 
 function readStorage(storage: Pick<Storage, "getItem"> | null): Record<string, boolean> | null {
   if (!storage) return null;
@@ -28,7 +30,7 @@ function readStorage(storage: Pick<Storage, "getItem"> | null): Record<string, b
 
 function writeStorage(
   storage: Pick<Storage, "setItem"> | null,
-  visibility: ReadonlyMap<ExternalRendererAgent, boolean>,
+  visibility: ReadonlyMap<string, boolean>,
 ): void {
   if (!storage) return;
   try {
@@ -51,15 +53,13 @@ function safeLocalStorage(): Storage | null {
 export function createAgentVisibilityStore(
   storage: Storage | null = safeLocalStorage(),
 ): AgentVisibilityStore {
-  const visibility = new Map<ExternalRendererAgent, boolean>(
-    EXTERNAL_AGENTS.map((agent) => [agent, true]),
-  );
+  const visibility = new Map<string, boolean>();
   const listeners = new Set<() => void>();
 
   const stored = readStorage(storage);
   if (stored) {
-    for (const agent of EXTERNAL_AGENTS) {
-      if (typeof stored[agent] === "boolean") visibility.set(agent, stored[agent]);
+    for (const [agent, visible] of Object.entries(stored)) {
+      if (typeof visible === "boolean") visibility.set(agent, visible);
     }
   }
 
@@ -73,14 +73,14 @@ export function createAgentVisibilityStore(
       return visibility.get(agent) ?? true;
     },
     setVisible(agent, visible) {
-      if (!EXTERNAL_AGENTS.includes(agent)) return;
+      if (agent.length === 0) return;
       if (visibility.get(agent) === visible) return;
       visibility.set(agent, visible);
       persist();
       notify();
     },
     resetToDefault() {
-      for (const agent of EXTERNAL_AGENTS) visibility.set(agent, true);
+      visibility.clear();
       persist();
       notify();
     },

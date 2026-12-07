@@ -9,6 +9,8 @@ export const MODEL_PROVIDER_ERROR_MAX_LENGTH = 512;
 export const MODEL_PROVIDER_HEADER_NAME_MAX_LENGTH = 128;
 export const MODEL_PROVIDER_HEADER_VALUE_MAX_LENGTH = MODEL_PROVIDER_API_KEY_MAX_LENGTH;
 export const MODEL_PROVIDER_PATH_MAX_LENGTH = MODEL_PROVIDER_BASE_URL_MAX_LENGTH;
+export const MODEL_PROVIDER_MAX_OUTPUT_MAX = 10_000_000;
+export const MODEL_PROVIDER_CONTEXT_WINDOW_MAX = 100_000_000;
 
 const nonBlankTextSchema = z.string().refine((value) => value.trim().length > 0, {
   message: "Value must not be empty or whitespace",
@@ -22,6 +24,11 @@ export const modelProviderWireFormatSchema = z.enum([
 ]);
 
 export type ModelProviderWireFormat = z.infer<typeof modelProviderWireFormatSchema>;
+
+/** Per-model reasoning effort, mirroring the picker's off/low/medium/high ladder. */
+export const modelPoolThinkingSchema = z.enum(["off", "low", "medium", "high"]);
+
+export type ModelPoolThinking = z.infer<typeof modelPoolThinkingSchema>;
 
 export const modelProviderWireFormats: readonly ModelProviderWireFormat[] =
   modelProviderWireFormatSchema.options;
@@ -103,7 +110,10 @@ export const modelPoolEntrySchema = z
     label: nonBlankTextSchema.max(MODEL_PROVIDER_NAME_MAX_LENGTH).optional(),
     providerId: modelProviderIdSchema,
     wireFormat: modelProviderWireFormatSchema,
-    contextWindow: z.number().int().positive().optional(),
+    contextWindow: z.number().int().positive().max(MODEL_PROVIDER_CONTEXT_WINDOW_MAX).optional(),
+    maxOutput: z.number().int().positive().max(MODEL_PROVIDER_MAX_OUTPUT_MAX).optional(),
+    thinking: modelPoolThinkingSchema.optional(),
+    vision: z.boolean().optional(),
   })
   .strict();
 
@@ -126,7 +136,10 @@ export const modelPoolEntryAddParamsSchema = z
     modelId: nonBlankTextSchema.max(MODEL_PROVIDER_MODEL_ID_MAX_LENGTH),
     label: nonBlankTextSchema.max(MODEL_PROVIDER_NAME_MAX_LENGTH).optional(),
     providerId: modelProviderIdSchema,
-    contextWindow: z.number().int().positive().optional(),
+    contextWindow: z.number().int().positive().max(MODEL_PROVIDER_CONTEXT_WINDOW_MAX).optional(),
+    maxOutput: z.number().int().positive().max(MODEL_PROVIDER_MAX_OUTPUT_MAX).optional(),
+    thinking: modelPoolThinkingSchema.optional(),
+    vision: z.boolean().optional(),
   })
   .strict();
 
