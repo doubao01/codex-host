@@ -61,10 +61,6 @@ function fullUrl(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/+$/u, "")}${path}`;
 }
 
-function poolKey(entry: Pick<ModelPoolEntry, "modelId" | "providerId">): string {
-  return `${entry.providerId}/${entry.modelId}`;
-}
-
 function slugify(value: string): string {
   return value
     .toLowerCase()

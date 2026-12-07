@@ -2217,7 +2217,6 @@ class PiHarnessSession implements HarnessSession {
 
 /** Gateway coordinates the Host injects into every Harness process. */
 const GATEWAY_ENDPOINT_ENV = "CODEXHOST_MODEL_GATEWAY_ENDPOINT";
-const GATEWAY_TOKEN_ENV = "CODEXHOST_MODEL_GATEWAY_TOKEN";
 const GATEWAY_MODELS_ENV = "CODEXHOST_MODEL_GATEWAY_MODELS";
 
 export class PiAdapter implements HarnessAdapter {
