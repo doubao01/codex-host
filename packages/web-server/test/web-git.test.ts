@@ -333,7 +333,8 @@ test("stage, unstage, discard (tracked + untracked), commit, and amend mutate re
       includeUntracked: true,
     });
     assert.equal(discardRes.ok, true);
-    assert.equal(await readFile(join(repo, "a.txt"), "utf8"), "base\n");
+    // Git may restore CRLF on Windows; the content is what matters here.
+    assert.equal((await readFile(join(repo, "a.txt"), "utf8")).replace(/\r\n/gu, "\n"), "base\n");
     status = webGitStatusResultSchema.parse(
       (await call(WEB_GIT_METHODS.status, { sessionId: "s1" })).value,
     );
