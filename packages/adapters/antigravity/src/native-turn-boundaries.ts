@@ -40,8 +40,17 @@ async function withReadSnapshot<T>(dbPath: string, read: (db: DatabaseSync) => T
   }
 }
 
-const COMMIT_BUDGET_MS = 250;
-const COMMIT_RECHECK_MS = [0, 25, 75, 175, COMMIT_BUDGET_MS];
+/**
+ * How long to keep re-reading the history database while the writer still
+ * holds it. Windows enforces file locks more strictly than POSIX systems, so
+ * the same busy window there is several times longer; a shorter budget would
+ * report "no native Turn" for a Turn that did commit.
+ */
+const COMMIT_BUDGET_MS = process.platform === "win32" ? 1_000 : 250;
+/** Recheck schedule, scaled to the budget so the last attempt lands on it. */
+const COMMIT_RECHECK_MS = [0, 0.1, 0.3, 0.7, 1].map((fraction) =>
+  Math.round(COMMIT_BUDGET_MS * fraction),
+);
 
 /** Check fresh WAL snapshots until the current prompt's boundary is visible. */
 export async function observeNativeTurnCount(
