@@ -7,8 +7,10 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { UPDATE_RUNTIME_ENV } from "@codexhost/update-manager";
+import { isOpenAiWireFormat } from "@codexhost/shared-contracts";
 
-import { AppServerHost, officialEnvironment } from "./app-server-host.js";
+import { AppServerHost, officialEnvironment, type ModelProviderHost } from "./app-server-host.js";
+import { defaultCodexConfigPath, syncCodexGatewayProvider } from "./codex-config-writer.js";
 import { prepareLocalCodex } from "./native-account-host.js";
 import { SingleNativeCodexAccount } from "./account/codex-account-control.js";
 import { OfficialRuntimeScope } from "./codex-runtime/official-runtime-scope.js";
@@ -75,6 +77,12 @@ import { consoleEntrypoint, createHostConsoleOpener } from "./console-opener.js"
 import { createHostDesktopShellOpener } from "./desktop-shell-opener.js";
 import { createHostWebOpener } from "./web-opener.js";
 import { createHostUpdateCoordinator, type HostUpdateCoordinator } from "./update-coordinator.js";
+import {
+  MODEL_GATEWAY_ENDPOINT_ENV,
+  MODEL_GATEWAY_TOKEN_ENV,
+  startModelGateway,
+} from "./model-gateway-server.js";
+import { createProductionModelProviderRegistry } from "./model-provider-registry.js";
 import { HostReleaseAnnouncement } from "./release-announcement.js";
 import { HostProductTelemetry } from "./product-telemetry.js";
 import { ModelPriceCatalog, defaultModelPriceDirectory } from "./model-prices.js";
@@ -216,6 +224,7 @@ export async function prepareDelegationRuntime(input: {
     environment: NodeJS.ProcessEnv,
     onDelegationApi: (api: DelegationControlRegistration) => (() => void) | undefined,
     registry: DelegationControlRegistry,
+    modelProviders: ModelProviderHost,
   ): Promise<number>;
 }): Promise<number> {
   const diagnoseWatch = (error: unknown) =>
@@ -268,11 +277,29 @@ export async function prepareDelegationRuntime(input: {
       return undefined;
     },
   );
+  const modelProviderRegistry = await createProductionModelProviderRegistry(input.environment);
+  const modelGateway = await startModelGateway({ providers: modelProviderRegistry });
+  // Point the Codex native provider at the fresh (random-port) gateway, and
+  // drop it when no OpenAI-compatible source remains configured.
+  const configPath = defaultCodexConfigPath(input.environment);
+  const hasOpenAiProvider = modelProviderRegistry
+    .snapshot()
+    .providers.some((provider) => isOpenAiWireFormat(provider.wireFormat));
+  await syncCodexGatewayProvider({
+    configPath,
+    hasOpenAiProvider,
+    endpoint: modelGateway.endpoint,
+    token: modelGateway.token,
+  }).catch((error) => {
+    process.stderr.write(`codexhost Codex config sync failed: ${String(error)}\n`);
+  });
   const environment = {
     ...input.environment,
     ...delegationCliEnvironment(input.environment, input.hostRuntimePath),
     [DELEGATION_RUNTIME_ENDPOINT_ENV]: server.endpoint,
     [DELEGATION_RUNTIME_TOKEN_ENV]: token,
+    [MODEL_GATEWAY_ENDPOINT_ENV]: modelGateway.endpoint,
+    [MODEL_GATEWAY_TOKEN_ENV]: modelGateway.token,
   };
   await installDelegationSkills({ environment: input.environment })
     .then((results) => {
@@ -288,11 +315,15 @@ export async function prepareDelegationRuntime(input: {
       process.stderr.write(`codexhost delegation Skill installation failed: ${String(error)}\n`);
     });
   try {
-    return await input.createHost(environment, (value) => registry.register(value), registry);
+    return await input.createHost(environment, (value) => registry.register(value), registry, {
+      registry: modelProviderRegistry,
+      gateway: modelGateway,
+    });
   } finally {
     registry.close();
     await externalServer?.close();
     await server.close();
+    await modelGateway.close().catch(() => undefined);
   }
 }
 
@@ -462,7 +493,7 @@ export async function runHostRuntime(input: {
       return prepareDelegationRuntime({
         environment,
         ...(hostRuntimePath ? { hostRuntimePath } : {}),
-        createHost: async (delegationEnvironment, onDelegationApi, registry) => {
+        createHost: async (delegationEnvironment, onDelegationApi, registry, modelProviders) => {
           const official = await prepareLocalCodex({
             stockCodexPath,
             arguments: remoteControlPlan?.officialArguments ?? input.arguments,
@@ -478,6 +509,8 @@ export async function runHostRuntime(input: {
               const host = new AppServerHost({
                 ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
                 modelPrices,
+
+                modelProviders,
                 usageStatistics,
                 ...(process.platform !== "win32"
                   ? {
@@ -540,6 +573,8 @@ export async function runHostRuntime(input: {
             const host = new AppServerHost({
               ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
               modelPrices,
+
+              modelProviders,
               usageStatistics,
               ...common,
               arguments: input.arguments,
@@ -553,6 +588,8 @@ export async function runHostRuntime(input: {
                 new AppServerHost({
                   ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
                   modelPrices,
+
+                  modelProviders,
                   usageStatistics,
                   ...common,
                   hostExtensions: host.hostExtensions,
@@ -600,7 +637,7 @@ export async function runHostRuntime(input: {
     return prepareDelegationRuntime({
       environment: input.environment,
       ...(hostRuntimePath ? { hostRuntimePath } : {}),
-      createHost: async (delegationEnvironment, _onDelegationApi, registry) => {
+      createHost: async (delegationEnvironment, _onDelegationApi, registry, modelProviders) => {
         const socketPath = remoteAppServerSocketPath(delegationEnvironment, listenUrl);
         const officialPlan = createRemoteOfficialAppServerPlan(input.arguments, socketPath);
         const officialRuntimeScope = new OfficialRuntimeScope({
@@ -636,6 +673,8 @@ export async function runHostRuntime(input: {
         const externalHost = new AppServerHost({
           ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
           modelPrices,
+
+          modelProviders,
           usageStatistics,
           stockCodexPath,
           arguments: [],
@@ -673,6 +712,8 @@ export async function runHostRuntime(input: {
             return new AppServerHost({
               ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
               modelPrices,
+
+              modelProviders,
               usageStatistics,
               ...(sharedDelegation ? { sharedDelegation } : {}),
               hostExtensions: externalHost.hostExtensions,
