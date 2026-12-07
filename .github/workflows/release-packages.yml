@@ -25,6 +25,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_android:
+        description: "Skip the signed Android APK (for forks without signing secrets)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -310,7 +315,8 @@ jobs:
     name: Build Signed Android APK
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
-      needs.prepare.outputs.npm_tag != 'test'
+      needs.prepare.outputs.npm_tag != 'test' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.skip_android)
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -369,7 +375,7 @@ jobs:
     name: Publish GitHub Release
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.package.result == 'success' &&
-      needs.android-apk.result == 'success' &&
+      (needs.android-apk.result == 'success' || needs.android-apk.result == 'skipped') &&
       needs.prepare.outputs.npm_tag != 'test' &&
       (needs.publish-npm.result == 'success' ||
       (github.event_name == 'workflow_dispatch' && inputs.skip_npm && needs.publish-npm.result == 'skipped'))
