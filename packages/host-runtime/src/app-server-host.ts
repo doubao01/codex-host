@@ -374,6 +374,11 @@ import {
   MAGPIE_LOOPBACK_KEY,
   probeMagpie,
 } from "./gateway/magpie-discovery.js";
+import {
+  applyMagpieAgentConfig,
+  fetchMagpieAgentConfig,
+  isMagpieConfigurableAgent,
+} from "./gateway/magpie-agent-config.js";
 import type { HostReleaseAnnouncement } from "./release-announcement.js";
 import {
   handleProductTelemetryClientRequest,
@@ -11032,6 +11037,9 @@ export class AppServerHost {
     if (magpie) {
       const endpoint = magpie.baseUrl.replace(/\/+$/u, "");
       const key = magpie.apiKey ?? MAGPIE_LOOPBACK_KEY;
+      // Let Magpie write the agent's own config where it knows the format; the
+      // environment below stays as the fallback for agents it cannot serve.
+      void this.#applyMagpieAgentConfig(adapter, endpoint, key);
       // OpenAI Chat, Responses and Gemini read a versioned base; Anthropic
       // reads the bare origin and appends /v1/messages itself.
       environment.OPENAI_BASE_URL = `${endpoint}/v1`;
@@ -11202,6 +11210,38 @@ export class AppServerHost {
         result: jsonValueSchema.parse(modelProviderTestResultSchema.parse(truncated)),
       }),
     );
+  }
+
+  /**
+   * Asks Magpie for the agent's configuration files and writes them.
+   *
+   * Fire-and-forget: the environment variables already cover the common case,
+   * and a gateway that cannot generate for this agent must not delay or fail
+   * the Session.
+   */
+  async #applyMagpieAgentConfig(
+    adapter: HarnessAdapter,
+    endpoint: string,
+    key: string,
+  ): Promise<void> {
+    const agent = adapter.harnessId;
+    if (!isMagpieConfigurableAgent(agent)) return;
+    const modelIds = this.#modelProviders
+      ? [...new Set(this.#modelProviders.registry.listPool().map((entry) => entry.modelId))]
+      : [];
+    const generated = await fetchMagpieAgentConfig({
+      endpoint,
+      key,
+      agent,
+      keyEnv: MODEL_GATEWAY_TOKEN_ENV,
+      ...(modelIds.length > 0 ? { models: modelIds } : {}),
+    }).catch(() => null);
+    if (!generated || generated.files.length === 0) return;
+    const home = (this.#options.environment ?? process.env).HOME;
+    if (!home) return;
+    await applyMagpieAgentConfig(generated, home).catch((error: unknown) => {
+      process.stderr.write(`codexhost Magpie agent config: ${String(error)}\n`);
+    });
   }
 
   /** Probes the loopback Magpie gateway so the settings page can offer it. */
