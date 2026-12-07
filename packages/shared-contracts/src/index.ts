@@ -380,6 +380,7 @@ export {
   modelProviderListResultSchema,
   modelProviderSaveParamsSchema,
   modelProviderTestResultSchema,
+  magpieProbeResultSchema,
   modelProviderWireFormatSchema,
   modelProviderWireFormats,
 } from "./model-providers.js";
@@ -399,6 +400,7 @@ export type {
   ModelProviderTestResult,
   ModelProviderWireFormat,
   ModelPoolThinking,
+  MagpieProbeResult,
 } from "./model-providers.js";
 export {
   nativeCheckpointRefSchema,

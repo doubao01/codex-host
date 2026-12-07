@@ -14,6 +14,7 @@ import {
   type ModelProviderSaveParams,
   type ModelProviderTestResult,
   type ModelProviderWireFormat,
+  type MagpieProbeResult,
 } from "@codexhost/shared-contracts";
 
 import type { RendererSettingsPageDefinition, RendererSettingsPageMountContext } from "./core.js";
@@ -30,6 +31,7 @@ export interface RendererModelProviderClient {
   fetchModelProviderModels(id: string): Promise<ModelProviderFetchModelsResult>;
   testModelProvider(id: string): Promise<ModelProviderTestResult>;
   readModelGatewayStatus(): Promise<ModelGatewayStatusResult>;
+  probeMagpieGateway(): Promise<MagpieProbeResult>;
 }
 
 const MODEL_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
@@ -544,8 +546,60 @@ export function createModelServicesSettingsPage(
           "add",
         );
         addButton.addEventListener("click", () => openForm(null));
-        head.append(title, addButton);
-        sourceList.append(head);
+
+        // One click adds a running Magpie gateway: it speaks four wire formats
+        // and pools accounts, so a single provider covers every Harness.
+        const magpieButton = createButton(
+          document,
+          "settings-command-button settings-command-button--secondary",
+          messages.modelServicesAddMagpie,
+          "add",
+        );
+        const magpieNote = document.createElement("span");
+        magpieNote.className = "settings-model-field__hint";
+        magpieNote.dataset.magpieProbeStatus = "value";
+        magpieButton.addEventListener("click", () => {
+          magpieButton.disabled = true;
+          magpieNote.textContent = "";
+          runRequest(
+            () => client.probeMagpieGateway(),
+            (probe) => {
+              magpieButton.disabled = false;
+              if (probe.modelIds.length === 0) {
+                magpieNote.textContent = messages.modelServicesMagpieNotFound;
+                return;
+              }
+              magpieNote.textContent = messages.modelServicesMagpieFound.replace(
+                "{n}",
+                String(probe.modelIds.length),
+              );
+              runRequest(
+                () =>
+                  client.saveModelProvider({
+                    id: generateProviderId(
+                      "magpie",
+                      latest?.providers.map((provider) => provider.id) ?? [],
+                    ),
+                    name: "Magpie",
+                    wireFormat: "openai-chat",
+                    baseUrl: `${probe.endpoint}/v1`,
+                    apiKey: "magpie",
+                  }),
+                (result) => {
+                  latest = result;
+                  render(result);
+                },
+              );
+            },
+            () => {
+              magpieButton.disabled = false;
+              magpieNote.textContent = messages.modelServicesMagpieNotFound;
+            },
+          );
+        });
+
+        head.append(title, addButton, magpieButton);
+        sourceList.append(head, magpieNote);
 
         if (result.providers.length === 0) {
           const empty = document.createElement("p");

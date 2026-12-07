@@ -390,6 +390,9 @@ export interface RendererSettingsMessages {
   readonly modelServicesBindModel: string;
   readonly modelServicesModelSettings: string;
   readonly modelServicesApplyModel: string;
+  readonly modelServicesAddMagpie: string;
+  readonly modelServicesMagpieNotFound: string;
+  readonly modelServicesMagpieFound: string;
   readonly modelServicesModelName: string;
   readonly modelServicesDisplayName: string;
   readonly modelServicesContextLength: string;
@@ -888,6 +891,9 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   modelServicesBindModel: "Bind model",
   modelServicesModelSettings: "Model",
   modelServicesApplyModel: "Apply",
+  modelServicesAddMagpie: "Detect Magpie gateway",
+  modelServicesMagpieNotFound: "No Magpie gateway answered on 127.0.0.1:3425.",
+  modelServicesMagpieFound: "Magpie gateway found: {n} models",
   modelServicesModelName: "Model ID",
   modelServicesDisplayName: "Display name",
   modelServicesContextLength: "Context length",
@@ -1358,6 +1364,9 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   modelServicesBindModel: "绑定模型",
   modelServicesModelSettings: "模型",
   modelServicesApplyModel: "应用",
+  modelServicesAddMagpie: "检测 Magpie 网关",
+  modelServicesMagpieNotFound: "127.0.0.1:3425 上没有 Magpie 网关响应。",
+  modelServicesMagpieFound: "已找到 Magpie 网关：{n} 个模型",
   modelServicesModelName: "模型 ID",
   modelServicesDisplayName: "显示名称",
   modelServicesContextLength: "上下文长度",

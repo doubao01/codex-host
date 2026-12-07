@@ -206,6 +206,7 @@ import {
   modelProviderIdParamsSchema,
   modelProviderListResultSchema,
   modelProviderSaveParamsSchema,
+  magpieProbeResultSchema,
   modelProviderTestResultSchema,
   THREAD_OWNERSHIP_LIST_MAX_LENGTH,
   threadSteeringInspectParamsSchema,
@@ -367,6 +368,12 @@ import {
   type ModelGateway,
 } from "./model-gateway-server.js";
 import type { ModelProviderRegistry } from "./model-provider-registry.js";
+import {
+  isMagpieEndpoint,
+  MAGPIE_DEFAULT_ENDPOINT,
+  MAGPIE_LOOPBACK_KEY,
+  probeMagpie,
+} from "./gateway/magpie-discovery.js";
 import type { HostReleaseAnnouncement } from "./release-announcement.js";
 import {
   handleProductTelemetryClientRequest,
@@ -2875,6 +2882,10 @@ export class AppServerHost {
     }
     if (request.method === "codexhost/model-provider/gateway-status") {
       this.#dispatchDesktopRequest(() => this.#modelGatewayStatus(request));
+      return;
+    }
+    if (request.method === "codexhost/model-provider/probe-magpie") {
+      this.#dispatchDesktopRequest(() => this.#probeMagpie(request));
       return;
     }
     if (request.method === THREAD_REFERENCE_CONTEXT_CAPABILITY_METHOD) {
@@ -11013,6 +11024,26 @@ export class AppServerHost {
     if (!this.#modelProviders) return environment;
     const { providers } = this.#modelProviders.registry.snapshot();
     if (providers.length === 0) return environment;
+
+    // A configured Magpie provider means a richer gateway is already doing the
+    // routing: it speaks four wire formats and pools accounts, so point Harness
+    // processes at it directly and skip the local Gateway's coordinates.
+    const magpie = providers.find((provider) => isMagpieEndpoint(provider.baseUrl));
+    if (magpie) {
+      const endpoint = magpie.baseUrl.replace(/\/+$/u, "");
+      const key = magpie.apiKey ?? MAGPIE_LOOPBACK_KEY;
+      // OpenAI Chat, Responses and Gemini read a versioned base; Anthropic
+      // reads the bare origin and appends /v1/messages itself.
+      environment.OPENAI_BASE_URL = `${endpoint}/v1`;
+      environment.OPENAI_API_KEY = key;
+      environment.GOOGLE_GEMINI_BASE_URL = endpoint;
+      environment.GEMINI_API_KEY = key;
+      environment.ANTHROPIC_BASE_URL = endpoint;
+      environment.ANTHROPIC_AUTH_TOKEN = key;
+      environment.ANTHROPIC_API_KEY = key;
+      return environment;
+    }
+
     const gateway = this.#modelProviders.gateway;
     // Every Harness process receives the local Gateway coordinates. Adapters
     // that know how to route model traffic (e.g. OpenCode, Claude Code) turn
@@ -11169,6 +11200,18 @@ export class AppServerHost {
     await this.#writer.json(
       rpcEnvelope(request, {
         result: jsonValueSchema.parse(modelProviderTestResultSchema.parse(truncated)),
+      }),
+    );
+  }
+
+  /** Probes the loopback Magpie gateway so the settings page can offer it. */
+  async #probeMagpie(request: JsonRpcRequest): Promise<void> {
+    const result = await probeMagpie();
+    await this.#writer.json(
+      rpcEnvelope(request, {
+        result: jsonValueSchema.parse(
+          magpieProbeResultSchema.parse(result ?? { endpoint: MAGPIE_DEFAULT_ENDPOINT, modelIds: [] }),
+        ),
       }),
     );
   }

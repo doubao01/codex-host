@@ -179,6 +179,7 @@ import {
   modelPoolEntryRemoveParamsSchema,
   modelProviderFetchModelsResultSchema,
   modelProviderIdParamsSchema,
+  magpieProbeResultSchema,
   modelProviderListResultSchema,
   modelProviderSaveParamsSchema,
   modelProviderTestResultSchema,
@@ -189,6 +190,7 @@ import {
   type ModelProviderListResult,
   type ModelProviderSaveParams,
   type ModelProviderTestResult,
+  type MagpieProbeResult,
 } from "@codexhost/shared-contracts";
 import { runRendererInstallation } from "./renderer-installation-client.js";
 
@@ -264,6 +266,7 @@ export const MODEL_PROVIDER_POOL_REMOVE_METHOD = "codexhost/model-provider/pool/
 export const MODEL_PROVIDER_FETCH_MODELS_METHOD = "codexhost/model-provider/fetch-models";
 export const MODEL_PROVIDER_TEST_METHOD = "codexhost/model-provider/test";
 export const MODEL_PROVIDER_GATEWAY_STATUS_METHOD = "codexhost/model-provider/gateway-status";
+export const MODEL_PROVIDER_PROBE_MAGPIE_METHOD = "codexhost/model-provider/probe-magpie";
 export const UPDATE_CHECK_METHOD = "codexhost/update/check";
 export const UPDATE_START_METHOD = "codexhost/update/start";
 export const UPDATE_STATUS_METHOD = "codexhost/update/status";
@@ -417,6 +420,7 @@ export interface RendererModelClient extends Partial<RendererSessionImportClient
   fetchModelProviderModels(id: string): Promise<ModelProviderFetchModelsResult>;
   testModelProvider(id: string): Promise<ModelProviderTestResult>;
   readModelGatewayStatus(): Promise<ModelGatewayStatusResult>;
+  probeMagpieGateway(): Promise<MagpieProbeResult>;
   setupSsh?(input: RemoteSshSetupParams): Promise<RemoteSshSetupResult>;
   readDelegationThread?(input: DelegationReadParams): Promise<unknown>;
   runtimeStatus?(): Promise<RuntimeStatus>;
@@ -922,6 +926,10 @@ export function createRendererModelClient(
     async readModelGatewayStatus(): Promise<ModelGatewayStatusResult> {
       const result = await manager.sendRequest(MODEL_PROVIDER_GATEWAY_STATUS_METHOD, {});
       return modelGatewayStatusResultSchema.parse(result);
+    },
+    async probeMagpieGateway(): Promise<MagpieProbeResult> {
+      const result = await manager.sendRequest(MODEL_PROVIDER_PROBE_MAGPIE_METHOD, {});
+      return magpieProbeResultSchema.parse(result);
     },
     async setupSsh(input: RemoteSshSetupParams) {
       return remoteSshSetupResultSchema.parse(

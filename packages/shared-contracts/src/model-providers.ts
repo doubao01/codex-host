@@ -213,3 +213,13 @@ export const MODEL_GATEWAY_ENDPOINT_ENV = "CODEXHOST_MODEL_GATEWAY_ENDPOINT";
 export const MODEL_GATEWAY_TOKEN_ENV = "CODEXHOST_MODEL_GATEWAY_TOKEN";
 /** Comma-separated pool model ids the Gateway can route. */
 export const MODEL_GATEWAY_MODELS_ENV = "CODEXHOST_MODEL_GATEWAY_MODELS";
+
+/** Result of probing the loopback Magpie gateway. */
+export const magpieProbeResultSchema = z
+  .object({
+    endpoint: z.string(),
+    modelIds: z.array(z.string()),
+  })
+  .strict();
+
+export type MagpieProbeResult = z.infer<typeof magpieProbeResultSchema>;

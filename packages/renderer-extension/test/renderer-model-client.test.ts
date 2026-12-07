@@ -614,6 +614,7 @@ describe("Renderer fixed Model request client", () => {
       "openHarnessWebUi",
       "openWeb",
       "patchHarnessPreferences",
+      "probeMagpieGateway",
       "readDelegationThread",
       "readDesktopThreadRoute",
       "readHostExtensionAsset",

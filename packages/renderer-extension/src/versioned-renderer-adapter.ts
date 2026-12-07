@@ -878,6 +878,7 @@ export function installCurrentRendererAdapter(): {
     fetchModelProviderModels: (id: string) => currentModelClient().fetchModelProviderModels(id),
     testModelProvider: (id: string) => currentModelClient().testModelProvider(id),
     readModelGatewayStatus: () => currentModelClient().readModelGatewayStatus(),
+    probeMagpieGateway: () => currentModelClient().probeMagpieGateway(),
     checkUpdate: () => settingsModelClient().checkUpdate(),
     startUpdate: () => settingsModelClient().startUpdate(),
     readUpdateStatus: () => settingsModelClient().readUpdateStatus(),
