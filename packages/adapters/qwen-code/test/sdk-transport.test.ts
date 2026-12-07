@@ -6,7 +6,7 @@ import { query as sdkQuery } from "@qwen-code/sdk";
 import type { Query, SDKMessage, SDKUserMessage } from "@qwen-code/sdk";
 import { describe, expect, it, vi } from "vitest";
 
-import { QwenCodeSdkTransport } from "../src/sdk-transport.js";
+import { applyQwenGatewayEnvironment, QwenCodeSdkTransport } from "../src/sdk-transport.js";
 
 class FakeQuery implements AsyncIterable<SDKMessage> {
   readonly initialized = Promise.resolve();
@@ -642,5 +642,37 @@ describe("QwenCodeSdkTransport", () => {
 
     expect((options?.abortController as AbortController | undefined)?.signal.aborted).toBe(true);
     await expect(pendingInput).rejects.toThrow("Qwen Code SDK input closed");
+  });
+});
+
+describe("Qwen Code Model Gateway routing", () => {
+  it("points Qwen at the Gateway when the Host injected coordinates", () => {
+    const environment: Record<string, string | undefined> = {
+      PATH: "/synthetic/bin",
+      CODEXHOST_MODEL_GATEWAY_ENDPOINT: "http://127.0.0.1:45999/",
+      CODEXHOST_MODEL_GATEWAY_TOKEN: "gateway-token",
+    };
+    applyQwenGatewayEnvironment(environment);
+    expect(environment.OPENAI_BASE_URL).toBe("http://127.0.0.1:45999/v1");
+    expect(environment.OPENAI_API_KEY).toBe("gateway-token");
+  });
+
+  it("keeps a user-configured upstream instead of overriding it", () => {
+    const environment: Record<string, string | undefined> = {
+      CODEXHOST_MODEL_GATEWAY_ENDPOINT: "http://127.0.0.1:45999",
+      CODEXHOST_MODEL_GATEWAY_TOKEN: "gateway-token",
+      OPENAI_BASE_URL: "https://user.example.com/v1",
+      OPENAI_API_KEY: "user-key",
+    };
+    applyQwenGatewayEnvironment(environment);
+    expect(environment.OPENAI_BASE_URL).toBe("https://user.example.com/v1");
+    expect(environment.OPENAI_API_KEY).toBe("user-key");
+  });
+
+  it("does nothing when no Gateway coordinates are present", () => {
+    const environment: Record<string, string | undefined> = { PATH: "/synthetic/bin" };
+    applyQwenGatewayEnvironment(environment);
+    expect(environment.OPENAI_BASE_URL).toBeUndefined();
+    expect(environment.OPENAI_API_KEY).toBeUndefined();
   });
 });

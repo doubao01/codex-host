@@ -14,7 +14,11 @@ import {
   type SDKUserMessage,
 } from "@qwen-code/sdk";
 import { withNodeRuntimeOnPath } from "@codexhost/harness-discovery";
-import type { HarnessPermissionModeId } from "@codexhost/shared-contracts";
+import {
+  MODEL_GATEWAY_ENDPOINT_ENV,
+  MODEL_GATEWAY_TOKEN_ENV,
+  type HarnessPermissionModeId,
+} from "@codexhost/shared-contracts";
 
 import { decodeQwenCodePermissionModeId } from "./permission-modes.js";
 import { resolveQwenCodeExecutable } from "./command.js";
@@ -193,6 +197,23 @@ function rawToolOutput(content: unknown): string | undefined {
   return text.length > 0 ? text : undefined;
 }
 
+/**
+ * Points Qwen Code at the local Model Gateway when the Host injected its
+ * coordinates. Values the user configured explicitly win: a hand-set
+ * `OPENAI_BASE_URL` means they chose a different upstream on purpose.
+ */
+export function applyQwenGatewayEnvironment(
+  environment: NodeJS.ProcessEnv | Record<string, string | undefined>,
+): void {
+  const endpoint = environment[MODEL_GATEWAY_ENDPOINT_ENV];
+  const token = environment[MODEL_GATEWAY_TOKEN_ENV];
+  if (!endpoint || !token) return;
+  if (environment.OPENAI_BASE_URL === undefined) {
+    environment.OPENAI_BASE_URL = `${endpoint.replace(/\/+$/u, "")}/v1`;
+  }
+  if (environment.OPENAI_API_KEY === undefined) environment.OPENAI_API_KEY = token;
+}
+
 export class QwenCodeSdkTransport {
   readonly #options: QwenCodeSdkTransportOptions;
   #abortController: AbortController | null = null;
@@ -364,9 +385,10 @@ export class QwenCodeSdkTransport {
    * minimal PATH (for example from a login item).
    */
   #environment(): Record<string, string> {
-    const environment = withNodeRuntimeOnPath({ ...process.env, ...this.#options.environment });
+    const merged = withNodeRuntimeOnPath({ ...process.env, ...this.#options.environment });
+    applyQwenGatewayEnvironment(merged);
     return Object.fromEntries(
-      Object.entries(environment).filter(
+      Object.entries(merged).filter(
         (entry): entry is [string, string] => typeof entry[1] === "string",
       ),
     );
