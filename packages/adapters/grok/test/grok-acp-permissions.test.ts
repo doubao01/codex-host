@@ -85,7 +85,7 @@ createInterface({input:process.stdin}).on('line', line => {
     });
   } catch (error) {
     await transport.close();
-    await rm(root, { recursive: true, force: true });
+    await removeFixtureDirectory(root);
     throw error;
   }
   return {
@@ -98,9 +98,28 @@ createInterface({input:process.stdin}).on('line', line => {
         .map((line) => JSON.parse(line)),
     close: async () => {
       await transport.close();
-      await rm(root, { recursive: true, force: true });
+      await removeFixtureDirectory(root);
     },
   };
+}
+
+/**
+ * Removes a fixture directory, retrying while a child process still holds a
+ * handle. Windows reports EBUSY/EPERM for a moment after a process exits,
+ * where POSIX unlinks immediately.
+ */
+async function removeFixtureDirectory(root: string): Promise<void> {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      await rm(root, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY") || attempt === 9)
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
 }
 
 describe("Grok ACP permission wire", () => {
