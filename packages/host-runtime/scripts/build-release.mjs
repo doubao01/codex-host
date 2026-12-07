@@ -31,6 +31,8 @@ const allowedRuntimePackages = new Set([
   "ws",
   "yaml",
   "zod",
+  // TOML round-trip for the Codex config writer (BSD-3-Clause).
+  "smol-toml",
   // Cross-process writes to the shared Desktop extension selection.
   "proper-lockfile",
   "graceful-fs",
