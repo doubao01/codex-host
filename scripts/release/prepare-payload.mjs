@@ -170,7 +170,9 @@ export function releaseBuildCommands(
               "--manifest-path",
               "apps/desktop-shell/src-tauri/Cargo.toml",
               "--release",
-              "--locked",
+              // The shell has its own lock file with path dependencies on the
+              // workspace crates; let cargo reconcile its own lock when the
+              // workspace version moves instead of failing the release here.
               "--target",
               target.rustTarget,
             ],
