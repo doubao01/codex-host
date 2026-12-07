@@ -48,6 +48,13 @@ function seedHistory(file: string, label: string): void {
   }
 }
 
+/**
+ * Waiting window for a Turn to settle. The sparse case replays 594 history rows
+ * through SQLite, which takes noticeably longer on Windows, and vi.waitFor's
+ * 1 s default is not enough there. The assertion itself is unchanged.
+ */
+const TURN_SETTLE_TIMEOUT_MS = process.platform === "win32" ? 15_000 : 5_000;
+
 it.each([
   { boundary: 2, occupied: 2, next: 3 },
   { boundary: 377, occupied: 594, next: 594 },
@@ -147,10 +154,12 @@ it.each([
             input: [{ type: "text", text: `live ${index}` }],
           }),
         ).toHaveProperty("result");
-        await vi.waitFor(() =>
-          expect(fixture.collector.messages.slice(offset)).toEqual(
-            expect.arrayContaining([expect.objectContaining({ method: "turn/completed" })]),
-          ),
+        await vi.waitFor(
+          () =>
+            expect(fixture.collector.messages.slice(offset)).toEqual(
+              expect.arrayContaining([expect.objectContaining({ method: "turn/completed" })]),
+            ),
+          { timeout: TURN_SETTLE_TIMEOUT_MS },
         );
         expect(
           fixture.collector.messages
