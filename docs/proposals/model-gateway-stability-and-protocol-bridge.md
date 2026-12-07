@@ -171,6 +171,20 @@ GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:3425 GEMINI_API_KEY=magpie
 
 协议转换、账号池与路由随后由 Magpie 承担，自研网关的坐标不再注入。未配置 Magpie 来源时行为与阶段二完全一致。
 
+### 由 Magpie 生成客户端配置
+
+Magpie 掌握各 agent 的配置格式。除了注入环境变量，Host 还会请求它的 `POST /v1/magpie/agent-config`，把返回的文件按路径写入用户目录：
+
+```
+POST /v1/magpie/agent-config
+{"agent":"opencode","gateway":"http://127.0.0.1:3425","key_env":"...","models":[...]}
+→ {"files":[{"path":".config/opencode/opencode.json","content":"…","mode":"0644"}]}
+```
+
+只有 Magpie 能生成的 agent 走这条路径（`codex`、`claude-code`、`opencode`、`dsh`）。其余 agent 保留本仓库自己的配置生成器：Pi 写 `models.json`、OMP 写 `models.yml`、Kimi Code 写 `config.toml`。Qwen Code 与 Grok 只需环境变量，不涉及配置文件。
+
+该请求是 fire-and-forget：环境变量已覆盖常见场景，Magpie 拒绝该 agent（422）或不可达时既不延迟也不阻断会话。写入路径限制在用户主目录内，越界条目被跳过。
+
 ### 边界
 
 - 探测失败（未安装、未启动、端口被占）不报错，界面提示未找到，用户可继续使用自研网关。
@@ -184,6 +198,7 @@ packages/host-runtime/src/gateway/
 ├── model-gateway-server.ts         # 现有，增加 identity 与桥接分支
 ├── model-gateway-identity.ts       # 阶段一：token / 端口持久化
 ├── magpie-discovery.ts             # 可选上游：Magpie 探测与端点识别
+├── magpie-agent-config.ts          # 可选上游：向 Magpie 索取并写入客户端配置
 └── protocol-bridge/
     ├── index.ts                    # WireBridge 接口与注册表
     ├── anthropic-openai.ts         # 双向转换器

@@ -218,7 +218,7 @@
 | 文档 | 内容与阅读时机 |
 | --- | --- |
 | [`proposals/documentation-system-research.md`](proposals/documentation-system-research.md) | 官方开发者工具文档体系调研、六种文档载体比较，以及 codexhost 信息架构、能力/CLI 生成、文档 CI 和中英文维护建议；不代表已实施。 |
-| [`proposals/model-gateway-stability-and-protocol-bridge.md`](proposals/model-gateway-stability-and-protocol-bridge.md) | 模型网关的稳定身份（token / 端口持久化）与 Anthropic⇄OpenAI 协议桥接分阶段方案、开源实现调研与验收边界；规划网关稳定性或扩展 Harness 覆盖面时阅读。 |
+| [`proposals/model-gateway-stability-and-protocol-bridge.md`](proposals/model-gateway-stability-and-protocol-bridge.md) | 模型网关的稳定身份（token / 端口持久化）、Anthropic⇄OpenAI 协议桥接、Harness 覆盖面与可选 Magpie 上游的分阶段方案、开源调研与验收边界；规划网关稳定性、扩展 Harness 覆盖面或接入 Magpie 时阅读。 |
 | [`proposals/external-harness-idle-unload-proposal.md`](proposals/external-harness-idle-unload-proposal.md) | 外部 Harness 空闲释放与恢复方案、实现进展及验证边界；评估闲置资源回收时阅读。 |
 | [`proposals/Reasoning 实时预览与持久 Transcript 的后续方案.md`](proposals/Reasoning%20实时预览与持久%20Transcript%20的后续方案.md) | Reasoning 实时预览与持久留痕方案；规划 Reasoning 展示时阅读。 |
 | [`proposals/外部 Harness 回合文件变更汇总问题与后续方案.md`](proposals/外部%20Harness%20回合文件变更汇总问题与后续方案.md) | Turn 文件变更重复汇总问题、语义分层和候选方案；设计净 diff 时阅读。 |

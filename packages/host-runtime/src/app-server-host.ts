@@ -11024,6 +11024,12 @@ export class AppServerHost {
     }
   }
 
+  /** Distinct model ids the pool can route, in pool order. */
+  #poolModelIds(): string[] {
+    if (!this.#modelProviders) return [];
+    return [...new Set(this.#modelProviders.registry.listPool().map((entry) => entry.modelId))];
+  }
+
   #externalEnvironment(adapter: HarnessAdapter): NodeJS.ProcessEnv {
     const environment = { ...(this.#options.environment ?? process.env) };
     if (!this.#modelProviders) return environment;
@@ -11058,7 +11064,7 @@ export class AppServerHost {
     // these into their own native configuration; the rest ignore them.
     environment[MODEL_GATEWAY_ENDPOINT_ENV] = gateway.endpoint;
     environment[MODEL_GATEWAY_TOKEN_ENV] = gateway.token;
-    const poolModelIds = [...new Set(this.#modelProviders.registry.listPool().map((entry) => entry.modelId))];
+    const poolModelIds = this.#poolModelIds();
     if (poolModelIds.length > 0) environment[MODEL_GATEWAY_MODELS_ENV] = poolModelIds.join(",");
     if (adapter.harnessId === "claude-code") {
       environment.ANTHROPIC_BASE_URL = gateway.endpoint;
@@ -11226,9 +11232,7 @@ export class AppServerHost {
   ): Promise<void> {
     const agent = adapter.harnessId;
     if (!isMagpieConfigurableAgent(agent)) return;
-    const modelIds = this.#modelProviders
-      ? [...new Set(this.#modelProviders.registry.listPool().map((entry) => entry.modelId))]
-      : [];
+    const modelIds = this.#poolModelIds();
     const generated = await fetchMagpieAgentConfig({
       endpoint,
       key,
