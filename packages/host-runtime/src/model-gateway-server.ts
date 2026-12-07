@@ -24,9 +24,12 @@ import {
 const MAX_FORWARD_BODY_BYTES = 32 * 1024 * 1024;
 const TEST_TIMEOUT_MS = 15_000;
 
-/** Delegation environment keys carrying the local Gateway endpoint / token. */
-export const MODEL_GATEWAY_ENDPOINT_ENV = "CODEXHOST_MODEL_GATEWAY_ENDPOINT";
-export const MODEL_GATEWAY_TOKEN_ENV = "CODEXHOST_MODEL_GATEWAY_TOKEN";
+/** Delegation environment keys carrying the local Gateway endpoint / token.
+ * Re-exported from shared-contracts so Harness adapters can consume them. */
+export {
+  MODEL_GATEWAY_ENDPOINT_ENV,
+  MODEL_GATEWAY_TOKEN_ENV,
+} from "@codexhost/shared-contracts";
 
 export interface ModelGatewayProviderSource {
   getProvider(id: string): ModelProviderConfig | null;

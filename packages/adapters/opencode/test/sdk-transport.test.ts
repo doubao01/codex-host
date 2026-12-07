@@ -62,6 +62,33 @@ describe("OpenCode SDK transport", () => {
     expect(input.OPENCODE_CONFIG_CONTENT).toContain('"ask"');
   });
 
+  it("turns injected Gateway coordinates into an OpenCode provider config", () => {
+    const env = managedOpenCodeEnvironment({
+      PATH: "/synthetic/bin",
+      CODEXHOST_MODEL_GATEWAY_ENDPOINT: "http://127.0.0.1:45999/",
+      CODEXHOST_MODEL_GATEWAY_TOKEN: "gateway-token",
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        model: "custom/model",
+        enabled_providers: ["custom", "codexhost-gateway"],
+        provider: { custom: { npm: "@ai-sdk/openai-compatible" } },
+      }),
+    });
+    const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}");
+    expect(config.provider["codexhost-gateway"]).toEqual({
+      npm: "@ai-sdk/openai-compatible",
+      options: { apiKey: "gateway-token", baseURL: "http://127.0.0.1:45999/v1" },
+    });
+    // No duplicate id, and the user's own provider/model survive.
+    expect(config.enabled_providers.filter((id: string) => id === "codexhost-gateway")).toHaveLength(1);
+    expect(config.provider.custom).toEqual({ npm: "@ai-sdk/openai-compatible" });
+    expect(config.model).toBe("custom/model");
+  });
+
+  it("ignores Gateway injection when coordinates are absent", () => {
+    const env = managedOpenCodeEnvironment({ PATH: "/synthetic/bin" });
+    expect(env.OPENCODE_CONFIG_CONTENT).toBeUndefined();
+  });
+
   it("rejects malformed config before enabling unattended execution", () => {
     expect(() =>
       managedOpenCodeEnvironment({ OPENCODE_CONFIG_CONTENT: "not-json" }, "unattended-full-access"),

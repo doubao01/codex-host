@@ -11009,13 +11009,18 @@ export class AppServerHost {
 
   #externalEnvironment(adapter: HarnessAdapter): NodeJS.ProcessEnv {
     const environment = { ...(this.#options.environment ?? process.env) };
-    if (
-      adapter.harnessId === "claude-code" &&
-      this.#modelProviders &&
-      this.#modelProviders.registry.snapshot().providers.length > 0
-    ) {
-      environment.ANTHROPIC_BASE_URL = this.#modelProviders.gateway.endpoint;
-      environment.ANTHROPIC_AUTH_TOKEN = this.#modelProviders.gateway.token;
+    if (!this.#modelProviders) return environment;
+    const { providers } = this.#modelProviders.registry.snapshot();
+    if (providers.length === 0) return environment;
+    const gateway = this.#modelProviders.gateway;
+    // Every Harness process receives the local Gateway coordinates. Adapters
+    // that know how to route model traffic (e.g. OpenCode, Claude Code) turn
+    // these into their own native configuration; the rest ignore them.
+    environment[MODEL_GATEWAY_ENDPOINT_ENV] = gateway.endpoint;
+    environment[MODEL_GATEWAY_TOKEN_ENV] = gateway.token;
+    if (adapter.harnessId === "claude-code") {
+      environment.ANTHROPIC_BASE_URL = gateway.endpoint;
+      environment.ANTHROPIC_AUTH_TOKEN = gateway.token;
     }
     return environment;
   }

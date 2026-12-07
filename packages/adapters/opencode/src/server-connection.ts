@@ -8,6 +8,10 @@ import path from "node:path";
 import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
 
 import { sanitizeDiagnosticTail } from "@codexhost/harness-adapter";
+import {
+  MODEL_GATEWAY_ENDPOINT_ENV,
+  MODEL_GATEWAY_TOKEN_ENV,
+} from "@codexhost/shared-contracts";
 
 import {
   OpenCodeExecutableError,
@@ -168,6 +172,50 @@ export interface OpenCodeServerConnectionLike {
   close(): Promise<void>;
 }
 
+/** OpenCode provider id the local Model Gateway is exposed under. */
+export const CODEXHOST_OPENCODE_PROVIDER_ID = "codexhost-gateway";
+
+/**
+ * Turns Gateway coordinates injected by the Host into an inline OpenCode
+ * provider config. Kept independent of the unattended permission merge so a
+ * misconfigured Gateway fails closed at Server start with a clear message.
+ */
+function applyGatewayProvider(merged: NodeJS.ProcessEnv): void {
+  const endpoint = merged[MODEL_GATEWAY_ENDPOINT_ENV];
+  const token = merged[MODEL_GATEWAY_TOKEN_ENV];
+  if (!endpoint || !token) return;
+
+  const existing = merged.OPENCODE_CONFIG_CONTENT;
+  let config: Record<string, unknown> = {};
+  if (existing !== undefined) {
+    try {
+      const parsed: unknown = JSON.parse(existing);
+      if (!isRecord(parsed)) throw new Error("OpenCode config content must be an object");
+      config = { ...parsed };
+    } catch (error) {
+      throw new OpenCodeTransportError("unavailable", "OpenCode config content must be valid JSON", {
+        cause: error,
+      });
+    }
+  }
+
+  const providers = isRecord(config.provider) ? { ...config.provider } : {};
+  providers[CODEXHOST_OPENCODE_PROVIDER_ID] = {
+    npm: "@ai-sdk/openai-compatible",
+    options: { apiKey: token, baseURL: `${endpoint.replace(/\/+$/u, "")}/v1` },
+  };
+  const enabled = Array.isArray(config.enabled_providers)
+    ? config.enabled_providers.filter(
+        (id): id is string => typeof id === "string" && id !== CODEXHOST_OPENCODE_PROVIDER_ID,
+      )
+    : [];
+  merged.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+    ...config,
+    enabled_providers: [...enabled, CODEXHOST_OPENCODE_PROVIDER_ID],
+    provider: providers,
+  });
+}
+
 export function managedOpenCodeEnvironment(
   environment: Record<string, string | undefined> | undefined,
   executionPolicy: "default" | "unattended-full-access" = "default",
@@ -200,6 +248,7 @@ export function managedOpenCodeEnvironment(
     // applied before this dedicated Server accepts any Session.
     merged.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...config, permission: "allow" });
   }
+  applyGatewayProvider(merged);
   return merged;
 }
 

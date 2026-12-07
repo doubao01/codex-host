@@ -207,3 +207,7 @@ export const modelGatewayStatusResultSchema = z
   .strict();
 
 export type ModelGatewayStatusResult = z.infer<typeof modelGatewayStatusResultSchema>;
+
+/** Environment keys the Host uses to hand the local Model Gateway to Harness processes. */
+export const MODEL_GATEWAY_ENDPOINT_ENV = "CODEXHOST_MODEL_GATEWAY_ENDPOINT";
+export const MODEL_GATEWAY_TOKEN_ENV = "CODEXHOST_MODEL_GATEWAY_TOKEN";
