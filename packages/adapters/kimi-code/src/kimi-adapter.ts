@@ -53,6 +53,7 @@ import {
   type KimiNativeConfig,
 } from "./models.js";
 import { KimiSession, kimiSessionCapabilities } from "./kimi-session.js";
+import { ensureKimiGatewayProvider, kimiConfigDirectory } from "./kimi-gateway-provider.js";
 import { KIMI_DEFAULT_COMMAND_CATALOG } from "./slash-commands.js";
 import { copyKimiCommandHistory, readKimiCommandHistory } from "./command-history.js";
 import { KimiRollbackError, rollbackKimiNativeSession } from "./native-rollback.js";
@@ -158,6 +159,28 @@ function stateFromConfig(
         }
       : {}),
   };
+}
+
+/** Writes the Gateway provider into Kimi's config.toml when coordinates exist. */
+async function syncKimiGatewayProvider(environment: NodeJS.ProcessEnv): Promise<void> {
+  const endpoint = environment.CODEXHOST_MODEL_GATEWAY_ENDPOINT;
+  if (!endpoint) return;
+  const raw = environment.CODEXHOST_MODEL_GATEWAY_MODELS;
+  const modelIds = raw
+    ? raw
+        .split(",")
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0)
+    : [];
+  try {
+    await ensureKimiGatewayProvider({
+      configDirectory: kimiConfigDirectory(environment),
+      endpoint,
+      modelIds,
+    });
+  } catch (error) {
+    process.stderr.write(`codexhost Kimi gateway provider: ${String(error)}\n`);
+  }
 }
 
 export class KimiAdapter implements HarnessAdapter {
@@ -340,6 +363,9 @@ export class KimiAdapter implements HarnessAdapter {
     }
     const requestedModelAlias = "model" in input ? input.model?.id : undefined;
     const environment = { ...process.env, ...this.#options.environment, ...input.environment };
+    // Register the Gateway provider before the CLI reads config.toml, so model
+    // aliases resolve. A write failure must not block the Session.
+    await syncKimiGatewayProvider(environment);
     const cwd = input.cwd ?? process.cwd();
     const kimiCodeHome = getKimiCodeHome(this.#options.homeDirectory, environment);
 

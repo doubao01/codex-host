@@ -139,6 +139,7 @@ import {
   type PiNativeModelRef,
 } from "./pi-model-catalog.js";
 import { piUsageHistory, piUsageRecord, type PiUsageObservation } from "./pi-usage.js";
+import { ensurePiGatewayProvider, piAgentDirectory } from "./pi-gateway-provider.js";
 import {
   piDynamicCommandPrompt,
   piLiveCommandCatalog,
@@ -2214,6 +2215,11 @@ class PiHarnessSession implements HarnessSession {
   }
 }
 
+/** Gateway coordinates the Host injects into every Harness process. */
+const GATEWAY_ENDPOINT_ENV = "CODEXHOST_MODEL_GATEWAY_ENDPOINT";
+const GATEWAY_TOKEN_ENV = "CODEXHOST_MODEL_GATEWAY_TOKEN";
+const GATEWAY_MODELS_ENV = "CODEXHOST_MODEL_GATEWAY_MODELS";
+
 export class PiAdapter implements HarnessAdapter {
   readonly normalizeStoredModelRef = normalizeStoredPiModelRef;
   readonly credentialImports: HarnessCredentialImports;
@@ -2469,6 +2475,11 @@ export class PiAdapter implements HarnessAdapter {
         },
       };
     }
+    // Point Pi at the local Gateway before any Session spawns. The endpoint is
+    // persisted in models.json; the token travels through --api-key, so it
+    // never lands on disk. A write failure must not block the Session.
+    await this.#syncGatewayProvider(input.environment);
+
     if (input.kind === "create") {
       if (input.permissionModeId) {
         return {
@@ -2793,6 +2804,41 @@ export class PiAdapter implements HarnessAdapter {
       }
       return { ok: false, error: normalizedError(error, "nativeFailure") };
     }
+  }
+
+  /**
+   * Writes the Gateway provider into Pi's `models.json` when the Host supplied
+   * Gateway coordinates. Model ids come from the pool so `/model` lists exactly
+   * what the Gateway can route.
+   */
+  async #syncGatewayProvider(environment: NodeJS.ProcessEnv | undefined): Promise<void> {
+    const source = environment ?? this.#environment;
+    const endpoint = source[GATEWAY_ENDPOINT_ENV];
+    if (!endpoint) return;
+    try {
+      await ensurePiGatewayProvider({
+        agentDirectory: piAgentDirectory(source),
+        endpoint,
+        modelIds: this.#gatewayModelIds(),
+      });
+    } catch (error) {
+      // A read-only or corrupt agent directory must not stop the Session.
+      process.stderr.write(`codexhost Pi gateway provider: ${String(error)}\n`);
+    }
+  }
+
+  /**
+   * Pool model ids the Gateway can serve, taken from the comma-separated
+   * `CODEXHOST_MODEL_GATEWAY_MODELS` the Host injects. An empty list keeps Pi's
+   * own catalog untouched.
+   */
+  #gatewayModelIds(): readonly string[] {
+    const raw = this.#environment[GATEWAY_MODELS_ENV];
+    if (!raw) return [];
+    return raw
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
   }
 
   #trackSession(

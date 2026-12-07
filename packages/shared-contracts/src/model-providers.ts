@@ -211,3 +211,5 @@ export type ModelGatewayStatusResult = z.infer<typeof modelGatewayStatusResultSc
 /** Environment keys the Host uses to hand the local Model Gateway to Harness processes. */
 export const MODEL_GATEWAY_ENDPOINT_ENV = "CODEXHOST_MODEL_GATEWAY_ENDPOINT";
 export const MODEL_GATEWAY_TOKEN_ENV = "CODEXHOST_MODEL_GATEWAY_TOKEN";
+/** Comma-separated pool model ids the Gateway can route. */
+export const MODEL_GATEWAY_MODELS_ENV = "CODEXHOST_MODEL_GATEWAY_MODELS";

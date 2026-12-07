@@ -34,6 +34,7 @@ const TEST_TIMEOUT_MS = 15_000;
 export {
   MODEL_GATEWAY_ENDPOINT_ENV,
   MODEL_GATEWAY_TOKEN_ENV,
+  MODEL_GATEWAY_MODELS_ENV,
 } from "@codexhost/shared-contracts";
 
 export interface ModelGatewayProviderSource {

@@ -363,6 +363,7 @@ import { defaultCodexConfigPath, syncCodexGatewayProvider } from "./codex-config
 import {
   MODEL_GATEWAY_ENDPOINT_ENV,
   MODEL_GATEWAY_TOKEN_ENV,
+  MODEL_GATEWAY_MODELS_ENV,
   type ModelGateway,
 } from "./model-gateway-server.js";
 import type { ModelProviderRegistry } from "./model-provider-registry.js";
@@ -11018,6 +11019,8 @@ export class AppServerHost {
     // these into their own native configuration; the rest ignore them.
     environment[MODEL_GATEWAY_ENDPOINT_ENV] = gateway.endpoint;
     environment[MODEL_GATEWAY_TOKEN_ENV] = gateway.token;
+    const poolModelIds = [...new Set(this.#modelProviders.registry.listPool().map((entry) => entry.modelId))];
+    if (poolModelIds.length > 0) environment[MODEL_GATEWAY_MODELS_ENV] = poolModelIds.join(",");
     if (adapter.harnessId === "claude-code") {
       environment.ANTHROPIC_BASE_URL = gateway.endpoint;
       environment.ANTHROPIC_AUTH_TOKEN = gateway.token;

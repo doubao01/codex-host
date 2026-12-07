@@ -4,6 +4,7 @@ import {
   type SubagentConfiguration,
 } from "@codexhost/harness-adapter";
 import { createOmpUsageStatistics } from "./omp-usage-statistics.js";
+import { ensureOmpGatewayProvider, ompAgentDirectory } from "./omp-gateway-provider.js";
 import {
   listOmpModels,
   type OmpModelListInput,
@@ -3030,6 +3031,28 @@ export class OmpAdapter implements HarnessAdapter {
     }
   }
 
+  /** Writes the Gateway provider into OMP's models.yml when coordinates exist. */
+  async #syncGatewayProvider(environment: NodeJS.ProcessEnv): Promise<void> {
+    const endpoint = environment.CODEXHOST_MODEL_GATEWAY_ENDPOINT;
+    if (!endpoint) return;
+    const raw = environment.CODEXHOST_MODEL_GATEWAY_MODELS;
+    const modelIds = raw
+      ? raw
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+      : [];
+    try {
+      await ensureOmpGatewayProvider({
+        agentDirectory: ompAgentDirectory(environment),
+        endpoint,
+        modelIds,
+      });
+    } catch (error) {
+      process.stderr.write(`codexhost OMP gateway provider: ${String(error)}\n`);
+    }
+  }
+
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
     if (this.#closePromise) {
       return { ok: false, error: invalidState("Omp Adapter is closed") };
@@ -3055,6 +3078,10 @@ export class OmpAdapter implements HarnessAdapter {
     const environment = input.environment
       ? { ...this.#environment, ...input.environment }
       : this.#environment;
+    // Register the local Gateway before OMP starts a Server, so `/model`
+    // lists what the Gateway can route. A write failure must not block the
+    // Session: OMP falls back to its own catalog.
+    await this.#syncGatewayProvider(environment);
     if (input.kind === "create") {
       let permissionModeId =
         input.permissionModeId ??
