@@ -12,6 +12,7 @@ import { Agent as HttpAgent } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import {
+  defaultModelProviderPath,
   isAnthropicWireFormat,
   isOpenAiWireFormat,
   type ModelPoolEntry,
@@ -21,7 +22,9 @@ import {
   type ModelProviderWireFormat,
 } from "@codexhost/shared-contracts";
 
+import type { JsonValue } from "@codexhost/shared-contracts";
 import type { GatewayIdentity } from "./gateway/model-gateway-identity.js";
+import { wireBridge, type WireBridge } from "./gateway/protocol-bridge/index.js";
 
 const MAX_FORWARD_BODY_BYTES = 32 * 1024 * 1024;
 const TEST_TIMEOUT_MS = 15_000;
@@ -132,6 +135,9 @@ function forwardHeaders(
   delete headers.host;
   delete headers.connection;
   delete headers["keep-alive"];
+  // The body may be rewritten by a protocol bridge; never reuse the inbound
+  // length, which would truncate or stall the upstream read.
+  delete headers["content-length"];
   Object.assign(headers, customHeaders(provider));
   if (isAnthropicWireFormat(provider.wireFormat)) {
     delete headers.authorization;
@@ -261,6 +267,7 @@ export async function startModelGateway(input: {
     path: string,
     body: Buffer,
     incomingHeaders: IncomingHttpHeaders,
+    bridge?: WireBridge,
   ): Promise<
     | { kind: "forwarded" }
     | { kind: "status"; status: number }
@@ -286,9 +293,86 @@ export async function startModelGateway(input: {
           const headers = normalizeHeaders(upstreamResponse.headers);
           delete headers.connection;
           delete headers["keep-alive"];
-          response.writeHead(status, headers);
-          upstreamResponse.pipe(response);
-          resolve({ kind: "forwarded" });
+
+          if (!bridge) {
+            response.writeHead(status, headers);
+            upstreamResponse.pipe(response);
+            resolve({ kind: "forwarded" });
+            return;
+          }
+
+          const contentType = String(headers["content-type"] ?? "");
+          if (contentType.includes("text/event-stream")) {
+            // Streaming: register listeners before any data arrives, transform
+            // each upstream frame as it comes, then flush terminal events.
+            const transformer = bridge.createStreamTransformer();
+            response.writeHead(status, {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache",
+              connection: "keep-alive",
+            });
+            let pending = "";
+            upstreamResponse.on("data", (chunk: Buffer) => {
+              pending += chunk.toString("utf8");
+              let boundary = pending.indexOf("\n\n");
+              while (boundary >= 0) {
+                const frame = pending.slice(0, boundary + 2);
+                pending = pending.slice(boundary + 2);
+                const dataLine = frame.split("\n").find((line) => line.startsWith("data:"));
+                if (dataLine && dataLine.slice(5).trim() !== "[DONE]") {
+                  try {
+                    const parsed = JSON.parse(dataLine.slice(5).trim()) as JsonValue;
+                    for (const event of transformer.onChunk(parsed)) response.write(event);
+                  } catch {
+                    // Ignore a malformed frame; terminal events still close the stream.
+                  }
+                }
+                boundary = pending.indexOf("\n\n");
+              }
+            });
+            upstreamResponse.once("end", () => {
+              for (const event of transformer.onEnd()) response.write(event);
+              response.end();
+              resolve({ kind: "forwarded" });
+            });
+            upstreamResponse.once("error", () => {
+              response.end();
+              resolve({ kind: "forwarded" });
+            });
+            response.once("close", () => upstreamResponse.destroy());
+            return;
+          }
+
+          // Non-streaming: buffer the body, rewrite it, then commit. This stays
+          // before any bytes reach the client, so a parse failure can still be
+          // reported as an Anthropic-shaped error.
+          const chunks: Buffer[] = [];
+          upstreamResponse.on("data", (chunk: Buffer) => chunks.push(chunk));
+          upstreamResponse.once("end", () => {
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as JsonValue;
+              const payload = JSON.stringify(bridge.convertResponse(parsed));
+              const responseHeaders = { ...headers };
+              delete responseHeaders["transfer-encoding"];
+              responseHeaders["content-length"] = String(Buffer.byteLength(payload));
+              response.writeHead(status, responseHeaders);
+              response.end(payload);
+            } catch (error) {
+              const payload = JSON.stringify({
+                type: "error",
+                error: {
+                  type: "api_error",
+                  message: error instanceof Error ? error.message : String(error),
+                },
+              });
+              response.writeHead(502, {
+                "content-type": "application/json",
+                "content-length": String(Buffer.byteLength(payload)),
+              });
+              response.end(payload);
+            }
+            resolve({ kind: "forwarded" });
+          });
         },
       );
       upstream.on("error", (error: Error) => {
@@ -381,7 +465,35 @@ export async function startModelGateway(input: {
         // Forward the body anyway; the upstream may reject it with a clearer error.
       }
 
-      const candidates = candidatesFor(modelId, wireFormat);
+      let candidates = candidatesFor(modelId, wireFormat);
+      let bridge: WireBridge | null = null;
+      let forwardBody = body;
+
+      // No same-group provider: look for a bridgeable upstream format and
+      // rewrite the request once, up front, so every candidate gets the same
+      // body. Providers are selected in their original configuration order.
+      if (candidates.length === 0) {
+        const upstreamFormats: readonly ModelProviderWireFormat[] = [
+          "openai-chat",
+          "anthropic",
+          "openai-responses",
+        ];
+        for (const format of upstreamFormats) {
+          const candidateBridge = wireBridge(wireFormat, format);
+          if (!candidateBridge) continue;
+          const converted = candidateBridge.convertRequest(
+            JSON.parse(body.toString("utf8")) as JsonValue,
+          );
+          if (converted === null) continue;
+          const bridged = candidatesFor(modelId, format);
+          if (bridged.length === 0) continue;
+          candidates = bridged;
+          bridge = candidateBridge;
+          forwardBody = Buffer.from(JSON.stringify(converted));
+          break;
+        }
+      }
+
       if (candidates.length === 0) {
         writeJson(response, 503, {
           error: {
@@ -395,13 +507,18 @@ export async function startModelGateway(input: {
         { kind: "status"; status: number } | { kind: "network"; message: string } | null = null;
       for (const provider of candidates) {
         const forwardPath =
-          provider.path !== undefined && provider.path.length > 0 ? provider.path : url.pathname;
+          provider.path !== undefined && provider.path.length > 0
+            ? provider.path
+            : bridge
+              ? defaultModelProviderPath(bridge.to)
+              : url.pathname;
         const outcome = await attemptForward(
           response,
           provider,
           forwardPath,
-          body,
+          forwardBody,
           request.headers,
+          bridge ?? undefined,
         );
         if (outcome.kind === "forwarded") return;
         lastFailure = outcome;
