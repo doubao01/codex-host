@@ -79,7 +79,9 @@ describe("OpenCode SDK transport", () => {
       options: { apiKey: "gateway-token", baseURL: "http://127.0.0.1:45999/v1" },
     });
     // No duplicate id, and the user's own provider/model survive.
-    expect(config.enabled_providers.filter((id: string) => id === "codexhost-gateway")).toHaveLength(1);
+    expect(
+      config.enabled_providers.filter((id: string) => id === "codexhost-gateway"),
+    ).toHaveLength(1);
     expect(config.provider.custom).toEqual({ npm: "@ai-sdk/openai-compatible" });
     expect(config.model).toBe("custom/model");
   });

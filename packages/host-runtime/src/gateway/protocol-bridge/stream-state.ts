@@ -32,8 +32,7 @@ export class OpenAiToAnthropicStreamState {
 
     if (isRecord(chunk.usage)) {
       this.#usage = {
-        input_tokens:
-          typeof chunk.usage.prompt_tokens === "number" ? chunk.usage.prompt_tokens : 0,
+        input_tokens: typeof chunk.usage.prompt_tokens === "number" ? chunk.usage.prompt_tokens : 0,
         output_tokens:
           typeof chunk.usage.completion_tokens === "number" ? chunk.usage.completion_tokens : 0,
       };

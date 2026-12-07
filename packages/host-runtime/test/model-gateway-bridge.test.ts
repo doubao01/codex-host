@@ -7,7 +7,11 @@ import { startModelGateway } from "../src/model-gateway-server.js";
 
 const openaiId = modelProviderIdSchema.parse("bridge-openai");
 
-type Captured = { path: string; headers: Record<string, string | string[] | undefined>; body: unknown };
+type Captured = {
+  path: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: unknown;
+};
 
 async function openAiUpstream(handler: (body: unknown) => unknown): Promise<{
   endpoint: string;
@@ -21,7 +25,11 @@ async function openAiUpstream(handler: (body: unknown) => unknown): Promise<{
     request.once("end", () => {
       const raw = Buffer.concat(chunks).toString("utf8");
       let body: unknown = null;
-      try { body = JSON.parse(raw); } catch { /* keep raw */ }
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        /* keep raw */
+      }
       captured.push({ path: request.url ?? "", headers: request.headers, body });
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify(handler(body)));
@@ -113,7 +121,9 @@ describe("Model Gateway protocol bridge", () => {
     const upstream = await openAiUpstream(() => ({
       id: "chatcmpl-direct",
       model: "direct",
-      choices: [{ index: 0, message: { role: "assistant", content: "direct" }, finish_reason: "stop" }],
+      choices: [
+        { index: 0, message: { role: "assistant", content: "direct" }, finish_reason: "stop" },
+      ],
       usage: {},
     }));
     try {

@@ -50,10 +50,7 @@ function wireFormatLabel(
   return messages.modelServicesWireFormatAnthropic;
 }
 
-function thinkingLabel(
-  thinking: ModelPoolThinking,
-  messages: RendererSettingsMessages,
-): string {
+function thinkingLabel(thinking: ModelPoolThinking, messages: RendererSettingsMessages): string {
   if (thinking === "low") return messages.modelServicesReasoningLow;
   if (thinking === "medium") return messages.modelServicesReasoningMedium;
   if (thinking === "high") return messages.modelServicesReasoningHigh;
@@ -296,7 +293,9 @@ export function createModelServicesSettingsPage(
               modelId,
               ...(row.label.trim().length > 0 ? { label: row.label.trim() } : {}),
               providerId,
-              ...(contextWindow !== undefined && Number.isInteger(contextWindow) && contextWindow > 0
+              ...(contextWindow !== undefined &&
+              Number.isInteger(contextWindow) &&
+              contextWindow > 0
                 ? { contextWindow }
                 : {}),
               ...(maxOutput !== undefined && Number.isInteger(maxOutput) && maxOutput > 0
@@ -770,7 +769,9 @@ export function createModelServicesSettingsPage(
         const fetchButton = createButton(
           document,
           "settings-command-button settings-command-button--secondary",
-          providerBusy ? messages.modelServicesFetchingModels : messages.modelServicesDiscoverModels,
+          providerBusy
+            ? messages.modelServicesFetchingModels
+            : messages.modelServicesDiscoverModels,
           "refresh",
         );
         fetchButton.disabled = providerBusy;
@@ -826,7 +827,11 @@ export function createModelServicesSettingsPage(
         const headerRows = document.createElement("div");
         headerRows.className = "settings-model-headers__rows";
         headersBlock.append(headersHead, headerRows);
-        advanced.append(advancedSummary, field(messages.modelServicesProviderPath, pathInput), headersBlock);
+        advanced.append(
+          advancedSummary,
+          field(messages.modelServicesProviderPath, pathInput),
+          headersBlock,
+        );
 
         // 7. Actions.
         const actions = document.createElement("div");
@@ -1024,7 +1029,9 @@ export function createModelServicesSettingsPage(
           form.models.forEach((row, index) => {
             const rowElement = document.createElement("div");
             rowElement.className = "settings-model-pool-entry";
-            rowElement.dataset.modelPoolEntry = providerId ? `${providerId}/${row.modelId}` : row.modelId;
+            rowElement.dataset.modelPoolEntry = providerId
+              ? `${providerId}/${row.modelId}`
+              : row.modelId;
 
             const contextInput = document.createElement("input");
             contextInput.type = "number";
@@ -1082,13 +1089,9 @@ export function createModelServicesSettingsPage(
               row.thinking = thinkingSelect.value as ModelPoolThinking | "";
             });
 
-            const visionToggle = switchRow(
-              messages.modelServicesVision,
-              row.vision,
-              (next) => {
-                row.vision = next;
-              },
-            );
+            const visionToggle = switchRow(messages.modelServicesVision, row.vision, (next) => {
+              row.vision = next;
+            });
             visionToggle.style.flex = "1";
 
             const applyButton = createButton(

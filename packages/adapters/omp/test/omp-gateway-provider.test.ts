@@ -48,7 +48,14 @@ describe("OMP Model Gateway provider", () => {
     const file = path.join(directory, "models.yml");
     await writeFile(
       file,
-      ["modelRoles:", "  default: spark/minimax-m3", "providers:", "  spark:", "    baseUrl: http://10.0.0.1:8000/v1", "    api: openai-completions"].join("\n"),
+      [
+        "modelRoles:",
+        "  default: spark/minimax-m3",
+        "providers:",
+        "  spark:",
+        "    baseUrl: http://10.0.0.1:8000/v1",
+        "    api: openai-completions",
+      ].join("\n"),
       "utf8",
     );
 

@@ -54,8 +54,12 @@ describe("Model Gateway identity", () => {
     const paths = gatewayIdentityPaths(directory);
 
     expect((await readFile(paths.token, "utf8")).trim()).toBe(identity.token);
-    expect((await stat(paths.token)).mode & 0o777).toBe(0o600);
-    expect((await stat(paths.port)).mode & 0o777).toBe(0o600);
+    // Windows reports synthetic modes, so POSIX permission bits only mean
+    // something where the platform actually stores them.
+    if (process.platform !== "win32") {
+      expect((await stat(paths.token)).mode & 0o777).toBe(0o600);
+      expect((await stat(paths.port)).mode & 0o777).toBe(0o600);
+    }
   });
 
   it("replaces a corrupted token instead of trusting it", async () => {

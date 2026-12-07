@@ -222,6 +222,7 @@ describe("release Host and independent plugin Bundles", () => {
         "shebang-command",
         "shebang-regex",
         "signal-exit",
+        "smol-toml",
         "which",
         "ws",
         "yaml",

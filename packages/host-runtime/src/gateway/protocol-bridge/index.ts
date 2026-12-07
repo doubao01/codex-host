@@ -1,9 +1,6 @@
 import type { JsonValue, ModelProviderWireFormat } from "@codexhost/shared-contracts";
 
-import {
-  anthropicToOpenAiChat,
-  openAiChatToAnthropic,
-} from "./anthropic-openai.js";
+import { anthropicToOpenAiChat, openAiChatToAnthropic } from "./anthropic-openai.js";
 import { OpenAiToAnthropicStreamState } from "./stream-state.js";
 
 /** Direction of a wire-format bridge. */
@@ -50,9 +47,6 @@ export function wireBridge(
 }
 
 /** True when the two wire formats can be bridged in either direction. */
-export function canBridge(
-  from: ModelProviderWireFormat,
-  to: ModelProviderWireFormat,
-): boolean {
+export function canBridge(from: ModelProviderWireFormat, to: ModelProviderWireFormat): boolean {
   return wireBridge(from, to) !== null;
 }

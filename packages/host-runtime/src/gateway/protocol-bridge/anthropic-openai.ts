@@ -186,7 +186,8 @@ export function openAiChatToAnthropic(body: JsonValue): JsonValue {
     role: "assistant",
     model: typeof body.model === "string" ? body.model : "",
     content,
-    stop_reason: reason === "length" ? "max_tokens" : reason === "tool_calls" ? "tool_use" : "end_turn",
+    stop_reason:
+      reason === "length" ? "max_tokens" : reason === "tool_calls" ? "tool_use" : "end_turn",
     stop_sequence: null,
     usage: {
       input_tokens: usage && typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0,

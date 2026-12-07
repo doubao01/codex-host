@@ -83,7 +83,10 @@ export function probeMagpie(
         const chunks: Buffer[] = [];
         response.on("data", (chunk: Buffer) => chunks.push(chunk));
         response.once("end", () => {
-          finish({ endpoint: base, modelIds: parseModelIds(Buffer.concat(chunks).toString("utf8")) });
+          finish({
+            endpoint: base,
+            modelIds: parseModelIds(Buffer.concat(chunks).toString("utf8")),
+          });
         });
         response.once("error", () => finish(null));
       },

@@ -15,9 +15,7 @@ describe("Anthropic ⇄ OpenAI request conversion", () => {
       model: "m",
       max_tokens: 32,
       system: [{ type: "text", text: "be brief" }],
-      messages: [
-        { role: "user", content: [{ type: "text", text: "hello" }] },
-      ],
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
     });
     expect(converted).toEqual({
       model: "m",
@@ -42,9 +40,7 @@ describe("Anthropic ⇄ OpenAI request conversion", () => {
         },
         {
           role: "user",
-          content: [
-            { type: "tool_result", tool_use_id: "call_1", content: "found" },
-          ],
+          content: [{ type: "tool_result", tool_use_id: "call_1", content: "found" }],
         },
       ],
     });
@@ -75,7 +71,10 @@ describe("Anthropic ⇄ OpenAI request conversion", () => {
       stream: true,
     }) as Record<string, JsonValue>;
     expect(converted.tools).toEqual([
-      { type: "function", function: { name: "t", description: "d", parameters: { type: "object" } } },
+      {
+        type: "function",
+        function: { name: "t", description: "d", parameters: { type: "object" } },
+      },
     ]);
     expect(converted.stop).toEqual(["END"]);
     expect(converted.stream).toBe(true);
@@ -121,9 +120,7 @@ describe("Anthropic ⇄ OpenAI request conversion", () => {
         {
           message: {
             content: "",
-            tool_calls: [
-              { id: "x", function: { name: "f", arguments: "not-json" } },
-            ],
+            tool_calls: [{ id: "x", function: { name: "f", arguments: "not-json" } }],
           },
           finish_reason: "tool_calls",
         },
@@ -146,7 +143,11 @@ describe("Bridge registry", () => {
 describe("OpenAI → Anthropic stream transform", () => {
   it("emits message_start, text deltas, and terminal events", () => {
     const state = new OpenAiToAnthropicStreamState();
-    const first = state.onChunk({ id: "c1", model: "m", choices: [{ delta: { role: "assistant" }, index: 0 }] });
+    const first = state.onChunk({
+      id: "c1",
+      model: "m",
+      choices: [{ delta: { role: "assistant" }, index: 0 }],
+    });
     expect(first.map((event) => event.split("\n")[0])).toEqual(["event: message_start"]);
 
     const text = state.onChunk({
@@ -179,9 +180,7 @@ describe("OpenAI → Anthropic stream transform", () => {
       choices: [
         {
           delta: {
-            tool_calls: [
-              { index: 0, id: "call_1", function: { name: "lookup", arguments: "" } },
-            ],
+            tool_calls: [{ index: 0, id: "call_1", function: { name: "lookup", arguments: "" } }],
           },
           index: 0,
         },

@@ -17,7 +17,10 @@ afterEach(async () => {
 
 /** A stand-in for the Magpie gateway that answers /v1/models. */
 async function fakeMagpie(
-  handler: (url: string | undefined, authorization: string | undefined) => {
+  handler: (
+    url: string | undefined,
+    authorization: string | undefined,
+  ) => {
     status: number;
     body: string;
   },

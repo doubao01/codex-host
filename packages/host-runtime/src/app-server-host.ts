@@ -11254,7 +11254,9 @@ export class AppServerHost {
     await this.#writer.json(
       rpcEnvelope(request, {
         result: jsonValueSchema.parse(
-          magpieProbeResultSchema.parse(result ?? { endpoint: MAGPIE_DEFAULT_ENDPOINT, modelIds: [] }),
+          magpieProbeResultSchema.parse(
+            result ?? { endpoint: MAGPIE_DEFAULT_ENDPOINT, modelIds: [] },
+          ),
         ),
       }),
     );

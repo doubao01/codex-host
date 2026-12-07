@@ -96,9 +96,7 @@ async function readOrAllocatePort(file: string): Promise<number> {
 }
 
 /** Reads the persisted identity, creating whatever is missing. */
-export async function loadOrCreateGatewayIdentity(
-  dataDirectory: string,
-): Promise<GatewayIdentity> {
+export async function loadOrCreateGatewayIdentity(dataDirectory: string): Promise<GatewayIdentity> {
   await mkdir(dataDirectory, { recursive: true, mode: 0o700 }).catch(() => undefined);
   const token = await readOrCreateToken(path.join(dataDirectory, TOKEN_FILE_NAME));
   const port = await readOrAllocatePort(path.join(dataDirectory, PORT_FILE_NAME));

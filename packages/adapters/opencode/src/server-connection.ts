@@ -8,10 +8,7 @@ import path from "node:path";
 import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
 
 import { sanitizeDiagnosticTail } from "@codexhost/harness-adapter";
-import {
-  MODEL_GATEWAY_ENDPOINT_ENV,
-  MODEL_GATEWAY_TOKEN_ENV,
-} from "@codexhost/shared-contracts";
+import { MODEL_GATEWAY_ENDPOINT_ENV, MODEL_GATEWAY_TOKEN_ENV } from "@codexhost/shared-contracts";
 
 import {
   OpenCodeExecutableError,
@@ -193,9 +190,13 @@ function applyGatewayProvider(merged: NodeJS.ProcessEnv): void {
       if (!isRecord(parsed)) throw new Error("OpenCode config content must be an object");
       config = { ...parsed };
     } catch (error) {
-      throw new OpenCodeTransportError("unavailable", "OpenCode config content must be valid JSON", {
-        cause: error,
-      });
+      throw new OpenCodeTransportError(
+        "unavailable",
+        "OpenCode config content must be valid JSON",
+        {
+          cause: error,
+        },
+      );
     }
   }
 
