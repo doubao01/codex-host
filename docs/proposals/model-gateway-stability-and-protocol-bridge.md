@@ -1,6 +1,6 @@
 # 模型网关稳定性与协议桥接方案
 
-> 实施状态：阶段一（稳定身份）与阶段二（协议桥接）已实现；阶段三（扩展 Harness 覆盖面）按证据逐家推进。
+> 实施状态：阶段一（稳定身份）与阶段二（协议桥接）已实现；阶段三已接入 OpenCode、Qwen Code、Pi、OMP、Kimi Code、Grok 与 Claude Code，并支持可选的 Magpie 上游。
 
 本方案解决两个独立问题：Harness 进程持有的网关坐标在 Host 重启后失效，以及只认 Anthropic 协议的 Harness 无法使用 OpenAI 兼容来源。分阶段实施，每阶段可独立验收。
 
@@ -144,12 +144,46 @@ finish_reason     → 关闭所有开启的 block + message_delta(stop_reason, u
 
 结论：没有许可干净、体量合适、方向一致的现成库。桥接层自研，映射规则参考上述项目的行为（阅读实现理解边界，不复制代码）。
 
+## 可选上游：Magpie 网关
+
+[yetone/magpie](https://github.com/yetone/magpie)（MIT）在本机 `127.0.0.1:3425` 提供一个网关，同时说 OpenAI Chat、OpenAI Responses、Anthropic Messages 和 Gemini 四种协议并互相转换（含流式、工具调用、推理），另有账号池、配额耗尽自动切换、路由组与密钥掩码。它的覆盖面明显超过本仓库自研的网关（后者只做 Anthropic ⇄ OpenAI Chat）。
+
+### 为什么不做成硬依赖
+
+Magpie 是独立桌面应用，需要用户自行安装并启动，Host 无法代为安装。若模型配置完全依赖它，未安装的用户会失去全部模型能力。因此采用双轨：
+
+```
+已配置 Magpie 来源  →  注入四组环境变量，跳过自研网关
+无 Magpie 来源      →  走自研网关（阶段一、二的实现照常）
+```
+
+### 接入方式
+
+设置 → 模型服务 → **检测 Magpie 网关**：探测 `127.0.0.1:3425/v1/models`，有响应则把该网关登记为一个 `openai-chat` 来源（key 为 Magpie 对回环调用约定的字面量 `magpie`）。
+
+当某个来源的地址指向该回环端点时，Host 向每个 Harness 进程注入：
+
+```
+OPENAI_BASE_URL=http://127.0.0.1:3425/v1     OPENAI_API_KEY=magpie
+ANTHROPIC_BASE_URL=http://127.0.0.1:3425     ANTHROPIC_AUTH_TOKEN=magpie
+GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:3425 GEMINI_API_KEY=magpie
+```
+
+协议转换、账号池与路由随后由 Magpie 承担，自研网关的坐标不再注入。未配置 Magpie 来源时行为与阶段二完全一致。
+
+### 边界
+
+- 探测失败（未安装、未启动、端口被占）不报错，界面提示未找到，用户可继续使用自研网关。
+- 端口固定为 `3425`；Magpie 改端口后需要按实际地址手动添加来源。
+- Magpie 的桌面应用、订阅账号发现与隐私掩码均由它自己管理，本仓库不读取其配置目录。
+
 ## 代码结构
 
 ```
 packages/host-runtime/src/gateway/
 ├── model-gateway-server.ts         # 现有，增加 identity 与桥接分支
 ├── model-gateway-identity.ts       # 阶段一：token / 端口持久化
+├── magpie-discovery.ts             # 可选上游：Magpie 探测与端点识别
 └── protocol-bridge/
     ├── index.ts                    # WireBridge 接口与注册表
     ├── anthropic-openai.ts         # 双向转换器
