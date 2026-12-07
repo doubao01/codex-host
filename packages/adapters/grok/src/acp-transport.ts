@@ -415,6 +415,24 @@ function transportEvent(
   }
 }
 
+/**
+ * Maps the Host's Gateway coordinates onto Grok's own variables. Explicit user
+ * values win: a hand-set GROK_BASE_URL means they chose a different upstream.
+ */
+export function grokGatewayEnvironment(
+  environment: NodeJS.ProcessEnv | undefined,
+): Record<string, string> {
+  const endpoint = environment?.CODEXHOST_MODEL_GATEWAY_ENDPOINT;
+  const token = environment?.CODEXHOST_MODEL_GATEWAY_TOKEN;
+  if (!endpoint || !token) return {};
+  const out: Record<string, string> = {};
+  if (environment?.GROK_BASE_URL === undefined) {
+    out.GROK_BASE_URL = `${endpoint.replace(/\/+$/u, "")}/v1`;
+  }
+  if (environment?.GROK_API_KEY === undefined) out.GROK_API_KEY = token;
+  return out;
+}
+
 export function grokHomeDir(options: Pick<GrokAcpTransportOptions, "environment">): string {
   const environment = { ...process.env, ...options.environment };
   const home = environment.HOME ?? environment.USERPROFILE ?? os.homedir();
@@ -846,6 +864,7 @@ export class GrokAcpTransport {
       env: {
         ...process.env,
         ...this.#options.environment,
+        ...grokGatewayEnvironment(this.#options.environment),
         RUST_LOG: grokPermissionLogFilter(
           this.#options.environment?.RUST_LOG ?? process.env.RUST_LOG,
         ),
