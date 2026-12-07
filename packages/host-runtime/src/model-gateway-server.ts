@@ -21,6 +21,8 @@ import {
   type ModelProviderWireFormat,
 } from "@codexhost/shared-contracts";
 
+import type { GatewayIdentity } from "./gateway/model-gateway-identity.js";
+
 const MAX_FORWARD_BODY_BYTES = 32 * 1024 * 1024;
 const TEST_TIMEOUT_MS = 15_000;
 
@@ -156,8 +158,10 @@ function modelsPath(provider: ModelProviderConfig): string {
 
 export async function startModelGateway(input: {
   providers: ModelGatewayProviderSource;
+  /** Persisted identity; omit for an ephemeral Gateway (tests, one-off runs). */
+  identity?: GatewayIdentity;
 }): Promise<ModelGateway> {
-  const token = randomBytes(32).toString("hex");
+  const token = input.identity?.token ?? randomBytes(32).toString("hex");
   const tokenIssuedAt = Date.now();
   const httpAgent = new HttpAgent({ keepAlive: true });
   const httpsAgent = new HttpsAgent({ keepAlive: true });
@@ -423,13 +427,28 @@ export async function startModelGateway(input: {
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
+  /**
+   * Binds the persisted port so earlier Harness processes keep a working
+   * endpoint. A port taken by another program falls back to an ephemeral one:
+   * the Gateway stays usable and the caller republishes the new coordinates.
+   */
+  const listen = (port: number): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onError = (error: unknown): void => reject(error);
+      server.once("error", onError);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", onError);
+        resolve();
+      });
     });
-  });
+
+  const preferredPort = input.identity?.port;
+  try {
+    await listen(preferredPort ?? 0);
+  } catch (error) {
+    if (preferredPort === undefined) throw error;
+    await listen(0);
+  }
   const address = server.address() as AddressInfo;
   const endpoint = `http://127.0.0.1:${address.port}`;
 

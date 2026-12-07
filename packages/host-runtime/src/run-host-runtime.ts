@@ -83,6 +83,7 @@ import {
   startModelGateway,
 } from "./model-gateway-server.js";
 import { createProductionModelProviderRegistry } from "./model-provider-registry.js";
+import { loadOrCreateGatewayIdentity } from "./gateway/model-gateway-identity.js";
 import { HostReleaseAnnouncement } from "./release-announcement.js";
 import { HostProductTelemetry } from "./product-telemetry.js";
 import { ModelPriceCatalog, defaultModelPriceDirectory } from "./model-prices.js";
@@ -278,7 +279,18 @@ export async function prepareDelegationRuntime(input: {
     },
   );
   const modelProviderRegistry = await createProductionModelProviderRegistry(input.environment);
-  const modelGateway = await startModelGateway({ providers: modelProviderRegistry });
+  // Persisted coordinates keep Harness processes started before this launch
+  // pointed at a Gateway that still answers with the same token.
+  const gatewayIdentity = await loadOrCreateGatewayIdentity(
+    codexhostDataDirectory(input.environment),
+  ).catch((error: unknown) => {
+    process.stderr.write(`codexhost gateway identity: ${String(error)}\n`);
+    return undefined;
+  });
+  const modelGateway = await startModelGateway({
+    providers: modelProviderRegistry,
+    ...(gatewayIdentity ? { identity: gatewayIdentity } : {}),
+  });
   // Point the Codex native provider at the fresh (random-port) gateway, and
   // drop it when no OpenAI-compatible source remains configured.
   const configPath = defaultCodexConfigPath(input.environment);
