@@ -30,6 +30,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_macos:
+        description: "Skip the macOS builds (for forks where the macOS runner is unavailable)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -120,6 +125,9 @@ jobs:
   package:
     name: Build ${{ matrix.target }}
     needs: prepare
+    if: >-
+      !(github.event_name == 'workflow_dispatch' && inputs.skip_macos &&
+        (matrix.target == 'macos-arm64' || matrix.target == 'macos-x64'))
     runs-on: ${{ matrix.runner }}
     env:
       # Skip rust-toolchain.toml component installs (rustfmt/clippy); they conflict with the
@@ -374,7 +382,8 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     if: >-
-      !cancelled() && needs.prepare.result == 'success' && needs.package.result == 'success' &&
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.package.result == 'success' || needs.package.result == 'skipped') &&
       (needs.android-apk.result == 'success' || needs.android-apk.result == 'skipped') &&
       needs.prepare.outputs.npm_tag != 'test' &&
       (needs.publish-npm.result == 'success' ||
