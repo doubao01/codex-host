@@ -125,9 +125,6 @@ jobs:
   package:
     name: Build ${{ matrix.target }}
     needs: prepare
-    if: >-
-      !(github.event_name == 'workflow_dispatch' && inputs.skip_macos &&
-        (matrix.target == 'macos-arm64' || matrix.target == 'macos-x64'))
     runs-on: ${{ matrix.runner }}
     env:
       # Skip rust-toolchain.toml component installs (rustfmt/clippy); they conflict with the
@@ -136,6 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        exclude: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.skip_macos && '[{"target":"macos-arm64"},{"target":"macos-x64"}]' || '[]') }}
         include:
           - target: macos-arm64
             runner: macos-26
