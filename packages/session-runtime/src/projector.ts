@@ -26,6 +26,7 @@ export interface HostFileChange {
 export type HostItem =
   | { type: "agentMessage"; itemId: string; text: string; phase?: string }
   | { type: "imageView"; itemId: string; attachment: unknown }
+  | { type: "imageGeneration"; itemId: string; attachment: unknown }
   | { type: "reasoning"; itemId: string; text: string }
   | { type: "contextCompaction"; itemId: string }
   | {
@@ -109,6 +110,7 @@ interface NarrationBlock {
   index: number;
   text: string;
   attachment?: unknown;
+  viewed?: boolean;
   ended: boolean;
 }
 
@@ -125,7 +127,7 @@ interface ToolState {
 const NARRATION = new Set(["agentMessage", "reasoning"]);
 
 function isNarration(item: HostItem): boolean {
-  return NARRATION.has(item.type) || item.type === "imageView";
+  return NARRATION.has(item.type) || item.type === "imageView" || item.type === "imageGeneration";
 }
 
 /** Cap one tool result's text so a runaway command output cannot bloat the journal. */
@@ -142,6 +144,8 @@ export function capText(text: string, limit = MAX_TOOL_TEXT): string {
     : Buffer.from(capped, "utf16le").toString("utf16le");
 }
 
+const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/u;
+
 /** Convert one unified diff into the before/after texts DSH diff cards draw. */
 export function diffTexts(change: HostFileChange): {
   path: string;
@@ -151,21 +155,38 @@ export function diffTexts(change: HostFileChange): {
 } {
   const oldLines: string[] = [];
   const newLines: string[] = [];
+  // Lines still to come in the current hunk, from its `@@` header. The `---`
+  // and `+++` file headers only come before a hunk: inside one, `--- x` is the
+  // removed line `-- x` and `+++i` the added line `++i`.
+  let oldLeft = 0;
+  let newLeft = 0;
   for (const line of change.unifiedDiff.split("\n")) {
+    const hunk = HUNK_HEADER.exec(line);
+    if (hunk) {
+      oldLeft = Number(hunk[1] ?? 1);
+      newLeft = Number(hunk[2] ?? 1);
+      continue;
+    }
+    const inHunk = oldLeft > 0 || newLeft > 0;
     if (
-      line.startsWith("---") ||
-      line.startsWith("+++") ||
+      (!inHunk && (line.startsWith("---") || line.startsWith("+++"))) ||
       line.startsWith("@@") ||
       line.startsWith("diff ") ||
       line.startsWith("index ") ||
       line.startsWith("\\")
     )
       continue;
-    if (line.startsWith("+")) newLines.push(line.slice(1));
-    else if (line.startsWith("-")) oldLines.push(line.slice(1));
-    else if (line.startsWith(" ")) {
+    if (line.startsWith("+")) {
+      newLines.push(line.slice(1));
+      newLeft -= 1;
+    } else if (line.startsWith("-")) {
+      oldLines.push(line.slice(1));
+      oldLeft -= 1;
+    } else if (line.startsWith(" ")) {
       oldLines.push(line.slice(1));
       newLines.push(line.slice(1));
+      oldLeft -= 1;
+      newLeft -= 1;
     }
   }
   return {
@@ -531,7 +552,11 @@ export class TurnProjector {
       .map((block) => {
         if (block.kind === "reasoning") return { type: "reasoning", text: block.text };
         if (block.kind === "image")
-          return { type: "image", attachment: block.attachment, codexhostImageView: true };
+          return {
+            type: "image",
+            attachment: block.attachment,
+            ...(block.viewed ? { codexhostImageView: true } : {}),
+          };
         return { type: "text", text: block.text };
       });
     for (const call of toolCalls) content.push({ type: "tool-call", ...call });
@@ -567,10 +592,10 @@ export class TurnProjector {
 
   itemStarted(item: HostItem): void {
     if (this.finished) return;
-    if (item.type === "imageView") {
+    if (item.type === "imageView" || item.type === "imageGeneration") {
       if (!this.narration.has(item.itemId))
         this.narration.set(item.itemId, { kind: "image", text: "" });
-      this.setImage(item.itemId, item.attachment);
+      this.setImage(item);
       return;
     }
     if (NARRATION.has(item.type)) {
@@ -627,9 +652,10 @@ export class TurnProjector {
     return block;
   }
 
-  private setImage(itemId: string, attachment: unknown): void {
-    const block = this.writableBlock(itemId);
-    block.attachment = attachment;
+  private setImage(item: Extract<HostItem, { type: "imageView" | "imageGeneration" }>): void {
+    const block = this.writableBlock(item.itemId);
+    block.attachment = item.attachment;
+    block.viewed = item.type === "imageView";
   }
 
   private appendNarration(itemId: string, text: string): void {
@@ -721,9 +747,9 @@ export class TurnProjector {
   itemCompleted(item: HostItem, outcome: HostItemOutcome): void {
     if (this.finished) return;
     if (isNarration(item)) {
-      if (item.type === "imageView") {
+      if (item.type === "imageView" || item.type === "imageGeneration") {
         if (!this.narration.has(item.itemId)) this.itemStarted(item);
-        this.setImage(item.itemId, item.attachment);
+        this.setImage(item);
         const image = this.blockByItem.get(item.itemId);
         if (image !== undefined) this.endBlock(image);
         return;
@@ -808,8 +834,12 @@ export class TurnProjector {
       this.log.append("step/end", { turn: this.turn, step: tool.step });
   }
 
-  /** Close the Turn, optionally carrying the source's final reply identity. */
-  finish(outcome: TurnOutcomeShape, finalAnswerItemId?: string | null): void {
+  /** Close the Turn, optionally carrying every source-confirmed final reply identity. */
+  finish(
+    outcome: TurnOutcomeShape,
+    finalAnswerItemId?: string | null,
+    finalAssistantItemIds?: readonly string[],
+  ): void {
     if (this.finished) return;
     // Settle tools the Harness never completed so the client does not show them running forever.
     for (const tool of [...this.tools.values()]) {
@@ -836,17 +866,33 @@ export class TurnProjector {
           : outcome.status === "failed"
             ? { kind: "error", error: { message: outcome.error.message, code: outcome.error.code } }
             : { kind: "unknown" };
+    const finalAssistantSteps =
+      finalAssistantItemIds === undefined
+        ? undefined
+        : [
+            ...new Set(
+              finalAssistantItemIds.flatMap((itemId) => {
+                const step = this.narration.get(itemId)?.step;
+                return step === undefined ? [] : [step];
+              }),
+            ),
+          ];
+    const inferredFinalAssistantStep =
+      finalAnswerItemId === undefined
+        ? null
+        : finalAnswerItemId === null
+          ? null
+          : (this.narration.get(finalAnswerItemId)?.step ?? null);
+    const finalAssistantStep = finalAssistantSteps?.length
+      ? finalAssistantSteps.at(-1)
+      : inferredFinalAssistantStep;
     this.log.append("turn/end", {
       turn: this.turn,
       reason,
-      ...(finalAnswerItemId === undefined
+      ...(finalAnswerItemId === undefined && finalAssistantSteps === undefined
         ? {}
-        : {
-            finalAssistantStep:
-              finalAnswerItemId === null
-                ? null
-                : (this.narration.get(finalAnswerItemId)?.step ?? null),
-          }),
+        : { finalAssistantStep }),
+      ...(finalAssistantSteps === undefined ? {} : { finalAssistantSteps }),
     });
   }
 

@@ -47,6 +47,7 @@ import {
   parseQoderCommandInvocation,
 } from "./qoder-slash-commands.js";
 import {
+  catalogModelForRef,
   harnessIdSchema,
   hostInteractionIdSchema,
   hostItemIdSchema,
@@ -101,7 +102,11 @@ import type {
   SDKUserMessage,
   SessionMessage,
 } from "./qoder-sdk-types.js";
-import { parseQoderConfiguredContextWindows, QoderUsageTracker } from "./qoder-usage.js";
+import {
+  buildQoderUsageRequest,
+  parseQoderConfiguredContextWindows,
+  QoderUsageTracker,
+} from "./qoder-usage.js";
 
 export class PushableInput<T> implements AsyncIterable<T> {
   #queue: T[] = [];
@@ -138,6 +143,13 @@ export class PushableInput<T> implements AsyncIterable<T> {
   }
 }
 
+interface ActiveStreamRequest {
+  requestId: string;
+  model?: string;
+  startedAtMs: number;
+  firstOutputAtMs?: number;
+}
+
 interface ActiveTurnState {
   turnId: HostTurnId;
   userMessageUuid: string;
@@ -148,6 +160,7 @@ interface ActiveTurnState {
   accumulatedStreamingText: string;
   activeStreamingReasoningItemId?: HostItemId | undefined;
   accumulatedStreamingReasoning: string;
+  activeRequest?: ActiveStreamRequest | undefined;
   cancellationRequested?: boolean;
   isCompaction?: boolean | undefined;
   compactionItemId?: HostItemId | undefined;
@@ -178,6 +191,7 @@ export interface QoderSessionOptions {
   permissionModeId?: HarnessPermissionModeId;
   thinkingOptionId?: HarnessThinkingOptionId;
   catalog?: HarnessModelCatalog;
+  catalogContextWindows?: Readonly<Record<string, number>>;
   resume?: string;
   queryFactory: QoderQueryFactory;
   getSessionMessages?: (
@@ -193,6 +207,25 @@ export interface QoderSessionOptions {
 /** Upper bound on how long a usage refresh waits for `get_settings`. */
 const QODER_SETTINGS_WAIT_MS = 3_000;
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function isUsableUsageInfoResponse(info: unknown): boolean {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return false;
+  const raw = info as Record<string, unknown>;
+  if (raw.session && typeof raw.session === "object" && !Array.isArray(raw.session)) return true;
+  if (raw.usage && typeof raw.usage === "object" && !Array.isArray(raw.usage)) return true;
+  if (raw.userQuota && typeof raw.userQuota === "object" && !Array.isArray(raw.userQuota)) {
+    return true;
+  }
+  return (
+    typeof raw.totalUsagePercentage === "number" ||
+    typeof raw.total_credits === "number" ||
+    typeof raw.totalCredits === "number"
+  );
+}
+
 export class QoderSession implements HarnessSession {
   readonly harnessId: HarnessId;
   readonly capabilities: HarnessSessionCapabilities;
@@ -206,6 +239,7 @@ export class QoderSession implements HarnessSession {
   readonly #usageTracker: QoderUsageTracker;
   readonly #pendingInteractions = new Map<string, PendingInteraction>();
   readonly #activeTools = new Map<string, ActiveTool>();
+  readonly #emittedUsageRequestIds = new Set<string>();
   readonly #query: QoderQuery;
   readonly #sessionId: string;
   readonly #cwd: string;
@@ -218,6 +252,7 @@ export class QoderSession implements HarnessSession {
 
   #commandCatalog: HarnessCommandCatalog = QODER_FALLBACK_COMMAND_CATALOG;
   #state: HarnessSessionState;
+  #preferredThinkingOptionId: HarnessThinkingOptionId | undefined;
   #activeTurn: ActiveTurnState | null = null;
   #closed = false;
   #consumerLoopDone: Promise<void>;
@@ -251,26 +286,14 @@ export class QoderSession implements HarnessSession {
     const effectiveModel =
       options.model ?? options.catalog?.defaultModel ?? QODER_DEFAULT_MODEL_REF;
     const availableThinkingOptions = qoderAvailableThinkingOptions(options.catalog, effectiveModel);
-    let effectiveThinkingOptionId: HarnessThinkingOptionId | undefined;
-    if (options.thinkingOptionId) {
-      if (
-        !availableThinkingOptions ||
-        availableThinkingOptions.some((o) => o.id === options.thinkingOptionId)
-      ) {
-        effectiveThinkingOptionId = options.thinkingOptionId;
-      }
-    } else if (availableThinkingOptions && availableThinkingOptions.length > 0) {
-      if (
-        options.catalog?.defaultThinkingOptionId &&
-        availableThinkingOptions.some((o) => o.id === options.catalog?.defaultThinkingOptionId)
-      ) {
-        effectiveThinkingOptionId = options.catalog.defaultThinkingOptionId;
-      } else {
-        effectiveThinkingOptionId =
-          availableThinkingOptions.find((o) => o.id === "medium")?.id ??
-          availableThinkingOptions[0]?.id;
-      }
-    }
+    this.#preferredThinkingOptionId =
+      !availableThinkingOptions ||
+      availableThinkingOptions.some(({ id }) => id === options.thinkingOptionId)
+        ? options.thinkingOptionId
+        : undefined;
+    const effectiveThinkingOptionId =
+      this.#preferredThinkingOptionId ??
+      catalogModelForRef(options.catalog, effectiveModel)?.supportedThinkingOptionIds?.[0];
 
     this.capabilities = {
       configuration: {
@@ -300,11 +323,14 @@ export class QoderSession implements HarnessSession {
     this.initialState = { ...this.#state };
 
     const nativeModel = options.model ? qoderModelValue(options.model) : undefined;
-    this.#usageTracker = new QoderUsageTracker(nativeModel ? { modelId: nativeModel } : undefined);
+    this.#usageTracker = new QoderUsageTracker({
+      ...(nativeModel ? { modelId: nativeModel } : {}),
+      ...(options.catalogContextWindows ? { catalogWindows: options.catalogContextWindows } : {}),
+    });
     const planMode = isQoderPlanModeId(options.permissionModeId);
     const permissionMode = mapToQoderPermissionModeExcludingPlan(options.permissionModeId);
 
-    const environment = qoderEnvironment(options.environment);
+    const environment = qoderEnvironment(options.environment, variant);
     const auth = qoderAuthForEnvironment(variant, environment);
 
     const extraArgs: Record<string, string | null> = {};
@@ -484,12 +510,120 @@ export class QoderSession implements HarnessSession {
     }
   }
 
+  #emitUsageRequestIfNew(input: {
+    turnId: HostTurnId;
+    requestId: string;
+    model?: string;
+    rawUsage: Record<string, unknown>;
+    requestStartedAtMs?: number;
+    firstOutputAtMs?: number;
+    completedAtMs?: number;
+  }): void {
+    if (this.#emittedUsageRequestIds.has(input.requestId)) return;
+    const hasOutputTiming =
+      input.firstOutputAtMs !== undefined &&
+      input.completedAtMs !== undefined &&
+      Number.isSafeInteger(input.firstOutputAtMs) &&
+      Number.isSafeInteger(input.completedAtMs) &&
+      input.firstOutputAtMs >= 0 &&
+      input.completedAtMs >= input.firstOutputAtMs;
+    const request = buildQoderUsageRequest({
+      requestId: input.requestId,
+      ...(input.model ? { model: input.model } : {}),
+      rawUsage: input.rawUsage,
+      ...(hasOutputTiming
+        ? { startedAtMs: input.firstOutputAtMs, completedAtMs: input.completedAtMs }
+        : {}),
+    });
+    if (!request) return;
+    this.#emittedUsageRequestIds.add(input.requestId);
+    this.#emitEvent({ type: "usage.request", request });
+    if (
+      input.requestStartedAtMs !== undefined &&
+      input.firstOutputAtMs !== undefined &&
+      Number.isSafeInteger(input.requestStartedAtMs) &&
+      Number.isSafeInteger(input.firstOutputAtMs) &&
+      input.firstOutputAtMs >= input.requestStartedAtMs
+    ) {
+      this.#emitEvent({
+        type: "usage.request.timing",
+        turnId: input.turnId,
+        timing: {
+          requestId: input.requestId,
+          requestStartedAtMs: input.requestStartedAtMs,
+          timeToFirstOutputMs: input.firstOutputAtMs - input.requestStartedAtMs,
+        },
+      });
+    }
+  }
+
   #handleStreamEvent(event: SDKPartialAssistantMessage): void {
     if (!this.#activeTurn) return;
     if (this.#activeTurn.isCompaction) return;
 
     const rawEvent = (event as Record<string, unknown>).event as
       Record<string, unknown> | undefined;
+
+    if (rawEvent?.type === "message_start") {
+      const rawMessage =
+        rawEvent.message && typeof rawEvent.message === "object"
+          ? (rawEvent.message as Record<string, unknown>)
+          : undefined;
+      const msgUsage =
+        rawMessage?.usage && typeof rawMessage.usage === "object"
+          ? (rawMessage.usage as Record<string, unknown>)
+          : undefined;
+      const requestId =
+        nonEmptyString(msgUsage?.request_id) ??
+        nonEmptyString(rawMessage?.id) ??
+        `qoder-req-${randomUUID()}`;
+      const model = nonEmptyString(rawMessage?.model);
+      this.#activeTurn.activeRequest = {
+        requestId,
+        ...(model ? { model } : {}),
+        startedAtMs: Date.now(),
+      };
+      return;
+    }
+
+    if (rawEvent?.type === "message_delta") {
+      const rawUsage =
+        rawEvent.usage && typeof rawEvent.usage === "object"
+          ? (rawEvent.usage as Record<string, unknown>)
+          : undefined;
+      if (rawUsage) {
+        const completedAtMs = Date.now();
+        const activeReq = this.#activeTurn.activeRequest;
+        const requestId =
+          nonEmptyString(rawUsage.request_id) ??
+          activeReq?.requestId ??
+          `qoder-req-${randomUUID()}`;
+        this.#usageTracker.observeStreamUsage(rawUsage, requestId);
+        const usage = this.#usageTracker.snapshot();
+        if (usage) {
+          this.#emitEvent({
+            type: "session.usage.changed",
+            usage,
+            observedForTurnId: this.#activeTurn.turnId,
+          });
+        }
+        this.#emitUsageRequestIfNew({
+          turnId: this.#activeTurn.turnId,
+          requestId,
+          ...(activeReq?.model ? { model: activeReq.model } : {}),
+          rawUsage,
+          ...(activeReq?.startedAtMs !== undefined
+            ? { requestStartedAtMs: activeReq.startedAtMs }
+            : {}),
+          ...(activeReq?.firstOutputAtMs !== undefined
+            ? { firstOutputAtMs: activeReq.firstOutputAtMs }
+            : {}),
+          completedAtMs,
+        });
+      }
+      return;
+    }
+
     const rawDelta = (rawEvent?.delta ?? (event as Record<string, unknown>).delta) as
       Record<string, unknown> | undefined;
 
@@ -503,6 +637,12 @@ export class QoderSession implements HarnessSession {
     }
 
     if (thinkingDelta && thinkingDelta.length > 0) {
+      if (
+        this.#activeTurn.activeRequest &&
+        this.#activeTurn.activeRequest.firstOutputAtMs === undefined
+      ) {
+        this.#activeTurn.activeRequest.firstOutputAtMs = Date.now();
+      }
       let itemId = this.#activeTurn.activeStreamingReasoningItemId;
       if (!itemId) {
         itemId = hostItemIdSchema.parse(`reasoning-${randomUUID()}`);
@@ -542,6 +682,12 @@ export class QoderSession implements HarnessSession {
     }
 
     if (textDelta && textDelta.length > 0) {
+      if (
+        this.#activeTurn.activeRequest &&
+        this.#activeTurn.activeRequest.firstOutputAtMs === undefined
+      ) {
+        this.#activeTurn.activeRequest.firstOutputAtMs = Date.now();
+      }
       let itemId = this.#activeTurn.activeStreamingMessageItemId;
       if (!itemId) {
         itemId = hostItemIdSchema.parse(`item-${randomUUID()}`);
@@ -587,6 +733,36 @@ export class QoderSession implements HarnessSession {
         usage,
         observedForTurnId: this.#activeTurn.turnId,
       });
+    }
+
+    const rawAssistantUsage = message.message?.usage as Record<string, unknown> | undefined;
+    if (rawAssistantUsage && typeof rawAssistantUsage === "object") {
+      const assistantRequestId =
+        nonEmptyString(rawAssistantUsage.request_id) ??
+        nonEmptyString(message.message?.id) ??
+        nonEmptyString(message.uuid);
+      if (assistantRequestId) {
+        const activeReq =
+          this.#activeTurn.activeRequest?.requestId === assistantRequestId
+            ? this.#activeTurn.activeRequest
+            : undefined;
+        const assistantModel =
+          nonEmptyString((message.message as Record<string, unknown> | undefined)?.model) ??
+          activeReq?.model;
+        this.#emitUsageRequestIfNew({
+          turnId: this.#activeTurn.turnId,
+          requestId: assistantRequestId,
+          ...(assistantModel ? { model: assistantModel } : {}),
+          rawUsage: rawAssistantUsage,
+          ...(activeReq?.startedAtMs !== undefined
+            ? { requestStartedAtMs: activeReq.startedAtMs }
+            : {}),
+          ...(activeReq?.firstOutputAtMs !== undefined
+            ? { firstOutputAtMs: activeReq.firstOutputAtMs }
+            : {}),
+          ...(activeReq ? { completedAtMs: Date.now() } : {}),
+        });
+      }
     }
 
     if (this.#activeTurn.isCompaction) return;
@@ -1260,7 +1436,24 @@ export class QoderSession implements HarnessSession {
     await this.#awaitConfiguredContextWindows();
     if (revision !== this.#usageModelRevision || this.#closed) return;
     let changed = false;
-    if (this.#query.getContextUsage) {
+
+    let contextObserved = false;
+    if (typeof this.#query.request === "function") {
+      try {
+        const v2 = await this.#query.request({
+          type: "get_context_usage_v2",
+          detail: "summary",
+        });
+        if (revision !== this.#usageModelRevision || this.#closed) return;
+        if (v2 && this.#usageTracker.observeContextUsage(v2 as QoderContextUsage)) {
+          contextObserved = true;
+          changed = true;
+        }
+      } catch {
+        // v2 may be disabled or unsupported on older CLIs; fall back to v1 below.
+      }
+    }
+    if (!contextObserved && this.#query.getContextUsage) {
       try {
         const usage = await this.#query.getContextUsage();
         if (revision !== this.#usageModelRevision || this.#closed) return;
@@ -1272,7 +1465,22 @@ export class QoderSession implements HarnessSession {
         // Diagnostic failure only, never fails turn
       }
     }
-    if (this.#query.getUsageInfo) {
+
+    let usageInfoObserved = false;
+    if (typeof this.#query.request === "function") {
+      try {
+        const info = await this.#query.request({ type: "get_usage_info" });
+        if (revision !== this.#usageModelRevision || this.#closed) return;
+        if (isUsableUsageInfoResponse(info)) {
+          this.#usageTracker.observeUsageInfo(info);
+          usageInfoObserved = true;
+          changed = true;
+        }
+      } catch {
+        // Session control request may be unsupported on older CLIs; fall back below.
+      }
+    }
+    if (!usageInfoObserved && this.#query.getUsageInfo) {
       try {
         const info = await this.#query.getUsageInfo();
         if (revision !== this.#usageModelRevision || this.#closed) return;
@@ -1284,6 +1492,7 @@ export class QoderSession implements HarnessSession {
         // Diagnostic failure only, never fails turn
       }
     }
+
     if (changed && !this.#closed && revision === this.#usageModelRevision) {
       const snapshot = this.#usageTracker.snapshot();
       if (snapshot) {
@@ -1546,19 +1755,15 @@ export class QoderSession implements HarnessSession {
           ? qoderAvailableThinkingOptions(this.#catalog, command.model)
           : this.#state.availableThinkingOptions;
 
-        let effectiveThinkingOptionId = this.#state.effectiveThinkingOptionId;
-        if (availableThinkingOptions && availableThinkingOptions.length > 0) {
-          if (
-            !effectiveThinkingOptionId ||
-            !availableThinkingOptions.some((o) => o.id === effectiveThinkingOptionId)
-          ) {
-            effectiveThinkingOptionId =
-              availableThinkingOptions.find((o) => o.id === "medium")?.id ??
-              availableThinkingOptions[0]?.id;
-          }
-        } else {
-          effectiveThinkingOptionId = undefined;
-        }
+        const compatiblePreference = availableThinkingOptions?.some(
+          ({ id }) => id === this.#preferredThinkingOptionId,
+        )
+          ? this.#preferredThinkingOptionId
+          : undefined;
+        const effectiveThinkingOptionId =
+          compatiblePreference ??
+          catalogModelForRef(this.#catalog, command.model)?.supportedThinkingOptionIds?.[0] ??
+          availableThinkingOptions?.[0]?.id;
 
         if (typeof this.#query.request === "function") {
           try {
@@ -1588,6 +1793,7 @@ export class QoderSession implements HarnessSession {
           ...this.#state,
           effectiveModel: command.model,
         };
+        this.#preferredThinkingOptionId = compatiblePreference;
         if (effectiveThinkingOptionId) {
           nextState.effectiveThinkingOptionId = effectiveThinkingOptionId;
         } else {
@@ -1667,6 +1873,7 @@ export class QoderSession implements HarnessSession {
           }
         }
 
+        this.#preferredThinkingOptionId = thinkingOptionId;
         this.#state = {
           ...this.#state,
           effectiveThinkingOptionId: thinkingOptionId,

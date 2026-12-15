@@ -3,11 +3,11 @@ import { stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { ExtensionBackendProcess } from "@codexhost/extension-backend";
 import {
-  discoverHostExtensions,
   fetchCachedCatalogIcon,
   fetchCachedCatalogScreenshot,
   fetchHostExtensionCatalog,
   hostExtensionDataDirectory,
+  HostExtensionDiscoveryCache,
   HostExtensionInstallConflict,
   HostExtensionRevisionConflict,
   markDefaultHostExtensionSeeded,
@@ -36,6 +36,7 @@ import {
   tryCompareExtensionVersions,
   type ExtensionActivitySnapshot,
   type ExtensionHarnessPresentation,
+  type ExtensionThreadUnreadSnapshot,
   type HostExtensionInstallSource,
   type HostExtensionListItem,
   type HostExtensionOperationStatus,
@@ -45,6 +46,7 @@ import {
   type HOST_EXTENSIONS_RPC as RPC,
 } from "@codexhost/shared-contracts";
 import { errorMessage } from "./desktop-rpc.js";
+import { HostExtensionLikesStore } from "./host-extension-likes.js";
 import { safeHostExtensionErrorMessage } from "./host-extension-requests.js";
 
 export interface DefaultDesktopCatalogExtension {
@@ -173,6 +175,8 @@ export class HostExtensionManager {
   readonly #defaultSeedIds = new Set<string>(
     DEFAULT_DESKTOP_CATALOG_EXTENSIONS.map(({ id }) => id),
   );
+  readonly #likes: HostExtensionLikesStore;
+  readonly #discovery: HostExtensionDiscoveryCache;
   #userRecovered = false;
   #defaultSeedTask: Promise<void> | undefined;
   #queue = Promise.resolve();
@@ -180,21 +184,33 @@ export class HostExtensionManager {
   // on the lifecycle queue (or hold the lifecycle queue while invoking handlers).
   #settingsQueue = Promise.resolve();
   #startup: Promise<void> | undefined;
+  #startupDone = false;
+  #activeLifecycleOps = 0;
   #closing: Promise<void> | undefined;
   #revision = 0;
 
   constructor(
-    private readonly dataDir: string,
+    readonly dataDir: string,
     private readonly changed: (revision: number) => void,
     private readonly diagnose: (message: string) => void = () => undefined,
     private readonly services: {
       readActivity?(): Promise<ExtensionActivitySnapshot>;
+      watchUnread?(
+        threadIds: readonly string[],
+        receive: (snapshot: ExtensionThreadUnreadSnapshot) => void,
+      ): () => void;
       releaseActivity?(): void;
       describeHarness?(id: string): Promise<ExtensionHarnessPresentation | null>;
       readThreadTree?(): Promise<ThreadTreeSnapshot>;
       desktopShell?: string | undefined;
     } = {},
-  ) {}
+  ) {
+    this.#likes = new HostExtensionLikesStore({
+      dataDir,
+      diagnose,
+    });
+    this.#discovery = new HostExtensionDiscoveryCache(dataDir);
+  }
 
   diagnoseOperationError(method: string, error: unknown): void {
     this.diagnose(`Host extension ${method} failed: ${formatDiagnosticError(error)}`);
@@ -210,19 +226,26 @@ export class HostExtensionManager {
 
   start(): Promise<void> {
     if (this.#closing) return this.#closing;
-    return (this.#startup ??= this.#serialize(async () => {
-      await migrateLegacyDesktopExtensionsOnce(this.dataDir, this.diagnose).catch(
-        (error: unknown) =>
-          this.diagnose(`Legacy Desktop extension migration: ${errorMessage(error)}`),
-      );
-      const { installations, configuration } = await discoverHostExtensions(this.dataDir);
-      await this.#hydratePersistedOperations(installations);
-      await Promise.all(
-        installations
-          .filter(({ id }) => configuration.enabled.includes(id))
-          .map((entry) => this.#startBackend(entry)),
-      );
-    }).catch((error: unknown) => this.diagnose(`Host extensions: ${errorMessage(error)}`)));
+    if (!this.#startup) {
+      this.#startup = this.#serialize(async () => {
+        await migrateLegacyDesktopExtensionsOnce(this.dataDir, this.diagnose).catch(
+          (error: unknown) =>
+            this.diagnose(`Legacy Desktop extension migration: ${errorMessage(error)}`),
+        );
+        const { installations, configuration } = await this.#discovery.discover();
+        await this.#hydratePersistedOperations(installations);
+        await Promise.all(
+          installations
+            .filter(({ id }) => configuration.enabled.includes(id))
+            .map((entry) => this.#startBackend(entry)),
+        );
+      })
+        .catch((error: unknown) => this.diagnose(`Host extensions: ${errorMessage(error)}`))
+        .finally(() => {
+          this.#startupDone = true;
+        });
+    }
+    return this.#startup;
   }
 
   async #hydratePersistedOperations(
@@ -311,10 +334,9 @@ export class HostExtensionManager {
   ): Promise<HostExtensionsRpcResult<typeof RPC.list>> {
     const includeOperations = options.includeOperations ?? true;
     return this.#run(async () => {
-      const { extensions, configuration, diagnostics } = await discoverHostExtensions(
-        this.dataDir,
-        { includeScreenshots: false },
-      );
+      const { extensions, configuration, diagnostics } = await this.#discovery.discover({
+        includeIcon: true,
+      });
       return {
         revision: this.#revision,
         configuration,
@@ -337,7 +359,7 @@ export class HostExtensionManager {
 
   snapshot(): Promise<HostExtensionsRpcResult<typeof RPC.snapshot>> {
     return this.#run(async () => {
-      const { extensions } = await discoverHostExtensions(this.dataDir);
+      const { extensions } = await this.#discovery.discover();
       const active = extensions.filter(
         (entry): entry is Valid => entry.state === "valid" && entry.enabled,
       );
@@ -379,14 +401,24 @@ export class HostExtensionManager {
     });
   }
 
-  catalog(input: HostExtensionsRpcParams<typeof RPC.catalog>) {
+  async catalog(
+    input: HostExtensionsRpcParams<typeof RPC.catalog>,
+  ): Promise<HostExtensionsRpcResult<typeof RPC.catalog>> {
     const forceRefresh = input.forceRefresh ?? false;
-    return fetchHostExtensionCatalog({
+    const result = await fetchHostExtensionCatalog({
       dataDir: this.dataDir,
       forceRefresh,
       staleWhileRevalidate: input.staleWhileRevalidate ?? !forceRefresh,
       fallbackToCache: true,
     });
+    return this.#likes.attachToCatalog(result);
+  }
+
+  like(
+    input: HostExtensionsRpcParams<typeof RPC.like>,
+  ): Promise<HostExtensionsRpcResult<typeof RPC.like>> {
+    this.#assertOpen();
+    return this.#likes.likeExtension(input.id);
   }
 
   async catalogIcon(
@@ -440,7 +472,7 @@ export class HostExtensionManager {
         signal: this.#closeController.signal,
       });
       try {
-        const installed = await this.#run(async () => {
+        const installed = await this.#runLifecycle(async () => {
           const committed = await staged.commit({ expectedDigest: null });
           this.#userTouchedIds.add(committed.id);
           if (this.#operations.get(committed.id)?.state === "failed") {
@@ -563,7 +595,7 @@ export class HostExtensionManager {
         });
         catalogUrl = staged.catalogUrl;
         try {
-          const installed = await this.#run(async () => {
+          const installed = await this.#runLifecycle(async () => {
             const latest = await readHostExtension(location);
             if (latest?.digest !== expectedDigest || latest.activationId !== previous.activationId)
               throw new HostExtensionInstallConflict("Extension activation changed");
@@ -677,12 +709,10 @@ export class HostExtensionManager {
       | { action: "enable" | "disable"; id: string; expectedRevision: number }
       | { action: "disableAll"; expectedRevision?: number | undefined },
   ): Promise<HostExtensionsRpcResult<typeof RPC.enable>> {
-    return this.#run(async () => {
+    return this.#runLifecycle(async () => {
       const enabledEntry =
         change.action === "enable"
-          ? (await discoverHostExtensions(this.dataDir)).installations.find(
-              ({ id }) => id === change.id,
-            )
+          ? (await this.#discovery.discover()).installations.find(({ id }) => id === change.id)
           : undefined;
       try {
         if (change.action === "enable" && !enabledEntry)
@@ -713,7 +743,7 @@ export class HostExtensionManager {
   }
 
   uninstall(input: HostExtensionsRpcParams<typeof RPC.uninstall>) {
-    return this.#run(async () => {
+    return this.#runLifecycle(async () => {
       const { id, expectedDigest } = input;
       if (
         expectedDigest !== undefined &&
@@ -733,7 +763,7 @@ export class HostExtensionManager {
         }
         return { id, removed };
       } catch (error) {
-        const { installations, configuration } = await discoverHostExtensions(this.dataDir);
+        const { installations, configuration } = await this.#discovery.discover();
         const installed = installations.find((entry) => entry.id === id);
         if (installed && configuration.enabled.includes(id)) await this.#startBackend(installed);
         throw error;
@@ -745,7 +775,7 @@ export class HostExtensionManager {
 
   asset(input: HostExtensionsRpcParams<typeof RPC.asset>) {
     return this.#run(async () => {
-      const { extensions } = await discoverHostExtensions(this.dataDir);
+      const { extensions } = await this.#discovery.discover();
       const entry = extensions.find(({ id }) => id === input.id);
       if (
         entry?.state !== "valid" ||
@@ -772,6 +802,30 @@ export class HostExtensionManager {
   }
 
   async invoke(input: HostExtensionsRpcParams<typeof RPC.backendInvoke>) {
+    if (!this.#closing && this.#startupDone && this.#activeLifecycleOps === 0) {
+      const instance = this.#instances.get(input.id);
+      if (
+        instance &&
+        instance.state === "running" &&
+        instance.process &&
+        (input.activationId === undefined || instance.activationId === input.activationId)
+      ) {
+        const enabled = await this.#discovery
+          .isEnabledActivation(input.id, instance.activationId)
+          .catch(() => false);
+        if (
+          enabled &&
+          !this.#closing &&
+          this.#activeLifecycleOps === 0 &&
+          this.#instances.get(input.id) === instance &&
+          instance.state === "running" &&
+          instance.process
+        ) {
+          return instance.process.invoke(input.method, input.params);
+        }
+      }
+    }
+
     const { pending } = await this.#run(async () => {
       const location = await this.#location(input);
       const instance = this.#instances.get(input.id);
@@ -808,7 +862,7 @@ export class HostExtensionManager {
           await markDefaultHostExtensionSeeded(this.dataDir, id);
           return false;
         }
-        const { extensions } = await discoverHostExtensions(this.dataDir);
+        const { extensions } = await this.#discovery.discover();
         if (extensions.some((entry) => entry.id === id)) {
           await markDefaultHostExtensionSeeded(this.dataDir, id);
           return false;
@@ -829,7 +883,7 @@ export class HostExtensionManager {
       });
       let reportInstall = false;
       try {
-        reportInstall = await this.#run(async () => {
+        reportInstall = await this.#runLifecycle(async () => {
           const seeded = await readSeededDefaultHostExtensions(this.dataDir);
           if (seeded.includes(id)) return false;
           if (this.#userRecovered || this.#userTouchedIds.has(id)) {
@@ -882,9 +936,7 @@ export class HostExtensionManager {
     entry: HostExtensionDiskInstallation,
   ): Promise<string | undefined> {
     if (!entry.manifest.desktop || !entry.manifest.slots?.length) return undefined;
-    const { configuration, installations } = await discoverHostExtensions(this.dataDir, {
-      includeScreenshots: false,
-    });
+    const { configuration, installations } = await this.#discovery.discover();
     return resolveDesktopExtensionSlots(
       [...configuration.enabled.filter((id) => id !== entry.id), entry.id],
       installations
@@ -934,14 +986,25 @@ export class HostExtensionManager {
       const info = await stat(entry.directory, { bigint: true });
       if (this.#closing) return true;
       const readActivity = this.services.readActivity;
+      const watchUnread = this.services.watchUnread;
       const process = new ExtensionBackendProcess({
         diagnose: fail,
+        diagnoseRecoverable: (message) => this.diagnose(message),
         ...(readActivity
           ? {
               readActivity: async () => {
                 assertCurrent();
                 this.#activityConsumers.add(instance);
                 return readActivity();
+              },
+            }
+          : {}),
+        ...(watchUnread
+          ? {
+              watchUnread: (threadIds, receive) => {
+                assertCurrent();
+                this.#activityConsumers.add(instance);
+                return watchUnread(threadIds, receive);
               },
             }
           : {}),
@@ -967,6 +1030,7 @@ export class HostExtensionManager {
         installation: `${info.dev}:${info.ino}`,
         desktopShell: this.services.desktopShell,
         hostDataDir: this.dataDir,
+        watchUnread: watchUnread !== undefined,
       });
       assertCurrent();
       instance.state = "running";
@@ -1065,6 +1129,15 @@ export class HostExtensionManager {
 
   #assertOpen() {
     if (this.#closing) throw new Error("Host extensions are closing");
+  }
+
+  async #runLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    this.#activeLifecycleOps += 1;
+    try {
+      return await this.#run(operation);
+    } finally {
+      this.#activeLifecycleOps -= 1;
+    }
   }
 
   #run<T>(operation: () => Promise<T>): Promise<T> {

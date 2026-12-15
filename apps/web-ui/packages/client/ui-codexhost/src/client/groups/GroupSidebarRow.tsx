@@ -5,6 +5,7 @@ import type { SessionListState } from "@deepseek-ai/dsh-api-session-controller/c
 import type { SessionStatusSnapshot } from "@deepseek-ai/dsh-client-ui-session/client";
 import type { HostObservable, PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
 import {
+  IconChevronDownOutlineRegular,
   IconEditOutlineRegular,
   IconEllipsisOutlineRegular,
   IconPinFillRegular,
@@ -16,9 +17,10 @@ import {
   type StateDotState,
   usePhoneSidebar,
 } from "@deepseek-ai/dsh-client-ui-primitives";
-import { resolveRemotePeerColor, type GroupRoom } from "@codexhost/shared-contracts";
+import { resolveRemotePeerColor } from "@codexhost/shared-contracts/remote-peers";
+import type { GroupRoom } from "@codexhost/shared-contracts";
 import type { GroupStore } from "./store.ts";
-import { deriveRoomActivity, formatGroupRelativeTime } from "./derive.ts";
+import { deriveRoomActivity, formatGroupRelativeTime, roomRemoteHostSummaries } from "./derive.ts";
 import { GroupAvatarStack } from "./GroupAvatarStack.tsx";
 import css from "./GroupSidebar.module.css";
 
@@ -36,6 +38,14 @@ export interface GroupSidebarRowViewProps
   readonly placement: "section" | "pinned" | "recent";
   readonly showHost?: boolean | undefined;
   readonly selected: boolean;
+  readonly memberExpand?:
+    | {
+        readonly expanded: boolean;
+        /** `false` keeps the row focusable while reserving the toggle's space. */
+        readonly hasMembers: boolean;
+        readonly onToggle: () => void;
+      }
+    | undefined;
 }
 
 export const GroupSidebarRowView = memo(function GroupSidebarRowView({
@@ -44,6 +54,7 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
   placement,
   showHost = true,
   selected,
+  memberExpand,
   groupStore,
   sessionsList,
   sessionStatus,
@@ -76,6 +87,7 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
   const lastReadSeq = useSyncExternalStore(subscribeStore, getLastReadSeq);
 
   const activity = deriveRoomActivity(room, list, statuses);
+  const mixedRemoteHosts = roomRemoteHostSummaries(room);
   const hasUnread = !selected && lastReadSeq !== undefined && room.lastSeq > lastReadSeq;
   const timeText =
     placement === "recent" ? formatGroupRelativeTime(room.updatedAt, Date.now(), t) : null;
@@ -102,6 +114,11 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
     groupStore.openRoom(room.roomId);
   };
 
+  const toggleExpand = (event: React.SyntheticEvent): void => {
+    event.stopPropagation();
+    if (memberExpand?.hasMembers) memberExpand.onToggle();
+  };
+
   const togglePin = (): void => {
     setMenuOpen(false);
     void groupStore
@@ -112,10 +129,11 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
   return (
     <div
       role="treeitem"
-      tabIndex={-1}
+      tabIndex={memberExpand ? 0 : -1}
       data-row-key={rowKey}
       data-group-room-id={room.roomId}
       aria-selected={selected}
+      aria-expanded={memberExpand?.hasMembers ? memberExpand.expanded : undefined}
       className={clsx(css.row, selected && css.selected, menuOpen && css.menuOpen)}
       onClick={openRoom}
       onContextMenu={(event) => {
@@ -123,18 +141,50 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
         setMenuOpen(true);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           openRoom();
         }
+        if (memberExpand?.hasMembers && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+          event.preventDefault();
+          event.stopPropagation();
+          if ((event.key === "ArrowLeft") === memberExpand.expanded) toggleExpand(event);
+        }
       }}
     >
+      {memberExpand && !memberExpand.hasMembers && (
+        <span className={css.expandPlaceholder} aria-hidden="true" />
+      )}
+      {memberExpand?.hasMembers && (
+        <button
+          type="button"
+          className={css.expandButton}
+          data-group-expand={room.roomId}
+          aria-label={t(memberExpand.expanded ? "row.hideMembers" : "row.showMembers", {
+            title: room.title,
+          })}
+          aria-expanded={memberExpand.expanded}
+          onClick={toggleExpand}
+        >
+          <IconChevronDownOutlineRegular
+            size={11}
+            className={clsx(css.chevron, !memberExpand.expanded && css.chevronCollapsed)}
+          />
+        </button>
+      )}
       <span className={css.avatarSlot}>
         <GroupAvatarStack members={room.members} size="xs" />
       </span>
       <span
         className={css.title}
-        title={room.remote ? `${room.title} · ${room.remote.displayName}` : room.title}
+        title={
+          room.remote
+            ? `${room.title} · ${room.remote.displayName}`
+            : mixedRemoteHosts.length > 0
+              ? `${room.title} · ${mixedRemoteHosts.map((h) => h.displayName).join(", ")}`
+              : room.title
+        }
       >
         {room.title}
       </span>
@@ -146,6 +196,37 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
         >
           <span className={css.remoteHostDot} aria-hidden="true" />
           <span className={css.remoteHostName}>{room.remote.displayName}</span>
+        </span>
+      )}
+      {showHost && room.remote === undefined && mixedRemoteHosts.length === 1 && (
+        <span
+          className={css.remoteHostBadge}
+          data-color={resolveRemotePeerColor(
+            mixedRemoteHosts[0]!.hostId!,
+            mixedRemoteHosts[0]!.color,
+          )}
+          data-group-sidebar-mixed-hosts="1"
+          title={mixedRemoteHosts[0]!.displayName}
+        >
+          <span className={css.remoteHostDot} aria-hidden="true" />
+          <span className={css.remoteHostName}>{mixedRemoteHosts[0]!.displayName}</span>
+        </span>
+      )}
+      {showHost && room.remote === undefined && mixedRemoteHosts.length > 1 && (
+        <span
+          className={css.mixedHostBadge}
+          data-group-sidebar-mixed-hosts={String(mixedRemoteHosts.length)}
+          title={mixedRemoteHosts.map((h) => h.displayName).join(", ")}
+        >
+          {mixedRemoteHosts.slice(0, 3).map((host) => (
+            <span
+              key={host.hostId}
+              className={css.mixedHostDot}
+              data-color={resolveRemotePeerColor(host.hostId!, host.color)}
+              aria-hidden="true"
+            />
+          ))}
+          <span>+{mixedRemoteHosts.length}</span>
         </span>
       )}
       <span

@@ -83,6 +83,29 @@ export type {
   ResponseAnnotationTrayLabels,
   ResponseAnnotationView,
 } from "./ResponseAnnotation.tsx";
+export {
+  ResponseAnnotationMarks,
+  highlightResponseRanges,
+  lastSelectionRect,
+} from "./ResponseAnnotationMarks.tsx";
+export type {
+  ResponseAnnotationMarkEntry,
+  ResponseAnnotationMarksProps,
+} from "./ResponseAnnotationMarks.tsx";
+export { SelectionActions, selectionAnswerClassName } from "./SelectionActions.tsx";
+export type { SelectionActionsLabels, SelectionAnnotationDraft } from "./SelectionActions.tsx";
+export { COMMENT_CARD_HEIGHT, SelectionCommentCard } from "./SelectionCommentCard.tsx";
+export type { SelectionCommentLabels } from "./SelectionCommentCard.tsx";
+export {
+  EXCLUDED_SELECTION,
+  captureResponseAnnotationAnchor,
+  clampMultiClickSelection,
+  isInsideAnnotationMark,
+  locateResponseAnnotation,
+  restoreResponseAnnotationRange,
+  selectedText,
+} from "./response-selection.ts";
+export type { ResponseAnnotationAnchor } from "./response-selection.ts";
 export { projectUserText, type UserTextReferences } from "./user-text.tsx";
 
 /* ==================== Settings Form ==================== */
@@ -172,7 +195,13 @@ export { FishLogo, FISH_LOGO_PATH, FISH_LOGO_VIEWBOX } from "./FishLogo.tsx";
 export { BrandWordmark } from "./BrandWordmark.tsx";
 export type { BrandWordmarkProps } from "./BrandWordmark.tsx";
 export { RemotePluginIcon } from "./RemotePluginIcon.tsx";
-export { harnessIconSources, setHarnessIconSourceResolver } from "./harness-icon-sources.ts";
+export {
+  harnessIconSources,
+  harnessIconSourcesVersion,
+  notifyHarnessIconSourcesChanged,
+  setHarnessIconSourceResolver,
+  subscribeHarnessIconSources,
+} from "./harness-icon-sources.ts";
 export type { HarnessIconSources } from "./harness-icon-sources.ts";
 export { RoleAvatar } from "./RoleAvatar.tsx";
 export type { RoleAvatarProps } from "./RoleAvatar.tsx";
@@ -240,7 +269,17 @@ export type { AnchoredPositionOptions } from "./useAnchoredPosition.ts";
 export { useDismissOnOutsidePointer } from "./useDismissOnOutsidePointer.ts";
 export { observeComposition } from "./keyboard-composition.ts";
 export { focusWithoutRing, isMobileDevice, shouldAutoFocusTextInput } from "./focus.ts";
-export { closeTopModal, isBehindModal, modalSelector, useModalLayer } from "./useModalLayer.ts";
+export {
+  closeTopModal,
+  dismissBackLayer,
+  foregroundModals,
+  isBehindModal,
+  modalSelector,
+  topModal,
+  subscribeBackLayerOpen,
+  useBackDismiss,
+  useModalLayer,
+} from "./useModalLayer.ts";
 export { hasCoarsePrimaryPointer, pointerModality } from "./input-modality.ts";
 export { useSustainedRecovery } from "./useSustainedRecovery.ts";
 export { fileSizeText } from "./file-size.ts";

@@ -8,15 +8,21 @@
  * presenter, which projects ctx.theme snapshots onto document.body.
  */
 import type { Context as ClientContext } from "@deepseek-ai/cordis";
+import { createSnapshotStore } from "@deepseek-ai/dsh-client-store";
 import type {} from "@deepseek-ai/dsh-client-locale/client";
 import type {} from "@deepseek-ai/dsh-client-ui-renderer/client";
 import type {} from "@deepseek-ai/dsh-client-ui-session/client";
 import type {} from "@deepseek-ai/dsh-client-ui-theme/client";
 import type { HostObservable, SnapshotSelectorHook } from "@deepseek-ai/dsh-client-ui-slots";
-import type { PanelInfo } from "./service.ts";
+import type { ILayout, PanelInfo } from "./service.ts";
 import { AppFrame } from "./AppFrame.tsx";
 import { createLayoutStore } from "./stores.ts";
 import { LayoutController } from "./service.ts";
+import {
+  readSidebarPeekEnabled,
+  SIDEBAR_PEEK_STORAGE_KEY,
+  writeSidebarPeekEnabled,
+} from "./sidebar-peek.ts";
 import type { ShortcutCommandId } from "@deepseek-ai/dsh-client-shortcuts/client";
 import { en, zh } from "./shortcut-locales.ts";
 import { ThemePresenter } from "./theme-presenter.ts";
@@ -28,6 +34,7 @@ import { ThemePresenter } from "./theme-presenter.ts";
 // against; the frame components and the store factory are package-internal.
 export { LayoutController } from "./service.ts";
 export type { ILayout, MainPanelId, PanelInfo } from "./service.ts";
+export type { RightbarDefaultWidth } from "./stores.ts";
 
 /** Selector hook over root-scoped panel selection. */
 export type UsePanelInfo = SnapshotSelectorHook<PanelInfo>;
@@ -35,7 +42,9 @@ export type UsePanelInfo = SnapshotSelectorHook<PanelInfo>;
 declare module "@deepseek-ai/cordis" {
   interface Context {
     /** The outward face only; the concrete service stays inside this plugin. */
-    layout: import("./service.ts").ILayout;
+    layout: ILayout;
+    /** Enabled by Web boot for mobile browsers outside native shells. */
+    mobileWebBack?: true;
   }
 }
 
@@ -129,7 +138,9 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
 export interface SidebarOwnerProps {
   /** True when the sidebar is closed (the column renders the compact control rail). */
   collapsed: boolean;
-  /** Rendered column width in px (SIDEBAR_COLLAPSED when collapsed). */
+  /** True when the collapsed desktop sidebar is temporarily expanded as a hover-peek overlay. */
+  peeking?: boolean;
+  /** Rendered column width in px (SIDEBAR_COLLAPSED when collapsed, or peek width while peeking). */
   width: number;
 }
 
@@ -189,10 +200,42 @@ export function apply(ctx: ClientContext): void {
       getSnapshot: () => instance.getSnapshot().panelInfo,
       subscribe: (listener) => instance.subscribe(listener),
     };
+    const sidebarPeekEnabledStore = createSnapshotStore<boolean>(readSidebarPeekEnabled());
+    const peekDismissListeners = new Set<() => void>();
+    const setSidebarPeekEnabled = (enabled: boolean): void => {
+      if (sidebarPeekEnabledStore.getSnapshot() === enabled) return;
+      writeSidebarPeekEnabled(enabled);
+      sidebarPeekEnabledStore.set(enabled);
+    };
+    const dismissSidebarPeek = (): void => {
+      for (const listener of peekDismissListeners) {
+        listener();
+      }
+    };
+    const subscribeSidebarPeekDismiss = (listener: () => void): (() => void) => {
+      peekDismissListeners.add(listener);
+      return () => {
+        peekDismissListeners.delete(listener);
+      };
+    };
+    const onPeekStorage = (event: StorageEvent): void => {
+      if (event.key === null || event.key === SIDEBAR_PEEK_STORAGE_KEY) {
+        const next = readSidebarPeekEnabled();
+        if (sidebarPeekEnabledStore.getSnapshot() !== next) {
+          sidebarPeekEnabledStore.set(next);
+        }
+      }
+    };
+    window.addEventListener("storage", onPeekStorage);
     const layout = new LayoutController(
       instance.actions,
       (id) => ctx.slots.entries("main").some((entry) => entry.options.key === id),
       panelInfo,
+      {
+        enabled: sidebarPeekEnabledStore,
+        setEnabled: setSidebarPeekEnabled,
+        dismiss: dismissSidebarPeek,
+      },
     );
     const disposePanelInfo = ctx.slots.provideRoot({ hooks: { panelInfo: layout.panelInfo } });
     const disposeService = ctx.reflect.provide("layout", layout);
@@ -209,6 +252,18 @@ export function apply(ctx: ClientContext): void {
           "shell.leading": { kind: "single", scope: "root" },
         },
         store,
+        inject: () => ({
+          mobileWebBack: ctx.get("mobileWebBack") === true,
+          dismissMainPanel: () => {
+            if (layout.panelInfo.getSnapshot().activePanelId === null) return false;
+            layout.selectPanel(null);
+            return true;
+          },
+          subscribeSidebarPeekDismiss,
+          hooks: {
+            sidebarPeekEnabled: sidebarPeekEnabledStore,
+          },
+        }),
       },
       AppFrame,
     );
@@ -235,6 +290,8 @@ export function apply(ctx: ClientContext): void {
     const disposePanels = ctx.slots.subscribe("main", retainMainPanels);
     retainMainPanels();
     return () => {
+      window.removeEventListener("storage", onPeekStorage);
+      peekDismissListeners.clear();
       disposeShortcut();
       layout.dispose();
       disposePanels();

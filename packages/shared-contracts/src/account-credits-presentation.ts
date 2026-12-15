@@ -1,4 +1,4 @@
-import { localizeHarnessPresentation } from "./harness-presentation.js";
+import { localizeHarnessPresentation } from "./harness-presentation-pure.js";
 import type { AccountCreditsSnapshot } from "./thread-usage.js";
 
 type CreditsWindow = {
@@ -8,6 +8,7 @@ type CreditsWindow = {
 export interface AccountCreditsPresentedWindow {
   readonly label: string;
   readonly scopeLabel?: string;
+  readonly periodType?: AccountCreditsSnapshot["periodType"];
   readonly usedPercent: number;
   readonly used?: number;
   readonly limit?: number;
@@ -45,10 +46,11 @@ export function accountCreditsWindowLabel(
 
 function periodOrder(periodType: AccountCreditsSnapshot["periodType"] | undefined): number {
   if (periodType === "five_hour") return 0;
-  if (periodType === "seven_day") return 1;
-  if (periodType === "weekly") return 2;
-  if (periodType === "monthly") return 3;
-  return 4;
+  if (periodType === "daily") return 1;
+  if (periodType === "seven_day") return 2;
+  if (periodType === "weekly") return 3;
+  if (periodType === "monthly") return 4;
+  return 5;
 }
 
 /**
@@ -134,6 +136,7 @@ export function groupAccountCreditsWindows(
       window: {
         label,
         ...(inlineScope ? { scopeLabel: inlineScope } : {}),
+        ...(entry.periodType === undefined ? {} : { periodType: entry.periodType }),
         usedPercent: entry.usedPercent,
         ...(entry.used === undefined ? {} : { used: entry.used }),
         ...(entry.limit === undefined ? {} : { limit: entry.limit }),

@@ -8,6 +8,7 @@ const createdAt = "2026-01-01T00:00:00.000Z";
 const member = {
   memberId,
   threadId: "thread-1",
+  formerThreadIds: [],
   harnessId: "pi",
   handle: "reviewer",
   displayName: "Reviewer",
@@ -62,8 +63,13 @@ describe("Group Chat contracts", () => {
 
   it("distinguishes all three member sources and rejects cross-variant and unknown fields", () => {
     const schema = contracts.groupCreateMemberInputSchema;
-    for (const input of [roleInput, harnessInput, existingInput])
+    for (const input of [
+      { ...roleInput, permissionModeId: "acceptEdits" },
+      { ...harnessInput, permissionModeId: ":read-only" },
+      existingInput,
+    ]) {
       expect(schema.parse(input)).toEqual(input);
+    }
     expect(schema.parse({ kind: "existing", threadId: "thread-1" })).toMatchObject({
       includeRecentHistory: true,
     });
@@ -73,6 +79,8 @@ describe("Group Chat contracts", () => {
       { ...roleInput, includeRecentHistory: true },
       { ...harnessInput, futureOption: true },
       { ...existingInput, worktree: true },
+      { ...existingInput, permissionModeId: ":read-only" },
+      { ...roleInput, permissionModeId: "read only" },
     ]) {
       expect(schema.safeParse(input).success).toBe(false);
     }
@@ -86,7 +94,7 @@ describe("Group Chat contracts", () => {
       memoryVersion,
       ...withoutDefaults
     } = room;
-    const { lastMemoryVersion, ...memberWithoutDefault } = member;
+    const { lastMemoryVersion, formerThreadIds, ...memberWithoutDefault } = member;
     expect(
       contracts.groupRoomSummarySchema.parse({
         ...withoutDefaults,
@@ -95,6 +103,7 @@ describe("Group Chat contracts", () => {
     ).toEqual(room);
     expect(memoryVersion).toBe(0);
     expect(lastMemoryVersion).toBe(0);
+    expect(formerThreadIds).toEqual([]);
     const duplicate = { ...member, memberId: "e6b27a12-47ef-49cc-8781-dd2d6164b877" };
     expect(
       contracts.groupRoomSchema.safeParse({ ...room, members: [member, duplicate] }).success,
@@ -105,6 +114,15 @@ describe("Group Chat contracts", () => {
         members: [member, { ...duplicate, status: "removed" }],
       }).success,
     ).toBe(true);
+  });
+
+  it("keeps the last 32 distinct former threads per seat in order", () => {
+    const threads = Array.from({ length: 33 }, (_, i) => `former-${i}`);
+    const parsed = contracts.groupMemberSchema.parse({
+      ...member,
+      formerThreadIds: [...threads, threads[0]],
+    });
+    expect(parsed.formerThreadIds).toEqual([...threads.slice(2), threads[0]]);
   });
 
   it("keeps pinned default member forward-compatible with v0.34.0 rooms and normalizes legacy reads", () => {
@@ -217,6 +235,17 @@ describe("Group Chat contracts", () => {
       { room: { ...room, relayPaused: true }, clearedPendingMemberIds: [memberId] },
     ],
     [
+      "wake/cancel",
+      contracts.GROUPS_CANCEL_WAKE_METHOD,
+      contracts.groupsCancelWakeParamsSchema,
+      { roomId, memberId, memberIds: [memberId] },
+      contracts.groupsCancelWakeResultSchema,
+      {
+        room: { ...room, pendingWakes: [{ memberId, triggerSeq: 2, hop: 0 }] },
+        clearedPendingMemberIds: [memberId],
+      },
+    ],
+    [
       "delete",
       contracts.GROUPS_DELETE_METHOD,
       contracts.groupsDeleteParamsSchema,
@@ -255,6 +284,29 @@ describe("Group Chat contracts", () => {
       { roomId, memberId, threadId: "thread-2", redeliverFrom: 1, note: "Replacement" },
       contracts.groupsRebindMemberResultSchema,
       { room, member, previousThreadId: "thread-1", awakened: true },
+    ],
+    [
+      "member/reset",
+      contracts.GROUPS_RESET_MEMBER_METHOD,
+      contracts.groupsResetMemberParamsSchema,
+      { roomId, memberId },
+      contracts.groupsResetMemberResultSchema,
+      { room, member: { ...member, showInSidebar: false }, previousThreadId: "thread-1" },
+    ],
+    [
+      "members/reset",
+      contracts.GROUPS_RESET_MEMBERS_METHOD,
+      contracts.groupsResetMembersParamsSchema,
+      { roomId },
+      contracts.groupsResetMembersResultSchema,
+      {
+        room,
+        reset: [{ memberId, displayName: "Reviewer" }],
+        skipped: [{ memberId, displayName: "Reviewer", reason: "Turn is still running" }],
+        failed: [
+          { memberId, displayName: "Reviewer", message: "Failed to reset the member session." },
+        ],
+      },
     ],
     [
       "message/post",
@@ -301,6 +353,95 @@ describe("Group Chat contracts", () => {
       contracts.groupsInspectCwdResultSchema,
       { isGitRepo: true },
     ],
+    [
+      "member/config/inspect",
+      contracts.GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
+      contracts.groupsInspectMemberConfigParamsSchema,
+      { roomId, memberId },
+      contracts.groupsInspectMemberConfigResultSchema,
+      {
+        roomId,
+        members: [
+          {
+            memberId,
+            threadId: "thread-1",
+            harnessId: "codex",
+            cwd: "/workspace",
+            effectiveModel: { id: "gpt-5.4" },
+            effectiveThinkingOptionId: "high",
+            effectivePermissionModeId: ":workspace",
+            capabilities: {
+              selectModel: true,
+              selectThinkingOption: true,
+              selectPermissionMode: true,
+              permissionModeScope: "live",
+            },
+            running: false,
+          },
+        ],
+      },
+    ],
+    [
+      "member/config/update",
+      contracts.GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
+      contracts.groupsUpdateMemberConfigParamsSchema,
+      {
+        roomId,
+        memberId,
+        model: { id: "gpt-5.4" },
+        thinkingOptionId: "high",
+        permissionModeId: ":workspace",
+      },
+      contracts.groupsUpdateMemberConfigResultSchema,
+      {
+        roomId,
+        memberId,
+        threadId: "thread-1",
+        configuration: {
+          effectiveModel: { id: "gpt-5.4" },
+          effectiveThinkingOptionId: "high",
+          effectivePermissionModeId: ":workspace",
+        },
+      },
+    ],
+    [
+      "usage/inspect",
+      contracts.GROUPS_INSPECT_USAGE_METHOD,
+      contracts.groupsInspectUsageParamsSchema,
+      { roomId, memberId },
+      contracts.groupsInspectUsageResultSchema,
+      {
+        roomId,
+        members: [
+          {
+            memberId,
+            threadId: "thread-1",
+            harnessId: "codex",
+            usage: {
+              contextUsedTokens: 120_000,
+              contextWindowTokens: 200_000,
+              totalCostUsd: 1.5,
+            },
+            compactSupported: true,
+            running: false,
+          },
+        ],
+      },
+    ],
+    [
+      "member/compact",
+      contracts.GROUPS_COMPACT_MEMBER_METHOD,
+      contracts.groupsCompactMemberParamsSchema,
+      { roomId, memberId },
+      contracts.groupsCompactMemberResultSchema,
+      {
+        roomId,
+        memberId,
+        threadId: "thread-1",
+        accepted: true,
+        turnId: "compact-1",
+      },
+    ],
   ] as const)(
     "round-trips %s and registers it in the client channel",
     (suffix, method, paramsSchema, params, resultSchema, result) => {
@@ -339,6 +480,9 @@ describe("Group Chat contracts", () => {
       roomId,
       leaderMemberId: memberId,
     });
+    expect(
+      contracts.groupsUpdateMemberConfigParamsSchema.safeParse({ roomId, memberId }).success,
+    ).toBe(false);
     expect(contracts.groupsUpdateParamsSchema.parse({ roomId, leaderMemberId: null })).toEqual({
       roomId,
       leaderMemberId: null,
@@ -424,7 +568,7 @@ describe("Group Chat contracts", () => {
     }
   });
 
-  it("validates CLI list, CLI rebind, and system notice schemas", () => {
+  it("validates CLI list, CLI rebind, CLI reset, and system notice schemas", () => {
     expect(contracts.groupCliListParamsSchema.parse({})).toEqual({});
     expect(contracts.groupCliListParamsSchema.parse({ threadId: "thread-1" })).toEqual({
       threadId: "thread-1",
@@ -478,6 +622,41 @@ describe("Group Chat contracts", () => {
       { roomId, memberId, threadId: "thread-2", extra: true },
     ]) {
       expect(contracts.groupCliRebindMemberParamsSchema.safeParse(bad).success).toBe(false);
+    }
+
+    expect(
+      contracts.groupCliResetMemberParamsSchema.parse({ roomId, memberHandle: "reviewer" }),
+    ).toEqual({
+      roomId,
+      memberHandle: "reviewer",
+    });
+    expect(contracts.groupCliResetMemberParamsSchema.parse({ roomId, memberId })).toEqual({
+      roomId,
+      memberId,
+    });
+    for (const bad of [
+      { roomId },
+      { roomId, memberId, memberHandle: "reviewer" },
+      { roomId, memberId, threadId: "thread-2" },
+    ]) {
+      expect(contracts.groupCliResetMemberParamsSchema.safeParse(bad).success).toBe(false);
+    }
+    const resetEntry = { memberId, displayName: "Reviewer" };
+    expect(
+      contracts.groupsResetMembersResultSchema.parse({
+        room,
+        reset: [resetEntry],
+        skipped: [],
+        failed: [],
+      }),
+    ).toEqual({ room, reset: [resetEntry], skipped: [], failed: [] });
+    for (const bad of [
+      { room, reset: [{ memberId }], skipped: [], failed: [] },
+      { room, reset: [], skipped: [resetEntry], failed: [] },
+      { room, reset: [], skipped: [], failed: [resetEntry] },
+      { room, reset: [], skipped: [], failed: [{ ...resetEntry, reason: "busy" }] },
+    ]) {
+      expect(contracts.groupsResetMembersResultSchema.safeParse(bad).success).toBe(false);
     }
 
     const maxNotice = "x".repeat(contracts.GROUP_NOTICE_MAX_LENGTH);
@@ -663,6 +842,64 @@ describe("Group Chat contracts", () => {
         rebindGroupMembers: true,
         unexpectedFlag: true,
       }).success,
+    ).toBe(false);
+  });
+
+  it("validates private whisper post params, visibleToMemberIds on messages, and visibility helper", () => {
+    const otherMemberId = "e6b27a12-47ef-49cc-8781-dd2d6164b877";
+    expect(
+      contracts.groupsPostMessageParamsSchema.parse({
+        roomId,
+        content: "@reviewer secret check",
+        targetMemberIds: [memberId],
+        private: true,
+      }),
+    ).toEqual({
+      roomId,
+      content: "@reviewer secret check",
+      targetMemberIds: [memberId],
+      private: true,
+    });
+    for (const invalidPrivate of [
+      { roomId, content: "secret", private: true, mentionAll: true },
+      { roomId, content: "notice", notice: true, private: true },
+      { roomId, content: "secret", private: "yes" },
+    ]) {
+      expect(contracts.groupsPostMessageParamsSchema.safeParse(invalidPrivate).success).toBe(false);
+    }
+
+    const privateMessage = contracts.groupMessageSchema.parse({
+      ...message,
+      visibleToMemberIds: [memberId, otherMemberId],
+    });
+    expect(privateMessage.visibleToMemberIds).toEqual([memberId, otherMemberId]);
+    expect(
+      contracts.groupMessageSchema.safeParse({
+        ...message,
+        visibleToMemberIds: ["not-a-uuid"],
+      }).success,
+    ).toBe(false);
+
+    expect(contracts.isGroupMessageVisibleToMember(message, undefined)).toBe(true);
+    expect(contracts.isGroupMessageVisibleToMember(message, memberId)).toBe(true);
+    expect(contracts.isGroupMessageVisibleToMember(privateMessage, memberId)).toBe(true);
+    expect(contracts.isGroupMessageVisibleToMember(privateMessage, otherMemberId)).toBe(true);
+    expect(
+      contracts.isGroupMessageVisibleToMember(
+        privateMessage,
+        "11111111-1111-4111-8111-111111111111",
+      ),
+    ).toBe(false);
+    expect(contracts.isGroupMessageVisibleToMember(privateMessage, undefined)).toBe(false);
+
+    expect(contracts.groupMemberSchema.parse(member).lastDeliveredPrivate).toBeUndefined();
+    expect(
+      contracts.groupMemberSchema.parse({ ...member, lastDeliveredPrivate: true })
+        .lastDeliveredPrivate,
+    ).toBe(true);
+    expect(
+      contracts.groupMemberSchema.parse({ ...member, lastDeliveredPrivate: false })
+        .lastDeliveredPrivate,
     ).toBe(false);
   });
 });

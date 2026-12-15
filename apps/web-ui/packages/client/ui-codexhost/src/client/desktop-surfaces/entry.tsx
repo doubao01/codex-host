@@ -3,10 +3,19 @@
  * Shares one live DesktopStores instance across the Codex Thread sidebar (`群聊` section)
  * and the Main conversation pane (`GroupChatPage`, `GroupOverlays`, `RolesPage`).
  */
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { createRoot } from "react-dom/client";
 import clsx from "clsx";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
+import type { GroupRoom } from "@codexhost/shared-contracts";
 import {
   IconChevronDownOutlineRegular,
   IconPlusOutlineRegular,
@@ -21,8 +30,32 @@ import sidebarCss from "../groups/GroupSidebar.module.css";
 import { en as groupsEn, zh as groupsZh, type GroupsLocaleKey } from "../groups/locales.ts";
 import { RolesPage } from "../roles/RolesPage.tsx";
 import { en as rolesEn, zh as rolesZh, type RolesLocaleKey } from "../roles/locales.ts";
+import { en as importEn, zh as importZh, type ImportLocaleKey } from "../locales.ts";
+import { ConnectDevicesSection } from "../ConnectDevicesSection.tsx";
+import { createDesktopConnectDevicesHostAdapter } from "../connect-devices-host-adapter.ts";
+import { ImportPage } from "../ImportPage.tsx";
+import { WebExtensionsSection, type ContentLocalePreference } from "../WebExtensionsSection.tsx";
+import {
+  DESKTOP_CONTENT_LOCALE_STORAGE_KEY,
+  WEB_CONTENT_LOCALE_STORAGE_KEY,
+  readStoredContentLocalePreference,
+  writeStoredContentLocalePreference,
+} from "../extensions-host-adapter.ts";
+import { toExtensionLocale } from "../web-extensions-helpers.ts";
+import { DesktopGroupMemberRows, useSnapshot } from "./DesktopGroupMemberRows.tsx";
+import {
+  deriveActiveMemberRoomId,
+  deriveHideableMemberThreadIds,
+  deriveSidebarGroupMembers,
+} from "./group-members.ts";
 import { createDesktopStores, resolveBuiltinRoleAvatarUrl, type DesktopStores } from "./stores.ts";
 import type {
+  DesktopExtensionsSurfaceAdapter,
+  DesktopMobileWebSurfaceAdapter,
+  DesktopSessionImportSurfaceAdapter,
+  DesktopSettingsSurfaceAdapterMap,
+  DesktopSettingsSurfaceHandle,
+  DesktopSettingsSurfaceKind,
   DesktopSurfaceHandle,
   DesktopSurfaceKind,
   DesktopSurfacesAdapter,
@@ -49,7 +82,9 @@ function createTranslator<K extends string>(
   };
 }
 
-function useAdapterLocale(adapter: DesktopSurfacesAdapter): string {
+function useAdapterLocale(
+  adapter: Pick<DesktopSurfacesAdapter, "locale" | "subscribeLocale">,
+): string {
   const [locale, setLocale] = useState(adapter.locale);
   useEffect(() => adapter.subscribeLocale(setLocale), [adapter]);
   return locale;
@@ -68,6 +103,70 @@ function EyeOffIcon(): ReactNode {
     </svg>
   );
 }
+
+const noActiveThread = () => null;
+const noThreadSubscription = () => () => {};
+
+/** One Group Chat row with its nested member rows. */
+const DesktopGroupRow = memo(function DesktopGroupRow({
+  room,
+  stores,
+  roomSelected,
+  membersExpanded,
+  activeMemberThreadId,
+  toggleMembers,
+  t,
+}: {
+  readonly room: GroupRoom;
+  readonly stores: DesktopStores;
+  /** Whether the Main pane shows this group's own conversation. */
+  readonly roomSelected: boolean;
+  readonly membersExpanded: boolean;
+  /** The active native Thread when it belongs to this group, else `null`. */
+  readonly activeMemberThreadId: string | null;
+  readonly toggleMembers: (roomId: string) => void;
+  readonly t: TranslateNS<"codexhostGroups">;
+}): ReactNode {
+  const members = useMemo(() => deriveSidebarGroupMembers(room), [room]);
+  const onCollapse = useCallback(() => toggleMembers(room.roomId), [toggleMembers, room.roomId]);
+  const hasMembers = members.length > 0;
+  // An expanded member tree moves the highlight from the group row to the member row.
+  const selected =
+    roomSelected || (activeMemberThreadId !== null && !(membersExpanded && hasMembers));
+  const memberExpand = useMemo(
+    () => ({ expanded: membersExpanded, hasMembers, onToggle: onCollapse }),
+    [membersExpanded, hasMembers, onCollapse],
+  );
+  return (
+    <>
+      <GroupSidebarRowView
+        room={room}
+        rowKey={`group:${room.roomId}`}
+        placement={room.pinned ? "pinned" : "section"}
+        showHost={false}
+        memberExpand={memberExpand}
+        selected={selected}
+        groupStore={stores.groupStore}
+        sessionsList={stores.sessionsList}
+        sessionStatus={stores.sessionStatus}
+        groupPanelId={GROUP_PANEL_ID}
+        t={t}
+      />
+      {membersExpanded && hasMembers && (
+        <DesktopGroupMemberRows
+          room={room}
+          members={members}
+          groupStore={stores.groupStore}
+          sessionsList={stores.sessionsList}
+          sessionStatus={stores.sessionStatus}
+          selectedThreadId={activeMemberThreadId}
+          onCollapse={onCollapse}
+          t={t}
+        />
+      )}
+    </>
+  );
+});
 
 /** Embedded `群聊` collapsible section inside Codex Desktop's native Thread sidebar. */
 function DesktopGroupsSidebarApp({
@@ -94,14 +193,70 @@ function DesktopGroupsSidebarApp({
   );
   const [expanded, setExpanded] = useState(true);
   const isGroupMainActive = useSyncExternalStore(activeSource.subscribe, activeSource.get);
-  const state = useSyncExternalStore(
-    (fn) => stores.groupStore.store.subscribe(fn),
-    () => stores.groupStore.store.getSnapshot(),
+  const state = useSnapshot(stores.groupStore.store);
+  const sessionsList = useSnapshot(stores.sessionsList);
+
+  const activeThreadId = useSyncExternalStore(
+    adapter.subscribeActiveThread ?? noThreadSubscription,
+    adapter.getActiveThreadId ?? noActiveThread,
+  );
+  const [expandedMemberRooms, setExpandedMemberRooms] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const activeMemberRoomId = useMemo(
+    () =>
+      state.showInSidebar && !isGroupMainActive
+        ? deriveActiveMemberRoomId(
+            state.rooms,
+            activeThreadId,
+            state.returnToGroupThreadId === activeThreadId ? state.returnToGroupRoomId : null,
+            sessionsList,
+          )
+        : null,
+    [
+      state.showInSidebar,
+      state.rooms,
+      sessionsList,
+      activeThreadId,
+      state.returnToGroupRoomId,
+      state.returnToGroupThreadId,
+      isGroupMainActive,
+    ],
   );
 
+  const hideableThreadIds = useMemo(
+    () => (state.showInSidebar ? deriveHideableMemberThreadIds(state.rooms, sessionsList) : []),
+    [state.showInSidebar, state.rooms, sessionsList],
+  );
+  useEffect(
+    () => () => {
+      adapter.setGroupMemberProjectExclusions?.([]);
+    },
+    [adapter],
+  );
   useEffect(() => {
-    void stores.groupStore.loadRooms();
-  }, [stores]);
+    adapter.setGroupMemberProjectExclusions?.(hideableThreadIds);
+  }, [adapter, hideableThreadIds]);
+
+  const toggleMembers = useCallback((roomId: string): void => {
+    setExpandedMemberRooms((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(roomId)) next.add(roomId);
+      return next;
+    });
+  }, []);
+  const moveRowFocus = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const rows = [
+      ...event.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"][tabindex="0"]'),
+    ];
+    const index = rows.findIndex((row) => row.contains(event.target as Node));
+    if (index < 0) return;
+    const next = rows[index + (event.key === "ArrowDown" ? 1 : -1)];
+    event.preventDefault();
+    event.stopPropagation();
+    next?.focus();
+  };
 
   const orderedRooms = useMemo(() => {
     const pinned = state.rooms.filter((r) => r.pinned);
@@ -166,7 +321,7 @@ function DesktopGroupsSidebarApp({
             </span>
           </div>
           {expanded && (
-            <div className={clsx(sidebarCss.rows, css.sidebarRows)}>
+            <div className={clsx(sidebarCss.rows, css.sidebarRows)} onKeyDown={moveRowFocus}>
               {state.listStatus === "error" && (
                 <button
                   type="button"
@@ -187,17 +342,14 @@ function DesktopGroupsSidebarApp({
                 </button>
               )}
               {orderedRooms.map((room) => (
-                <GroupSidebarRowView
+                <DesktopGroupRow
                   key={room.roomId}
                   room={room}
-                  rowKey={`group:${room.roomId}`}
-                  placement={room.pinned ? "pinned" : "section"}
-                  showHost={false}
-                  selected={isGroupMainActive && state.activeRoomId === room.roomId}
-                  groupStore={stores.groupStore}
-                  sessionsList={stores.sessionsList}
-                  sessionStatus={stores.sessionStatus}
-                  groupPanelId={GROUP_PANEL_ID}
+                  stores={stores}
+                  roomSelected={isGroupMainActive && state.activeRoomId === room.roomId}
+                  membersExpanded={expandedMemberRooms.has(room.roomId)}
+                  activeMemberThreadId={activeMemberRoomId === room.roomId ? activeThreadId : null}
+                  toggleMembers={toggleMembers}
                   t={t}
                 />
               ))}
@@ -339,11 +491,127 @@ function DesktopRolesApp({
           harnessCatalog={stores.harnessCatalog}
           locale={localeSource}
           startChatWithRole={async (role) => {
-            await adapter.startRoleThread(role.slug);
+            try {
+              await adapter.openRoleDraft(role);
+            } catch (error) {
+              if (!(error instanceof DOMException && error.name === "AbortError")) throw error;
+            }
           }}
           t={t}
         />
       </div>
+    </div>
+  );
+}
+
+function DesktopExtensionsSettingsApp({
+  adapter,
+}: {
+  readonly adapter: DesktopExtensionsSurfaceAdapter;
+}): ReactNode {
+  const locale = useAdapterLocale(adapter);
+  const t = useMemo(
+    () =>
+      createTranslator<ImportLocaleKey>(
+        importEn,
+        importZh,
+        locale,
+      ) as TranslateNS<"codexhostImport">,
+    [locale],
+  );
+  const localeSource = useMemo(
+    () => ({
+      get: () => adapter.locale,
+      subscribe: (listener: () => void) => adapter.subscribeLocale(() => listener()),
+    }),
+    [adapter],
+  );
+  const colorSchemeSource = useMemo(
+    () => ({
+      get: () => adapter.colorScheme,
+      subscribe: (listener: () => void) => adapter.subscribeColorScheme(() => listener()),
+    }),
+    [adapter],
+  );
+
+  const storageKey =
+    adapter.extensions.contentLocaleStorageKey ?? DESKTOP_CONTENT_LOCALE_STORAGE_KEY;
+  const fallbackKeys = adapter.extensions.fallbackContentLocaleStorageKeys ?? [
+    WEB_CONTENT_LOCALE_STORAGE_KEY,
+  ];
+  const systemLocale = toExtensionLocale(locale);
+  const [contentLocalePref, setContentLocalePref] = useState<ContentLocalePreference>(() =>
+    readStoredContentLocalePreference(storageKey, fallbackKeys),
+  );
+  const contentLocale = contentLocalePref === "system" ? systemLocale : contentLocalePref;
+  const selectContentLocale = (next: ContentLocalePreference) => {
+    setContentLocalePref(next);
+    writeStoredContentLocalePreference(storageKey, next);
+    const resolved = next === "system" ? systemLocale : next;
+    adapter.extensions.onContentLocaleChange?.(resolved, next);
+  };
+
+  return (
+    <div className={css.settingsSurface} data-desktop-settings-surface="extensions">
+      <WebExtensionsSection
+        t={t}
+        adapter={adapter.extensions}
+        locale={localeSource}
+        colorScheme={colorSchemeSource}
+        contentLocale={contentLocale}
+        contentLocalePref={contentLocalePref}
+        selectContentLocale={selectContentLocale}
+      />
+    </div>
+  );
+}
+
+function DesktopMobileWebSettingsApp({
+  adapter,
+}: {
+  readonly adapter: DesktopMobileWebSurfaceAdapter;
+}): ReactNode {
+  const locale = useAdapterLocale(adapter);
+  const t = useMemo(
+    () =>
+      createTranslator<ImportLocaleKey>(
+        importEn,
+        importZh,
+        locale,
+      ) as TranslateNS<"codexhostImport">,
+    [locale],
+  );
+  const connectDevicesAdapter = useMemo(
+    () => createDesktopConnectDevicesHostAdapter(adapter.connectDevices),
+    [adapter.connectDevices],
+  );
+
+  return (
+    <div className={css.settingsSurface} data-desktop-settings-surface="mobile-web">
+      <ConnectDevicesSection t={t} adapter={connectDevicesAdapter} />
+    </div>
+  );
+}
+
+function DesktopSessionImportSettingsApp({
+  adapter,
+}: {
+  readonly adapter: DesktopSessionImportSurfaceAdapter;
+}): ReactNode {
+  const locale = useAdapterLocale(adapter);
+  const t = useMemo(
+    () =>
+      createTranslator<ImportLocaleKey>(
+        importEn,
+        importZh,
+        locale,
+      ) as TranslateNS<"codexhostImport">,
+    [locale],
+  );
+
+  return (
+    <div className={css.settingsSurface} data-desktop-settings-surface="session-import">
+      <ImportPage adapter={adapter.sessionImport} t={t} />
     </div>
   );
 }
@@ -412,7 +680,10 @@ function acquireSharedStores(
   };
 }
 
-function attachSchemeSync(shadowRoot: ShadowRoot, adapter: DesktopSurfacesAdapter): () => void {
+function attachSchemeSync(
+  shadowRoot: ShadowRoot,
+  adapter: Pick<DesktopSurfacesAdapter, "colorScheme" | "subscribeColorScheme">,
+): () => void {
   const hostEl = shadowRoot.host as HTMLElement;
   const applyScheme = (scheme: "light" | "dark"): void => {
     hostEl.style.colorScheme = scheme;
@@ -444,6 +715,7 @@ const runtime: DesktopSurfacesRuntime = {
     shadowRoot.append(mountNode, portalNode);
 
     const { stores, release } = acquireSharedStores(adapter);
+    const releaseHarnessCatalog = stores.retainHarnessCatalog();
     const root = createRoot(mountNode);
     root.render(
       <PortalContainerProvider container={portalNode}>
@@ -466,6 +738,7 @@ const runtime: DesktopSurfacesRuntime = {
       },
       unmount(): void {
         unsubScheme();
+        releaseHarnessCatalog();
         root.unmount();
         release();
         shadowRoot.replaceChildren();
@@ -540,6 +813,58 @@ const runtime: DesktopSurfacesRuntime = {
     };
   },
 
+  mountSettingsSurface<K extends DesktopSettingsSurfaceKind>(
+    kind: K,
+    shadowRoot: ShadowRoot,
+    adapter: DesktopSettingsSurfaceAdapterMap[K],
+  ): DesktopSettingsSurfaceHandle {
+    if (kind !== "extensions" && kind !== "mobile-web" && kind !== "session-import") {
+      throw new Error(`Unsupported desktop settings surface: ${String(kind)}`);
+    }
+    const doc = shadowRoot.ownerDocument;
+    shadowRoot.replaceChildren();
+    installShadowStyles(shadowRoot, true);
+    const unsubScheme = attachSchemeSync(shadowRoot, adapter);
+
+    const mountNode = doc.createElement("div");
+    mountNode.style.width = "100%";
+    mountNode.style.minWidth = "0";
+    const portalNode = doc.createElement("div");
+    portalNode.className = css.portalHost;
+    shadowRoot.append(mountNode, portalNode);
+
+    const root = createRoot(mountNode);
+    root.render(
+      <PortalContainerProvider container={portalNode}>
+        {kind === "extensions" ? (
+          <DesktopExtensionsSettingsApp adapter={adapter as DesktopExtensionsSurfaceAdapter} />
+        ) : kind === "mobile-web" ? (
+          <DesktopMobileWebSettingsApp adapter={adapter as DesktopMobileWebSurfaceAdapter} />
+        ) : (
+          <DesktopSessionImportSettingsApp
+            adapter={adapter as DesktopSessionImportSurfaceAdapter}
+          />
+        )}
+      </PortalContainerProvider>,
+    );
+
+    const OVERLAY_SELECTOR =
+      'dialog[open], [role="dialog"][aria-modal="true"], [role="menu"], [data-menu-popup]';
+
+    return {
+      hasOpenOverlay(): boolean {
+        return Boolean(
+          portalNode.querySelector(OVERLAY_SELECTOR) || shadowRoot.querySelector(OVERLAY_SELECTOR),
+        );
+      },
+      unmount(): void {
+        unsubScheme();
+        root.unmount();
+        shadowRoot.replaceChildren();
+      },
+    };
+  },
+
   resolveRoleAvatarUrl(avatar: string): string {
     return resolveBuiltinRoleAvatarUrl(avatar);
   },
@@ -555,4 +880,4 @@ const runtime: DesktopSurfacesRuntime = {
   window as unknown as {
     __codexhostDesktopRoleAvatarUrlV1?: (avatar: string) => string;
   }
-).__codexhostDesktopRoleAvatarUrlV1 = resolveBuiltinRoleAvatarUrl;
+).__codexhostDesktopRoleAvatarUrlV1 ??= resolveBuiltinRoleAvatarUrl;

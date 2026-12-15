@@ -72,6 +72,16 @@ describe("Web request failure classification", () => {
     await expect(result).rejects.not.toBeInstanceOf(RendererRequestTransportError);
   });
 
+  it("surfaces plain-text HTTP rejections (e.g. 401 authentication required) instead of a transport error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("authentication required", { status: 401 })),
+    );
+    const result = webRequestManager().sendRequest(method, {});
+    await expect(result).rejects.toThrow("HTTP 401: authentication required");
+    await expect(result).rejects.not.toBeInstanceOf(RendererRequestTransportError);
+  });
+
   it("preserves a deliberate abort", async () => {
     const controller = new AbortController();
     const aborted = new DOMException("Aborted", "AbortError");
@@ -83,5 +93,22 @@ describe("Web request failure classification", () => {
     await expect(webRequestManager().sendRequest(method, {}, controller.signal)).rejects.toBe(
       aborted,
     );
+  });
+
+  it("aborts and rejects when timeoutMs in RendererRequestOptions elapses", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(new DOMException("Aborted", "AbortError")),
+            );
+          }),
+      ),
+    );
+    await expect(
+      webRequestManager().sendRequest(method, {}, { priority: "interactive", timeoutMs: 25 }),
+    ).rejects.toThrow(/timed out/u);
   });
 });

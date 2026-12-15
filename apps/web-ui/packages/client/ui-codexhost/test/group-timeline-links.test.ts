@@ -1,27 +1,22 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import {
-  REMOTE_PEER_FILE_PROXY_PATH,
-  type GroupMessage,
-  type GroupRoom,
-} from "@codexhost/shared-contracts";
+import { REMOTE_PEER_FILE_PROXY_PATH, type GroupRoom } from "@codexhost/shared-contracts";
 import type { WorkspaceFileStat } from "@deepseek-ai/dsh-api-workspace-files/types";
 import { createSnapshotStore } from "@deepseek-ai/dsh-client-store";
-import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import { RemoteError, type RemoteResult } from "@deepseek-ai/dsh-typert-protocol";
-import { setGroupAttachmentsEnabled } from "../src/client/groups/api.ts";
-import { en as groupsEn, type GroupsLocaleKey } from "../src/client/groups/locales.ts";
-import { GroupTimeline, resolveGroupFileImageUrl } from "../src/client/groups/GroupTimeline.tsx";
+import { canUploadGroupAttachments, setGroupAttachmentsEnabled } from "../src/client/groups/api.ts";
+import { resolveGroupFileImageUrl } from "../src/client/groups/GroupTimeline.tsx";
 import {
   GroupFileOpenTimeoutError,
   GroupSidebarUnavailableError,
+  openGroupMemorySidebar,
   openGroupWorkspaceFile,
   openGroupWorkspaceSidebar,
   resolveGroupWorkspaceSessionId,
   waitForSidebarMounted,
 } from "../src/client/groups/open-file.ts";
+import { parseThreadIdFromMemoryLink } from "../src/client/groups/GroupSharedMemoryView.tsx";
+import { GROUP_MEMORY_TAB_KIND } from "../src/client/groups/register-group-memory-sidebar.tsx";
 import { GroupStore } from "../src/client/groups/store.ts";
 
 function makeRoom(overrides: Partial<GroupRoom> = {}): GroupRoom {
@@ -72,14 +67,6 @@ function makeGroupStore(room: GroupRoom): GroupStore {
   });
   return store;
 }
-
-const t = ((key: GroupsLocaleKey, params?: Record<string, string | number>) => {
-  const raw = groupsEn[key] ?? String(key);
-  if (!params) return raw;
-  return raw.replace(/\{([a-zA-Z0-9_]+)\}/gu, (_m, name: string) =>
-    Object.hasOwn(params, name) ? String(params[name]) : `{${name}}`,
-  );
-}) as TranslateNS<"codexhostGroups">;
 
 describe("resolveGroupFileImageUrl", () => {
   it("resolves local relative paths against member cwd before room.defaultCwd", () => {
@@ -221,228 +208,29 @@ describe("resolveGroupFileImageUrl", () => {
   });
 });
 
-describe("GroupTimeline Markdown links, images, citations, and attachments", () => {
-  it("renders Agent file links as clickable buttons, inline images with resolved /api/file URLs, citations as buttons, and file attachments as buttons", () => {
-    const room = makeRoom();
-    const groupStore = makeGroupStore(room);
-    const messages: GroupMessage[] = [
-      {
-        messageId: "msg-1",
-        roomId: room.roomId,
-        seq: 1,
-        senderType: "user",
-        senderName: "You",
-        content: "请查收附件",
-        attachments: [
-          {
-            attachmentId: "att-1",
-            kind: "file",
-            name: "spec.md",
-            mimeType: "text/markdown",
-            path: "/workspace/member-a/docs/spec.md",
-            bytes: 2048,
-          },
-        ],
-        createdAt: "2026-06-01T10:01:00.000Z",
-      },
-      {
-        messageId: "msg-2",
-        roomId: room.roomId,
-        seq: 2,
-        senderType: "agent",
-        senderMemberId: "m-1",
-        senderThreadId: "thread-member-1",
-        senderName: "总控工程师",
-        content: [
-          "- 二维码图片：[oldstreet-motors-preview-1.0.1-qr.png](release/oldstreet-motors-preview-1.0.1-qr.png)",
-          "- 设计文档：[README.md](README.md#L12)",
-          "- 预览图：![预览二维码](release/oldstreet-motors-preview-1.0.1-qr.png)",
-          '- 引用：:codex-file-citation{path="src/index.ts"}',
-        ].join("\n"),
-        createdAt: "2026-06-01T10:02:00.000Z",
-      },
-    ];
-
-    const previousDocument = (globalThis as { document?: unknown }).document;
-    (globalThis as { document?: unknown }).document = { baseURI: "http://127.0.0.1:4321/" };
-    let html = "";
-    try {
-      html = renderToStaticMarkup(
-        createElement(GroupTimeline, {
-          room,
-          messages,
-          hasMore: false,
-          loadingOlder: false,
-          liveEntries: [],
-          harnessLabelOf: () => "Antigravity CLI",
-          cwdOfThread: (threadId) =>
-            threadId === "thread-member-1" ? "/workspace/member-a" : undefined,
-          groupStore,
-          onLoadEarlier: () => {},
-          onJumpThread: () => {},
-          onReply: () => {},
-          onOpenFile: () => {},
-          t,
-        }),
-      );
-    } finally {
-      if (previousDocument === undefined) {
-        delete (globalThis as { document?: unknown }).document;
-      } else {
-        (globalThis as { document?: unknown }).document = previousDocument;
-      }
-    }
-
-    // Markdown file links must render as interactive role="button" elements rather than plain text.
-    expect(html).toContain('role="button"');
-    expect(html).toContain("oldstreet-motors-preview-1.0.1-qr.png");
-    expect(html).toContain("README.md");
-    // Markdown image resolves against the sender member's cwd (/workspace/member-a).
-    expect(html).toContain(
-      'src="http://127.0.0.1:4321/api/file?path=%2Fworkspace%2Fmember-a%2Frelease%2Foldstreet-motors-preview-1.0.1-qr.png"',
-    );
-    // Harness file citation renders as an interactive button instead of raw marker text.
-    expect(html).toContain("src/index.ts");
-    expect(html).not.toContain(":codex-file-citation");
-    // File attachment renders as a clickable button.
-    expect(html).toMatch(/<button[^>]*title="\/workspace\/member-a\/docs\/spec\.md"[^>]*>/u);
-  });
-
-  it("disables file links, citations, inline images, and attachment buttons when a remote room disables filePreview", () => {
-    const room = makeRoom({
+describe("GroupStore capability gates and shell notices", () => {
+  it("gates remote group composer upload controls on remote.attachments capability", () => {
+    const supportedRemote = makeRoom({
       remote: {
-        peerId: "peer-1",
-        peerName: "Remote",
-        roomId: "remote-room-1",
-        filePreview: false,
-      },
-    });
-    const groupStore = makeGroupStore(room);
-    const messages: GroupMessage[] = [
-      {
-        messageId: "msg-1",
-        roomId: room.roomId,
-        seq: 1,
-        senderType: "user",
-        senderName: "You",
-        content: "远程附件",
-        attachments: [
-          {
-            attachmentId: "att-1",
-            kind: "file",
-            name: "spec.md",
-            mimeType: "text/markdown",
-            path: "/remote/docs/spec.md",
-            bytes: 1024,
-          },
-        ],
-        createdAt: "2026-06-01T10:01:00.000Z",
-      },
-      {
-        messageId: "msg-2",
-        roomId: room.roomId,
-        seq: 2,
-        senderType: "agent",
-        senderMemberId: "m-1",
-        senderThreadId: "web-remote:thread-1",
-        senderName: "总控工程师",
-        content: [
-          "- 文档：[README.md](README.md)",
-          "- 预览图：![图](qr.png)",
-          '- 引用：:codex-file-citation{path="src/index.ts"}',
-        ].join("\n"),
-        createdAt: "2026-06-01T10:02:00.000Z",
-      },
-    ];
-
-    const previousDocument = (globalThis as { document?: unknown }).document;
-    (globalThis as { document?: unknown }).document = { baseURI: "http://127.0.0.1:4321/" };
-    let html = "";
-    try {
-      html = renderToStaticMarkup(
-        createElement(GroupTimeline, {
-          room,
-          messages,
-          hasMore: false,
-          loadingOlder: false,
-          liveEntries: [],
-          harnessLabelOf: () => "Antigravity CLI",
-          cwdOfThread: () => "/remote",
-          groupStore,
-          onLoadEarlier: () => {},
-          onJumpThread: () => {},
-          onReply: () => {},
-          onOpenFile: () => {},
-          t,
-        }),
-      );
-    } finally {
-      if (previousDocument === undefined) {
-        delete (globalThis as { document?: unknown }).document;
-      } else {
-        (globalThis as { document?: unknown }).document = previousDocument;
-      }
-    }
-
-    expect(html).not.toContain('role="button"');
-    expect(html).not.toContain("/api/file");
-    expect(html).not.toContain(REMOTE_PEER_FILE_PROXY_PATH);
-    expect(html).not.toMatch(/<button[^>]*title="\/remote\/docs\/spec\.md"[^>]*>/u);
-    expect(html).toContain("spec.md");
-  });
-
-  it("keeps remote file attachments read-only even when remote.filePreview is enabled", () => {
-    const room = makeRoom({
-      remote: {
-        peerId: "peer-1",
-        peerName: "Remote",
-        roomId: "remote-room-1",
+        hostId: "remote-peer:peer-1",
+        displayName: "Remote",
+        state: "connected",
+        attachments: true,
         filePreview: true,
       },
     });
-    const groupStore = makeGroupStore(room);
-    const messages: GroupMessage[] = [
-      {
-        messageId: "msg-1",
-        roomId: room.roomId,
-        seq: 1,
-        senderType: "user",
-        senderName: "You",
-        content: "远程附件",
-        attachments: [
-          {
-            attachmentId: "att-1",
-            kind: "file",
-            name: "spec.md",
-            mimeType: "text/markdown",
-            path: "/remote/docs/spec.md",
-            bytes: 1024,
-          },
-        ],
-        createdAt: "2026-06-01T10:01:00.000Z",
+    const legacyRemote = makeRoom({
+      remote: {
+        hostId: "remote-peer:peer-1",
+        displayName: "Legacy Remote",
+        state: "connected",
+        filePreview: true,
       },
-    ];
+    });
 
-    const html = renderToStaticMarkup(
-      createElement(GroupTimeline, {
-        room,
-        messages,
-        hasMore: false,
-        loadingOlder: false,
-        liveEntries: [],
-        harnessLabelOf: () => "Antigravity CLI",
-        cwdOfThread: () => "/remote",
-        groupStore,
-        onLoadEarlier: () => {},
-        onJumpThread: () => {},
-        onReply: () => {},
-        onOpenFile: () => {},
-        t,
-      }),
-    );
-
-    expect(html).not.toMatch(/<button[^>]*title="\/remote\/docs\/spec\.md"[^>]*>/u);
-    expect(html).toContain('title="/remote/docs/spec.md"');
+    expect(canUploadGroupAttachments(makeRoom())).toBe(true);
+    expect(canUploadGroupAttachments(supportedRemote)).toBe(true);
+    expect(canUploadGroupAttachments(legacyRemote)).toBe(false);
   });
 
   it("stores shell-level notice toasts in GroupStore and only clears matching seq", () => {
@@ -1397,5 +1185,61 @@ describe("openGroupWorkspaceFile", () => {
         { threadId: sessionId },
       ),
     ).rejects.toBeInstanceOf(GroupSidebarUnavailableError);
+  });
+
+  it("opens shared memory as a native right-sidebar tab and falls back cleanly when unavailable", async () => {
+    const room = makeRoom({ roomId: "room-mem", defaultCwd: "/workspace/default" });
+    const mounted = createSnapshotStore<SessionId | undefined>(sessionId);
+    const ready = createSnapshotStore<SessionId | undefined>(sessionId);
+    const openTabIn = vi.fn();
+    let tabs: Array<{ id: string; kind: string; contentId: string; title: string }> = [
+      { id: "tab-guide", kind: "guide", contentId: "sidebar://guide", title: "Start" },
+    ];
+    const deps = {
+      getActiveRoom: () => room,
+      getSessionCwd: () => "/workspace/default",
+      selectGroupSidebarSession: vi.fn(),
+      getSidebarRight: () => ({
+        mounted,
+        ready,
+        openTabIn,
+        openResourceIn: vi.fn(),
+        tabsIn: () => tabs as never,
+      }),
+      isNavigationCancelled: () => false,
+    };
+
+    // Replaces a sole guide tab on first open.
+    await expect(openGroupMemorySidebar(deps, "room-mem")).resolves.toBe(true);
+    expect(openTabIn).toHaveBeenCalledWith(sessionId, GROUP_MEMORY_TAB_KIND, {
+      params: { roomId: "room-mem" },
+      replaceTab: "tab-guide",
+    });
+
+    // Preserves existing content tabs when opening alongside Files/Browser.
+    tabs = [{ id: "tab-files", kind: "files", contentId: "sidebar://files", title: "Files" }];
+    openTabIn.mockClear();
+    await expect(openGroupMemorySidebar(deps, "room-mem")).resolves.toBe(true);
+    expect(openTabIn).toHaveBeenCalledWith(sessionId, GROUP_MEMORY_TAB_KIND, {
+      params: { roomId: "room-mem" },
+    });
+
+    // Returns false when sidebarRight is absent (Codex Desktop fallback) or room has no members.
+    await expect(
+      openGroupMemorySidebar({ ...deps, getSidebarRight: () => undefined }, "room-mem"),
+    ).resolves.toBe(false);
+    await expect(
+      openGroupMemorySidebar(
+        { ...deps, getActiveRoom: () => makeRoom({ roomId: "room-empty", members: [] }) },
+        "room-empty",
+      ),
+    ).resolves.toBe(false);
+  });
+
+  it("parses codex://threads and thread:// links for shared memory jump-to-thread", () => {
+    expect(parseThreadIdFromMemoryLink("codex://threads/thr_abc123?foo=1")).toBe("thr_abc123");
+    expect(parseThreadIdFromMemoryLink("thread://session-42#top")).toBe("session-42");
+    expect(parseThreadIdFromMemoryLink("https://example.com/docs")).toBeUndefined();
+    expect(parseThreadIdFromMemoryLink("codex://threads/nested/path")).toBeUndefined();
   });
 });

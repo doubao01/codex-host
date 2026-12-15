@@ -13,6 +13,22 @@ import {
 const isRecord = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+export function canInheritOfficialForkModel(
+  params: JsonObject,
+): params is JsonObject & { threadId: string } {
+  return (
+    typeof params.threadId === "string" &&
+    params.path == null &&
+    params.history == null &&
+    params.model == null &&
+    params.modelProvider == null &&
+    (params.config == null ||
+      (isRecord(params.config) &&
+        params.config.model == null &&
+        params.config.model_provider == null))
+  );
+}
+
 export function nativeCollaborationMode(settings: JsonObject): "plan" | "default" | undefined {
   const mode = isRecord(settings.collaborationMode) ? settings.collaborationMode.mode : undefined;
   return mode === "plan" || mode === "default" ? mode : undefined;
@@ -28,13 +44,19 @@ export function nativeCollaborationSettingsMatch(requested: JsonObject, applied:
     isRecord(actual.settings) &&
     actual.mode === expected.mode &&
     actual.settings.model === expected.settings.model &&
-    (actual.settings.reasoning_effort ?? null) === (expected.settings.reasoning_effort ?? null)
+    (Object.hasOwn(expected.settings, "reasoning_effort")
+      ? (actual.settings.reasoning_effort ?? null) === (expected.settings.reasoning_effort ?? null)
+      : true)
   );
 }
 
 export function nativeThreadConfiguration(settings: JsonObject) {
   const permissionModeId = nativePermissionModeId(settings);
-  const effort = settings.effort ?? settings.reasoningEffort;
+  const collaborationEffort =
+    isRecord(settings.collaborationMode) && isRecord(settings.collaborationMode.settings)
+      ? settings.collaborationMode.settings.reasoning_effort
+      : undefined;
+  const effort = settings.effort ?? settings.reasoningEffort ?? collaborationEffort;
   return harnessConfigurationStateSchema.parse({
     ...(typeof settings.model === "string"
       ? {

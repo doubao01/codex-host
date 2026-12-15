@@ -12,7 +12,14 @@ import type {
   OfficialAppServerConnection,
   OfficialAppServerExit,
 } from "../official-app-server-connection.js";
+import { hasCompletedOfficialTurn } from "../official-thread-read.js";
+import {
+  OfficialStartupError,
+  officialStartupReason,
+  type StartupReason,
+} from "../official-process-lifecycle.js";
 import { CodexRuntime, type CodexRuntimeOutput } from "./codex-runtime.js";
+import { canInheritOfficialForkModel } from "./native-thread-controls.js";
 import { OfficialAdmissionError, type OfficialWorkGate } from "./official-work-gate.js";
 
 /** Created synchronously so a failed start never hides an owned, possibly live process. */
@@ -28,7 +35,9 @@ export interface OwnedOfficialBackend {
 export interface OfficialClientSession {
   configure(params: JsonObject): void;
   initialize(params: JsonObject): Promise<JsonObject>;
+  hasProtocolInitialization(): boolean;
   request(method: string, params: JsonObject, beforeSend?: () => void): Promise<JsonObject>;
+  unsubscribeIdleThread(threadId: string): Promise<JsonObject>;
   knowsThread(threadId: string): boolean;
   send(value: JsonObject): Promise<void>;
   close(): void;
@@ -42,7 +51,7 @@ interface Pending {
   method: string;
   params: JsonObject;
   turnStart?: PendingTurnStart;
-  snapshotStartOrdinal?: number;
+  snapshotOrdinal?: number;
   finish(): void;
 }
 interface Client {
@@ -57,8 +66,12 @@ interface Client {
   initializationResult?: JsonObject;
   pending: Map<string, Pending>;
   pendingTurnStarts: Set<PendingTurnStart>;
-  serverRequests: Map<string, string | number>;
+  serverRequests: Map<string, { nativeId: string | number; threadId: string | undefined }>;
   threads: Map<string, { params: JsonObject; generation: number; restoring?: Promise<void> }>;
+}
+interface PendingRoleStore {
+  getPendingRoleInstructions(threadId: string): string | undefined;
+  removePendingRoleInstructions(threadId: string): Promise<void>;
 }
 export interface OfficialRuntimeOwnerOptions {
   createBackend(): OwnedOfficialBackend;
@@ -98,13 +111,16 @@ export class OfficialRuntimeOwner {
   readonly #factory: () => OwnedOfficialBackend;
   readonly #diagnosticOutput: Writable;
   readonly #clients = new Set<Client>();
+  readonly #roleStores = new Set<PendingRoleStore>();
   readonly #turnCompletedListeners = new Set<(threadId: string, turn: JsonObject) => void>();
+  readonly #clientRequestSentListeners = new Set<(method: string, params: JsonObject) => void>();
   /** Observed active official Turns per Thread, keyed by Turn ID -> live observer clients. */
   readonly #activeTurns = new Map<string, Map<string | null, Set<Client>>>();
   readonly #executionHosts = new WeakMap<Set<Client>, string>();
   /** Bounded set of recently completed `threadId\0turnId` pairs to reject late starts/responses. */
   readonly #completedTurns = new Set<string>();
-  /** Per-Thread monotonic ordinal incremented whenever a Turn start is observed. */
+  /** Per-Thread ordinal of the latest observed Turn start, from the shared event sequence. A
+   * snapshot sent after it may clear the Thread's Turns; one sent before it may not. */
   readonly #threadStartOrdinal = new Map<string, number>();
   #nextEventOrdinal = 0;
   readonly #threadModelSettings = new Map<string, JsonObject & { model: string }>();
@@ -114,6 +130,7 @@ export class OfficialRuntimeOwner {
   #phase: "stopped" | "starting" | "running" | "stopping" | "unavailable" = "stopped";
   #starting: Promise<void> | undefined;
   #stopping: Promise<void> | undefined;
+  #lastStartupFailureReason: StartupReason | undefined;
 
   constructor(input: OfficialRuntimeOwnerOptions) {
     this.#factory = input.createBackend;
@@ -124,9 +141,34 @@ export class OfficialRuntimeOwner {
     return this.#generation;
   }
 
+  // Remote Control connections share one backing store. Detach only the registering client.
+  registerPendingRoleStore(store: PendingRoleStore): () => void {
+    this.#roleStores.add(store);
+    return () => this.#roleStores.delete(store);
+  }
+
+  get #roleStore(): PendingRoleStore | undefined {
+    return this.#roleStores.values().next().value;
+  }
+
+  async #discardPendingRole(threadId: string): Promise<void> {
+    try {
+      await this.#roleStore?.removePendingRoleInstructions(threadId);
+    } catch {
+      this.#diagnosticOutput.write(
+        "codexhost: could not remove pending native Role instructions\n",
+      );
+    }
+  }
+
   onTurnCompleted(listener: (threadId: string, turn: JsonObject) => void): () => void {
     this.#turnCompletedListeners.add(listener);
     return () => this.#turnCompletedListeners.delete(listener);
+  }
+
+  onClientRequestSent(listener: (method: string, params: JsonObject) => void): () => void {
+    this.#clientRequestSentListeners.add(listener);
+    return () => this.#clientRequestSentListeners.delete(listener);
   }
 
   hasPendingTurnStart(threadId: string): boolean {
@@ -145,6 +187,13 @@ export class OfficialRuntimeOwner {
 
   hasActiveTurn(threadId: string): boolean {
     return this.#activeTurns.has(threadId);
+  }
+
+  hasPendingServerRequest(threadId: string): boolean {
+    for (const client of this.#clients)
+      for (const request of client.serverRequests.values())
+        if (request.threadId === threadId) return true;
+    return false;
   }
 
   hasLiveActiveTurn(threadId: string): boolean {
@@ -202,9 +251,13 @@ export class OfficialRuntimeOwner {
     let backend: OwnedOfficialBackend;
     try {
       backend = this.#factory();
-    } catch {
+    } catch (error) {
       this.#phase = "stopped";
-      return Promise.reject(new OfficialAdmissionError("unavailable"));
+      const reason = officialStartupReason(error);
+      this.#logStartupFailure(reason);
+      return Promise.reject(
+        new OfficialAdmissionError("unavailable", new OfficialStartupError(reason)),
+      );
     }
     this.#backend = backend;
     const generation = ++this.#generation;
@@ -240,9 +293,15 @@ export class OfficialRuntimeOwner {
           throw new OfficialAdmissionError("unavailable");
         this.#phase = "running";
         this.#hasStartedSuccessfully = true;
+        this.#lastStartupFailureReason = undefined;
       } catch (error) {
         this.#unavailable();
-        throw new OfficialAdmissionError("unavailable", error);
+        const reason = officialStartupReason(error);
+        this.#logStartupFailure(reason);
+        throw new OfficialAdmissionError(
+          "unavailable",
+          error instanceof OfficialStartupError ? error : new OfficialStartupError(reason),
+        );
       }
     })();
     this.#starting = starting;
@@ -341,8 +400,11 @@ export class OfficialRuntimeOwner {
     return {
       configure: (params) => this.#configure(client, params),
       initialize: (params) => this.#initialize(client, params),
+      hasProtocolInitialization: () => client.initialization !== undefined,
       request: (method, params, beforeSend) =>
         this.#request(client, method, structuredClone(params), beforeSend),
+      unsubscribeIdleThread: (threadId) =>
+        this.#request(client, "thread/unsubscribe", { threadId }, undefined, true),
       knowsThread: (threadId) => client.threads.has(threadId),
       send: (value) => this.#send(client, structuredClone(value)),
       close: () => {
@@ -387,7 +449,7 @@ export class OfficialRuntimeOwner {
     const pending = (async () => {
       const runtime = await this.#connection(client);
       const response = await runtime.request("initialize", client.initialization ?? params);
-      if (response.error) throw new Error("Official client initialization failed");
+      if (response.error) throw new OfficialStartupError("protocol initialization failed");
       await runtime.send({ method: "initialized" });
       if (client.runtime !== runtime || runtime.generation !== this.#generation)
         throw new OfficialAdmissionError("unavailable");
@@ -454,6 +516,7 @@ export class OfficialRuntimeOwner {
     method: string,
     params: JsonObject,
     beforeSend?: () => void,
+    waitForReply = false,
   ): Promise<JsonObject> {
     this.#checkMethod(method);
     const finish = this.gate.admit();
@@ -464,16 +527,11 @@ export class OfficialRuntimeOwner {
     let response: JsonObject | undefined;
     try {
       const runtime = await this.#connection(client);
-      await this.#restoreBeforeRequest(client, runtime, method, params);
-      const forwarded = this.#forwardParams(method, params);
-      const snapshotStartOrdinal =
-        (method === "thread/read" || method === "thread/resume") &&
-        typeof params.threadId === "string"
-          ? (this.#threadStartOrdinal.get(params.threadId) ?? 0)
-          : undefined;
+      const forwarded = await this.#prepareParams(client, runtime, method, params);
+      const snapshotOrdinal = this.#snapshotOrdinal(method, params);
       beforeSend?.();
       if (turnStart) client.pendingTurnStarts.add(turnStart);
-      response = await runtime.request(method, forwarded);
+      response = await runtime.request(method, forwarded, waitForReply);
       if (
         !this.#clients.has(client) ||
         client.runtime !== runtime ||
@@ -481,7 +539,8 @@ export class OfficialRuntimeOwner {
         this.#phase !== "running"
       )
         throw new OfficialAdmissionError("unavailable");
-      this.#remember(client, method, params, response, turnStart, snapshotStartOrdinal);
+      const cleanup = this.#remember(client, method, params, response, turnStart, snapshotOrdinal);
+      if (cleanup) await cleanup;
       return response;
     } finally {
       if (turnStart) client.pendingTurnStarts.delete(turnStart);
@@ -491,15 +550,15 @@ export class OfficialRuntimeOwner {
 
   async #send(client: Client, value: JsonObject): Promise<void> {
     if (typeof value.method !== "string") {
-      const original =
+      const request =
         typeof value.id === "string" ? client.serverRequests.get(value.id) : undefined;
       if (
-        original === undefined ||
+        request === undefined ||
         !client.runtime ||
         client.runtime.generation !== this.#generation
       )
         throw new RetiredOfficialServerRequestError();
-      await client.runtime.send({ ...value, id: original });
+      await client.runtime.send({ ...value, id: request.nativeId });
       client.serverRequests.delete(String(value.id));
       return;
     }
@@ -517,13 +576,9 @@ export class OfficialRuntimeOwner {
     let pendingKey: string | undefined;
     try {
       const runtime = await this.#connection(client);
-      await this.#restoreBeforeRequest(client, runtime, method, params);
-      if (object(value.params)) value = { ...value, params: this.#forwardParams(method, params) };
-      const snapshotStartOrdinal =
-        (method === "thread/read" || method === "thread/resume") &&
-        typeof params.threadId === "string"
-          ? (this.#threadStartOrdinal.get(params.threadId) ?? 0)
-          : undefined;
+      const forwarded = await this.#prepareParams(client, runtime, method, params);
+      if (object(value.params)) value = { ...value, params: forwarded };
+      const snapshotOrdinal = this.#snapshotOrdinal(method, params);
       if (typeof value.id === "string" || typeof value.id === "number") {
         const key = requestKey(value.id);
         if (client.pending.has(key)) throw new Error("Duplicate official request ID");
@@ -534,10 +589,11 @@ export class OfficialRuntimeOwner {
           method,
           params,
           ...(turnStart ? { turnStart } : {}),
-          ...(snapshotStartOrdinal !== undefined ? { snapshotStartOrdinal } : {}),
+          ...(snapshotOrdinal !== undefined ? { snapshotOrdinal } : {}),
           finish,
         });
       }
+      for (const listener of this.#clientRequestSentListeners) listener(method, params);
       await runtime.send(value);
       if (!pendingKey) finish();
     } catch (error) {
@@ -548,10 +604,48 @@ export class OfficialRuntimeOwner {
     }
   }
 
+  #logStartupFailure(reason: StartupReason): void {
+    if (this.#lastStartupFailureReason === reason) return;
+    this.#lastStartupFailureReason = reason;
+    this.#diagnosticOutput.write(`codexhost: official Codex failed to start (${reason})\n`);
+  }
+
   #checkMethod(method: string): void {
     if (method === "initialize") {
       throw new Error("Initialization cannot use the ordinary request path");
     }
+  }
+
+  // All native connections (including Desktop and relay clients) can be first to reload a Thread.
+  async #resumeParams(
+    client: Client,
+    runtime: CodexRuntime,
+    params: JsonObject,
+  ): Promise<JsonObject> {
+    const { threadId } = params;
+    if (
+      typeof threadId !== "string" ||
+      client.threads.get(threadId)?.generation === runtime.generation
+    )
+      return params;
+    const instructions = this.#roleStore?.getPendingRoleInstructions(threadId);
+    if (instructions === undefined) return params;
+    if (params.path != null || params.history != null)
+      throw new OfficialThreadRestorationError("Pending Role requires resume by Thread ID");
+    // A crash may leave pending text on disk even after native completion.
+    if (
+      await hasCompletedOfficialTurn((method, params) => runtime.request(method, params), threadId)
+    ) {
+      await this.#discardPendingRole(threadId);
+      return params;
+    }
+    if (
+      !instructions.startsWith("<codexhost_role ") ||
+      !instructions.endsWith("</codexhost_role>") ||
+      (params.developerInstructions != null && params.developerInstructions !== instructions)
+    )
+      throw new OfficialThreadRestorationError("Could not restore native Role instructions");
+    return { ...params, developerInstructions: instructions };
   }
 
   #forwardParams(method: string, params: JsonObject): JsonObject {
@@ -611,6 +705,11 @@ export class OfficialRuntimeOwner {
           }
           for (const listener of this.#turnCompletedListeners)
             listener(value.params.threadId, turn);
+          if (
+            turn.status === "completed" &&
+            this.#roleStore?.getPendingRoleInstructions(value.params.threadId) !== undefined
+          )
+            await this.#discardPendingRole(value.params.threadId);
         } else {
           this.#activeTurns.delete(value.params.threadId);
         }
@@ -621,12 +720,14 @@ export class OfficialRuntimeOwner {
         client.threads.delete(value.params.threadId);
         this.#threadModelSettings.delete(value.params.threadId);
       }
-      if (value.method === "thread/settings/updated" && object(value.params.threadSettings))
+      if (value.method === "thread/settings/updated" && object(value.params.threadSettings)) {
         this.#rememberModelSettings(value.params.threadId, value.params.threadSettings);
+        this.#clearStaleResumeReasoningEffort(value.params.threadId);
+      }
     }
     if (value.method === "serverRequest/resolved" && object(value.params)) {
       const nativeId = value.params.requestId;
-      const match = [...client.serverRequests].find(([, original]) => original === nativeId);
+      const match = [...client.serverRequests].find(([, request]) => request.nativeId === nativeId);
       if (match) {
         client.serverRequests.delete(match[0]);
         const projected = { ...value, params: { ...value.params, requestId: match[0] } };
@@ -642,7 +743,13 @@ export class OfficialRuntimeOwner {
     if (typeof value.id === "string" || typeof value.id === "number") {
       if (typeof value.method === "string") {
         const id = `codexhost:server:${client.id}:${event.generation}:${randomUUID()}`;
-        client.serverRequests.set(id, value.id);
+        client.serverRequests.set(id, {
+          nativeId: value.id,
+          threadId:
+            object(value.params) && typeof value.params.threadId === "string"
+              ? value.params.threadId
+              : undefined,
+        });
         const projected = { ...value, id };
         return client.output({
           ...event,
@@ -653,15 +760,16 @@ export class OfficialRuntimeOwner {
       const pending = client.pending.get(requestKey(value.id));
       if (pending) {
         if (pending.turnStart) client.pendingTurnStarts.delete(pending.turnStart);
-        this.#remember(
+        const cleanup = this.#remember(
           client,
           pending.method,
           pending.params,
           value,
           pending.turnStart,
-          pending.snapshotStartOrdinal,
+          pending.snapshotOrdinal,
         );
         client.pending.delete(requestKey(value.id));
+        if (cleanup) await cleanup;
         pending.finish();
       }
     }
@@ -712,12 +820,24 @@ export class OfficialRuntimeOwner {
     this.#threadStartOrdinal.set(threadId, ++this.#nextEventOrdinal);
   }
 
+  #snapshotOrdinal(method: string, params: JsonObject): number | undefined {
+    if (
+      typeof params.threadId === "string" &&
+      (method === "thread/read" ||
+        method === "thread/resume" ||
+        (method === "thread/turns/list" &&
+          params.sortDirection === "desc" &&
+          params.cursor == null))
+    )
+      return ++this.#nextEventOrdinal;
+  }
+
   #reconcileThreadSnapshot(
     client: Client,
-    method: "thread/read" | "thread/resume",
+    method: "thread/read" | "thread/resume" | "thread/turns/list",
     threadId: string,
     thread: JsonObject,
-    snapshotStartOrdinal: number,
+    snapshotOrdinal: number,
   ): void {
     const snapshotActiveIds = new Set<string>();
     const snapshotCompletedIds = new Set<string>();
@@ -752,13 +872,13 @@ export class OfficialRuntimeOwner {
     for (const recentId of [...snapshotCompletedIds].slice(-MAX_SNAPSHOT_COMPLETED_TO_REMEMBER)) {
       this.#rememberCompletedTurn(threadId, recentId);
     }
-    if ((this.#threadStartOrdinal.get(threadId) ?? 0) !== snapshotStartOrdinal) return;
+    if ((this.#threadStartOrdinal.get(threadId) ?? 0) > snapshotOrdinal) return;
     const statusType = object(thread.status) ? thread.status.type : undefined;
     if (
       (statusType === "idle" || statusType === "notLoaded" || statusType === "systemError") &&
       snapshotActiveIds.size === 0
     ) {
-      // Snapshot start ordinal matches the latest start, so every tracked Turn has ended.
+      // No Turn start was observed after this snapshot was sent, so every tracked Turn has ended.
       // Remember them so an older out-of-order active snapshot cannot resurrect them.
       this.#clearThreadActiveTurns(threadId);
       return;
@@ -774,6 +894,7 @@ export class OfficialRuntimeOwner {
           }
         }
       }
+      let discovered = false;
       for (const activeId of snapshotActiveIds) {
         if (snapshotCompletedIds.has(activeId) || this.isTurnCompleted(threadId, activeId))
           continue;
@@ -785,12 +906,20 @@ export class OfficialRuntimeOwner {
         if (!observers) {
           observers = new Set();
           current.set(activeId, observers);
+          discovered = true;
         }
         if (subscribed) observers.add(client);
       }
       if (current && current.size === 0) {
         this.#activeTurns.delete(threadId);
       }
+      // A Turn learned from this snapshot counts as started when the snapshot was sent:
+      // an idle snapshot sent earlier must not clear it, while a later one still may.
+      if (discovered)
+        this.#threadStartOrdinal.set(
+          threadId,
+          Math.max(this.#threadStartOrdinal.get(threadId) ?? 0, snapshotOrdinal),
+        );
     }
   }
 
@@ -820,8 +949,8 @@ export class OfficialRuntimeOwner {
     params: JsonObject,
     response: JsonObject,
     turnStart?: PendingTurnStart,
-    snapshotStartOrdinal?: number,
-  ): void {
+    snapshotOrdinal?: number,
+  ): void | Promise<void> {
     if (response.error) return;
     if (object(response.result)) {
       const turn = object(response.result.turn) ? response.result.turn : null;
@@ -854,14 +983,29 @@ export class OfficialRuntimeOwner {
         typeof params.threadId === "string" &&
         object(response.result.thread) &&
         response.result.thread.id === params.threadId &&
-        snapshotStartOrdinal !== undefined
+        snapshotOrdinal !== undefined
       ) {
         this.#reconcileThreadSnapshot(
           client,
           method,
           params.threadId,
           response.result.thread,
-          snapshotStartOrdinal,
+          snapshotOrdinal,
+        );
+      }
+      if (
+        method === "thread/turns/list" &&
+        typeof params.threadId === "string" &&
+        client.threads.get(params.threadId)?.generation === this.#generation &&
+        snapshotOrdinal !== undefined &&
+        Array.isArray(response.result.data)
+      ) {
+        this.#reconcileThreadSnapshot(
+          client,
+          method,
+          params.threadId,
+          { status: { type: "active" }, turns: response.result.data },
+          snapshotOrdinal,
         );
       }
     }
@@ -869,14 +1013,20 @@ export class OfficialRuntimeOwner {
       ["thread/archive", "thread/unsubscribe", "thread/delete"].includes(method) &&
       typeof params.threadId === "string"
     ) {
+      const threadId = params.threadId;
       if (method === "thread/unsubscribe") {
-        this.#removeObserver(client, params.threadId);
+        this.#removeObserver(client, threadId);
       } else {
-        this.#clearThreadActiveTurns(params.threadId);
-        this.#threadStartOrdinal.delete(params.threadId);
+        this.#clearThreadActiveTurns(threadId);
+        this.#threadStartOrdinal.delete(threadId);
       }
-      client.threads.delete(params.threadId);
-      this.#threadModelSettings.delete(params.threadId);
+      client.threads.delete(threadId);
+      const stillSubscribedByPeer =
+        method === "thread/unsubscribe" &&
+        [...this.#clients].some((other) => other.threads.has(threadId));
+      if (!stillSubscribedByPeer) this.#threadModelSettings.delete(threadId);
+      if (method === "thread/delete" && object(response.result))
+        return this.#discardPendingRole(threadId);
     }
     if (
       !["thread/start", "thread/resume", "thread/fork"].includes(method) ||
@@ -888,9 +1038,14 @@ export class OfficialRuntimeOwner {
     if (typeof id !== "string" || (method === "thread/fork" && id === params.threadId)) return;
     this.#rememberModelSettings(id, response.result);
     // Do not retain history/path: native resume can ignore threadId when those are supplied.
-    const resume = Object.fromEntries(
-      Object.entries(params).filter(([key]) => RESUME_FIELDS.has(key)),
-    ) as JsonObject;
+    // A pending Role has native persisted settings. Replaying old overrides on a backend
+    // restart could undo a later permission change.
+    const resume =
+      this.#roleStore?.getPendingRoleInstructions(id) !== undefined
+        ? {}
+        : (Object.fromEntries(
+            Object.entries(params).filter(([key]) => RESUME_FIELDS.has(key)),
+          ) as JsonObject);
     client.threads.set(id, {
       params: { ...structuredClone(resume), threadId: id, excludeTurns: true },
       generation: this.#generation,
@@ -916,25 +1071,26 @@ export class OfficialRuntimeOwner {
     this.#threadModelSettings.set(threadId, confirmed);
   }
 
-  #canInheritForkModel(params: JsonObject): boolean {
-    return (
-      typeof params.threadId === "string" &&
-      params.path == null &&
-      params.history == null &&
-      params.model == null &&
-      params.modelProvider == null &&
-      (params.config == null ||
-        (object(params.config) &&
-          params.config.model == null &&
-          params.config.model_provider == null))
-    );
+  #clearStaleResumeReasoningEffort(threadId: string): void {
+    for (const attached of this.#clients) {
+      const subscription = attached.threads.get(threadId);
+      if (!subscription || !object(subscription.params.config)) continue;
+      if (!Object.hasOwn(subscription.params.config, "model_reasoning_effort")) continue;
+      const nextConfig: JsonObject = { ...subscription.params.config };
+      delete nextConfig.model_reasoning_effort;
+      if (Object.keys(nextConfig).length > 0) {
+        subscription.params.config = nextConfig;
+      } else {
+        delete subscription.params.config;
+      }
+    }
   }
 
   #forkParams(params: JsonObject): JsonObject {
     // Desktop can omit its source Model from Fork, making native Codex use the
     // global default. Only fill omitted settings from this generation's native
     // confirmations; explicit selections and path/history forks remain native.
-    if (!this.#canInheritForkModel(params) || typeof params.threadId !== "string") return params;
+    if (!canInheritOfficialForkModel(params)) return params;
     const config = object(params.config) ? params.config : {};
     const source = this.#threadModelSettings.get(params.threadId);
     if (!source) return params;
@@ -951,22 +1107,24 @@ export class OfficialRuntimeOwner {
     return inherited;
   }
 
-  async #restoreBeforeRequest(
+  async #prepareParams(
     client: Client,
     runtime: CodexRuntime,
     method: string,
     params: JsonObject,
-  ): Promise<void> {
+  ): Promise<JsonObject> {
+    if (method === "thread/resume") return this.#resumeParams(client, runtime, params);
     try {
       await this.#restore(client, runtime, method, params);
     } catch (error) {
       if (
         method !== "thread/fork" ||
-        !this.#canInheritForkModel(params) ||
+        !canInheritOfficialForkModel(params) ||
         !(error instanceof OfficialThreadRestorationError)
       )
         throw error;
     }
+    return this.#forwardParams(method, params);
   }
 
   async #restore(
@@ -984,7 +1142,7 @@ export class OfficialRuntimeOwner {
         method === "thread/queue/start" ||
         method === "thread/shellCommand" ||
         method === "thread/settings/update" ||
-        (method === "thread/fork" && this.#canInheritForkModel(params)) ||
+        (method === "thread/fork" && canInheritOfficialForkModel(params)) ||
         method === "thread/rollback" ||
         method === "thread/revert" ||
         method.startsWith("thread/backgroundTerminals/")
@@ -996,7 +1154,7 @@ export class OfficialRuntimeOwner {
     if (!subscription || subscription.generation === runtime.generation) return;
     if (subscription.restoring) return subscription.restoring;
     const restoring = (async () => {
-      const resume = subscription.params;
+      const resume = await this.#resumeParams(client, runtime, subscription.params);
       const response = await runtime.request("thread/resume", resume);
       if (
         response.error ||

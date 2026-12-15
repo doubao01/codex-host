@@ -8,9 +8,12 @@ import {
   $getRoot,
   $getSelection,
   $isRangeSelection,
+  $isRootNode,
+  BEFORE_INPUT_COMMAND,
   BLUR_COMMAND,
   CLEAR_HISTORY_COMMAND,
   COMMAND_PRIORITY_CRITICAL,
+  COMMAND_PRIORITY_LOW,
   DRAGOVER_COMMAND,
   DROP_COMMAND,
   createEditor,
@@ -31,6 +34,7 @@ import {
   threadReferenceInsert,
 } from "../../thread-reference.ts";
 import { registerReferenceActivation } from "./reference-activation.ts";
+import { registerMultilineComposition } from "./ime-multiline.ts";
 import { ReferenceChipNode, $createReferenceChipNode } from "./chip-node.tsx";
 import { registerSkillReferences } from "./skill-reference.ts";
 import { refreshClaimDecoration, registerClaimDecoration } from "./claim-decor.ts";
@@ -128,6 +132,41 @@ export class DraftEditorRuntime {
     };
     const unregister = mergeRegister(
       registerPlainText(this.editor),
+      registerMultilineComposition(this.editor),
+      // Lexical only applies `event.getTargetRanges()` when its selection is collapsed, so an
+      // IME/autocorrect `insertReplacementText` arriving while selection is non-collapsed would
+      // replace the entire selection instead of the reported target range. Align the selection
+      // with the first in-root target range before Lexical's EDITOR-priority handler runs.
+      this.editor.registerCommand(
+        BEFORE_INPUT_COMMAND,
+        (event) => {
+          if (event.inputType !== "insertReplacementText") return false;
+          const targetRange =
+            typeof event.getTargetRanges === "function"
+              ? (event.getTargetRanges()[0] ?? null)
+              : null;
+          if (targetRange === null) return false;
+          const root = this.editor.getRootElement();
+          if (
+            root === null ||
+            !root.contains(targetRange.startContainer) ||
+            !root.contains(targetRange.endContainer)
+          ) {
+            return false;
+          }
+          const selection = $getSelection();
+          if (
+            !$isRangeSelection(selection) ||
+            selection.isCollapsed() ||
+            $isRootNode(selection.anchor.getNode())
+          ) {
+            return false;
+          }
+          selection.applyDOMRange(targetRange);
+          return false;
+        },
+        COMMAND_PRIORITY_LOW,
+      ),
       this.editor.registerRootListener((root, prevRoot) => {
         prevRoot?.removeEventListener("compositionstart", onCompositionStart);
         prevRoot?.removeEventListener("compositionend", onCompositionEnd);

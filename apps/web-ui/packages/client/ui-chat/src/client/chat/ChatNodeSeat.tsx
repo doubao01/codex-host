@@ -16,7 +16,6 @@ import type { ChatNodeStore } from "../contract/snapshot.ts";
 import {
   TURN_PROCESS_INDEPENDENT_KINDS,
   isIndependentProcessTool,
-  turnProcessAlwaysOpen,
 } from "../contract/turn-process.ts";
 import { storedTurnProcessEntry } from "../stores.ts";
 import { useNearViewport } from "./near-viewport.ts";
@@ -32,7 +31,9 @@ interface ChatNodeSeatProps extends Omit<ChatNodeOwnerProps, "responseAnnotation
   readonly nodeKey: string;
   /** Optional node key targeted by an active response-annotation jump so folded process seats auto-expand. */
   readonly revealNodeKey?: string | undefined;
-  /** True when an ancestor collapsed group already waited for deferred searchable hydration. */
+  /** True when an ancestor collapsed group currently hides this member from view. */
+  readonly hiddenByAncestor?: boolean | undefined;
+  /** True only for a single lead member piggybacking on a freshly idle-hydrated parent group. */
   readonly deferParentHydrated?: boolean | undefined;
   /** A replaced Builder must rebind keyed hooks even when references and keys survive. */
   readonly nodeStore: ChatNodeStore;
@@ -255,7 +256,9 @@ function seatEmptyCoordinatorFor(doc: Document): SeatEmptyCoordinator | null {
 export const ChatNodeSeat = memo(function ChatNodeSeat({
   nodeKey,
   revealNodeKey,
+  hiddenByAncestor,
   deferParentHydrated,
+  readOnly,
   groupPart,
   nodeStore,
   useChatNode,
@@ -290,8 +293,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       ? storedEntry
       : undefined;
   const liveProcess = processPresentation !== undefined && !processPresentation.turnClosed;
-  const interleavedInput = processPresentation?.hasInterleavedInput === true;
-  const alwaysOpen = liveProcess || interleavedInput || turnProcessAlwaysOpen(routedNode);
+  const alwaysOpen = processPresentation?.alwaysOpen === true;
   const processOpen = alwaysOpen || processEntry !== undefined;
   const setOpen = useCallback(
     (open: boolean) => {
@@ -309,39 +311,41 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
     foldCompleted &&
     processPresentation.turn === processSpec.turn &&
     (processPresentation.turnStarted || processPresentation.turnClosed);
-  const processAnswer =
+  const answerResponse =
     routedNode !== undefined &&
     processWindowReady &&
     !liveProcess &&
     groupPart !== "reasoning" &&
     routedNode.kind === "assistant-step" &&
-    routedNode.data.step === processSpec.answerStep;
+    processSpec.answerSteps.includes(routedNode.data.step);
+  const lastAnswerResponse =
+    answerResponse && routedNode !== undefined && routedNode.data.step === processSpec.answerStep;
   // Live rows retain their first-token anchor, not their later settlement seq.
   const processMember =
     routedNode !== undefined &&
     processWindowReady &&
-    !processAnswer &&
+    !answerResponse &&
     !TURN_PROCESS_INDEPENDENT_KINDS.has(routedNode.kind) &&
     !isIndependentProcessToolNode(routedNode) &&
     routedNode.anchorSeq >= processSpec.processStartSeq;
-  const ownsDisclosure = routedNode?.kind === "turn-process" || processAnswer;
-  const foldable = processWindowReady && (liveProcess || processMember || ownsDisclosure);
+  const ownsDisclosure = routedNode?.kind === "turn-process" || lastAnswerResponse;
+  const foldable =
+    processWindowReady && (liveProcess || processMember || answerResponse || ownsDisclosure);
   const turnProcess = useMemo(
     () =>
       processSpec === undefined
         ? undefined
         : {
             spec: processSpec,
-            foldable,
+            foldable: foldable && !alwaysOpen,
             hasContent:
-              !interleavedInput &&
-              (processPresentation?.hasExternalProcess === true || processSpec.inlineReasoning),
+              processPresentation?.hasExternalProcess === true || processSpec.inlineReasoning,
             open: processOpen,
             setOpen,
           },
     [
       foldable,
-      interleavedInput,
+      alwaysOpen,
       processOpen,
       processSpec,
       processPresentation?.hasExternalProcess,
@@ -350,23 +354,24 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   );
   const controllerInactive = routedNode?.kind === "turn-process" && foldCompleted && !foldable;
   const compactAnswer =
-    processAnswer && foldable && processPresentation.compactAnswer && !processOpen;
+    lastAnswerResponse && foldable && processPresentation.compactAnswer && !processOpen;
   const processHidden = controllerInactive || (foldable && processMember && !processOpen);
   const searchableHidden = isSearchableHiddenSupported();
   const revealProcess = useCallback(() => {
     if (processMember) setOpen(true);
   }, [processMember, setOpen]);
   const wrapperRef = useSearchableHidden(processHidden, revealProcess);
+  const deferredHidden = processHidden || (searchableHidden && hiddenByAncestor === true);
   const searchableReady = useDeferredSearchableMount(
-    processHidden,
+    deferredHidden,
     wrapperRef,
     deferParentHydrated === true,
   );
-  const [mountedWhileVisible, setMountedWhileVisible] = useState(!processHidden);
-  if (!processHidden && !mountedWhileVisible) {
+  const [mountedWhileVisible, setMountedWhileVisible] = useState(!deferredHidden);
+  if (!deferredHidden && !mountedWhileVisible) {
     setMountedWhileVisible(true);
   }
-  const shouldRenderSlot = !processHidden || searchableReady || mountedWhileVisible;
+  const shouldRenderSlot = !deferredHidden || searchableReady || mountedWhileVisible;
   useLayoutEffect(() => {
     if (revealNodeKey === nodeKey && foldable && !processOpen) {
       setOpen(true);
@@ -437,6 +442,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       node === undefined
         ? null
         : {
+            ...(readOnly === undefined ? {} : { readOnly }),
             ...(groupPart === undefined ? {} : { groupPart }),
             cwd,
             openFile,
@@ -454,6 +460,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
           },
     [
       node,
+      readOnly,
       groupPart,
       cwd,
       openFile,
@@ -475,6 +482,12 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   // keyed-slot entry passed alongside that same Node. TypeScript does not
   // distribute an object containing a union into a union of objects itself.
   const routedOwner = { ...owner, node: routedNode } as RoutedChatNodeOwner;
+  const messageId =
+    routedNode.kind === "user" || routedNode.kind === "steering"
+      ? routedNode.id
+      : routedNode.kind === "assistant-step"
+        ? routedNode.data.finalNode?.messageId
+        : undefined;
   return (
     <div
       ref={wrapperRef}
@@ -483,6 +496,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       data-chat-flow-key={flowKey}
       data-chat-paging-anchor={routedNode.kind !== "turn-process" || undefined}
       data-chat-node-key={routedNode.key}
+      data-message-id={messageId || undefined}
       data-chat-group-part={groupPart}
       data-chat-flow-kind={routedNode.kind}
       data-chat-turn={turn}

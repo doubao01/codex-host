@@ -22,12 +22,13 @@ import {
   useEffect,
   useRef,
   useState,
+  type FocusEvent as ReactFocusEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import clsx from "clsx";
 import {
-  FishLogo,
   IconNewChatOutlineMedium,
   IconNewChatOutlineRegular,
   IconPanelLeftOutlineRegular,
@@ -43,7 +44,10 @@ import type {
   SidebarRootInjected,
   SidebarSectionOwnerProps,
 } from "./contract/slots.ts";
-import { NavigationVisibilityContextMenu } from "./NavigationVisibility.tsx";
+import {
+  NavigationVisibilityContextMenu,
+  SidebarPeekContextMenu,
+} from "./NavigationVisibility.tsx";
 import css from "./SidebarRoot.module.css";
 
 /** Wide-content unmount delay; matches the 150ms wide-content fade-out. */
@@ -142,14 +146,17 @@ function PanelRow({ id, label, wide, usePanelInfo, selectPanel, renderSlot }: Pa
  */
 export function SidebarRoot({
   collapsed,
+  peeking = false,
   width,
   startSession,
   toggleSidebar,
   selectPanel,
   toggleHiddenEntry,
+  toggleSidebarPeek,
   usePanels,
   usePrimaryActions,
   useHiddenEntries,
+  useSidebarPeekEnabled,
   useShortcuts,
   usePanelInfo,
   t,
@@ -158,31 +165,49 @@ export function SidebarRoot({
   const panels = usePanels((snapshot) => snapshot);
   const primaryActions = usePrimaryActions((snapshot) => snapshot);
   const hiddenEntries = useHiddenEntries((snapshot) => snapshot);
+  const sidebarPeekEnabled = useSidebarPeekEnabled((enabled) => enabled);
   const navigationEntries = [...panels, ...primaryActions];
   const visiblePanels = panels.filter(({ id }) => !hiddenEntries.has(id));
   const visiblePrimaryActions = primaryActions.filter(({ id }) => !hiddenEntries.has(id));
   const hasVisibleNavEntries = visiblePanels.length > 0 || visiblePrimaryActions.length > 0;
   const phoneSidebar = usePhoneSidebar();
   const [contextMenuPoint, setContextMenuPoint] = useState<DOMRect | null>(null);
+  const [toggleMenuPoint, setToggleMenuPoint] = useState<DOMRect | null>(null);
   const closeContextMenu = useCallback((): void => {
     setContextMenuPoint(null);
   }, []);
+  const closeToggleMenu = useCallback((): void => {
+    setToggleMenuPoint(null);
+  }, []);
   const handleNavContextMenu = (event: ReactMouseEvent<HTMLElement>): void => {
-    if (phoneSidebar !== null || navigationEntries.length === 0) return;
+    if (phoneSidebar !== null) return;
     event.preventDefault();
+    setToggleMenuPoint(null);
     setContextMenuPoint(new DOMRect(event.clientX, event.clientY, 0, 0));
   };
+  const handleToggleContextMenu = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    if (phoneSidebar !== null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setContextMenuPoint(null);
+    setToggleMenuPoint(new DOMRect(event.clientX, event.clientY, 0, 0));
+  };
   useEffect(() => {
-    if (phoneSidebar !== null && contextMenuPoint !== null) {
+    if (phoneSidebar !== null && (contextMenuPoint !== null || toggleMenuPoint !== null)) {
       setContextMenuPoint(null);
+      setToggleMenuPoint(null);
     }
-  }, [phoneSidebar, contextMenuPoint]);
+  }, [phoneSidebar, contextMenuPoint, toggleMenuPoint]);
   const shortcut = useShortcuts((rows) => rows.find((row) => row.id === "sidebar.left.toggle"));
   const newShortcut = useShortcuts((rows) => rows.find((row) => row.id === "session.new"));
   const toggleLabel = collapsed ? t("toggle.open") : t("toggle.collapse");
   // Wide content stays mounted while the collapse animates (fading via
   // .collapsed .wide), unmounts at settle, and remounts right away on expand.
-  const [settled, setSettled] = useState(collapsed);
+  // Hover Peek renders wide immediately while collapsed and returns straight to
+  // the settled rail when peek closes (skipping the regular collapse crossfade).
+  const effectiveCollapsed = collapsed && !peeking;
+  const wasPeeking = useRef(peeking);
+  const [settled, setSettled] = useState(effectiveCollapsed);
   const [panelsExpanded, setPanelsExpanded] = useState<boolean>(() => readPanelsExpanded());
   const togglePanelsExpanded = (): void => {
     setPanelsExpanded((prev) => {
@@ -196,8 +221,14 @@ export function SidebarRoot({
     });
   };
   useEffect(() => {
-    if (!collapsed) {
+    const exitingPeek = wasPeeking.current && !peeking && collapsed;
+    wasPeeking.current = peeking;
+    if (!effectiveCollapsed) {
       setSettled(false);
+      return;
+    }
+    if (exitingPeek) {
+      setSettled(true);
       return;
     }
     const timer = window.setTimeout(() => {
@@ -206,23 +237,28 @@ export function SidebarRoot({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [collapsed]);
+  }, [collapsed, effectiveCollapsed, peeking]);
   const windowsTitlebar = document.documentElement.hasAttribute("data-windows-titlebar");
-  const wide = windowsTitlebar ? !collapsed : !collapsed || !settled;
+  const wide = peeking
+    ? true
+    : windowsTitlebar
+      ? !effectiveCollapsed
+      : !effectiveCollapsed || !settled;
   // The Windows caption menus occupy the strip to the right of these controls
   // (that is what --dsh-windows-menu-start reserves), so a right-side bubble
   // lands under their text. Below the caption is the only clear side.
   const captionTooltipSide = windowsTitlebar ? "bottom" : "right";
-  // Freeze the content at its expanded width while it fades out (collapsed
+  // Freeze the content at its expanded width while it fades out (effectiveCollapsed
   // && wide): the sliding column then clips it instead of reflowing it. The
   // rail layout (.collapsed styles) only applies once the fade settles.
   const lastWideWidth = useRef(width);
-  if (!collapsed) lastWideWidth.current = width;
+  if (!effectiveCollapsed) lastWideWidth.current = width;
 
   // Rail-in only crossfades a live collapse: a refresh straight into the
-  // collapsed state renders the rail statically (no delay-hidden icons).
+  // collapsed state (or exiting Hover Peek) renders the rail statically.
   const everWide = useRef(!collapsed);
   if (!collapsed) everWide.current = true;
+  if (peeking) everWide.current = false;
 
   // Scrollbars in the column follow the pointer (.quietBars rebinds them
   // away): drawn while it is inside, and for SCROLLBAR_LINGER_MS after it
@@ -270,12 +306,109 @@ export function SidebarRoot({
     };
   }, [pointerInside]);
 
+  const navRef = useRef<HTMLElement>(null);
+  const navGlideRef = useRef<HTMLDivElement>(null);
+  const navGlideActive = useRef(false);
+  const navGlideTarget = useRef<HTMLElement | null>(null);
+
+  const hideNavGlide = useCallback((): void => {
+    navGlideTarget.current = null;
+    navGlideActive.current = false;
+    const nav = navRef.current;
+    const pill = navGlideRef.current;
+    if (nav !== null) delete nav.dataset.glideActive;
+    if (pill !== null) {
+      delete pill.dataset.visible;
+      delete pill.dataset.instant;
+    }
+  }, []);
+
+  const moveNavGlide = useCallback(
+    (target: HTMLElement | null): void => {
+      const nav = navRef.current;
+      const pill = navGlideRef.current;
+      if (nav === null || pill === null || target === null || !nav.contains(target)) {
+        hideNavGlide();
+        return;
+      }
+      if (navGlideTarget.current === target && navGlideActive.current) return;
+      navGlideTarget.current = target;
+      const x = target.offsetLeft;
+      const y = target.offsetTop;
+      const w = target.offsetWidth;
+      const h = target.offsetHeight;
+      if (w === 0 || h === 0) {
+        hideNavGlide();
+        return;
+      }
+      const applyGeometry = (): void => {
+        pill.style.setProperty("--nav-glide-x", `${x}px`);
+        pill.style.setProperty("--nav-glide-y", `${y}px`);
+        pill.style.setProperty("--nav-glide-w", `${w}px`);
+        pill.style.setProperty("--nav-glide-h", `${h}px`);
+      };
+      if (!navGlideActive.current) {
+        pill.dataset.instant = "true";
+        applyGeometry();
+        void pill.offsetWidth;
+        delete pill.dataset.instant;
+        navGlideActive.current = true;
+      } else {
+        applyGeometry();
+      }
+      nav.dataset.glideActive = "true";
+      pill.dataset.visible = "true";
+    },
+    [hideNavGlide],
+  );
+
+  const handleNavPointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLElement>): void => {
+      if (event.pointerType !== "mouse" || event.buttons !== 0) return;
+      const el = event.target instanceof Element ? event.target : null;
+      const entry = el?.closest<HTMLElement>("[data-sidebar-entry]") ?? null;
+      if (entry === null) {
+        hideNavGlide();
+        return;
+      }
+      moveNavGlide(entry);
+    },
+    [hideNavGlide, moveNavGlide],
+  );
+
+  const handleNavFocus = useCallback(
+    (event: ReactFocusEvent<HTMLElement>): void => {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const entry = target?.closest<HTMLElement>("[data-sidebar-entry]") ?? null;
+      if (entry === null) return;
+      let focusVisible = false;
+      try {
+        focusVisible = entry.matches(":focus-visible");
+      } catch {
+        focusVisible = true;
+      }
+      if (focusVisible) moveNavGlide(entry);
+    },
+    [moveNavGlide],
+  );
+
+  const handleNavBlur = useCallback(
+    (event: ReactFocusEvent<HTMLElement>): void => {
+      const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (next !== null && navRef.current?.contains(next)) return;
+      hideNavGlide();
+    },
+    [hideNavGlide],
+  );
+
+  useEffect(() => {
+    hideNavGlide();
+  }, [wide, panelsExpanded, visiblePanels.length, visiblePrimaryActions.length, hideNavGlide]);
+
   const buildVersion = localBuildVersion();
 
   const darwinDesktop = isDarwinDesktop();
-  // Rail resting state is the whale mark; hovering swaps in the panel icon
-  // (the expand affordance, figma sidebar-hover flow). Expanded it is a plain
-  // panel icon.
+  // Expanded keeps the panel toggle at 16px; collapsed rail uses 18px to match the rail icons.
   const toggle = (
     <Tooltip
       label={toggleLabel}
@@ -291,13 +424,8 @@ export function SidebarRoot({
         onClick={() => {
           toggleSidebar();
         }}
+        onContextMenu={handleToggleContextMenu}
       >
-        {!wide && !windowsTitlebar && (
-          <span className={css.railMark} aria-hidden="true">
-            {renderSlot("sidebar.brand.mark", { size: 24 }, { fallback: <FishLogo size={24} /> })}
-          </span>
-        )}
-        {/* Rail icons render at 18 (figma rail spec); expanded keeps the glyph-native sizes. */}
         <IconPanelLeftOutlineRegular
           className={css.panelIcon}
           size={wide || windowsTitlebar ? 16 : 18}
@@ -314,10 +442,10 @@ export function SidebarRoot({
         css.root,
         !wide && css.collapsed,
         !wide && everWide.current && css.railIn,
-        collapsed && wide && css.fading,
+        effectiveCollapsed && wide && css.fading,
         !pointerInside && css.quietBars,
       )}
-      style={wide ? { width: collapsed ? lastWideWidth.current : width } : undefined}
+      style={wide ? { width: effectiveCollapsed ? lastWideWidth.current : width } : undefined}
       onPointerEnter={() => {
         cancelLinger();
         setPointerInside(true);
@@ -325,6 +453,7 @@ export function SidebarRoot({
       onPointerLeave={() => {
         armLinger();
       }}
+      data-sidebar-peeking={peeking ? "true" : undefined}
       data-cx-region="sidebar"
     >
       {/* macOS hiddenInset titlebar: the strip shares the row with the
@@ -343,13 +472,6 @@ export function SidebarRoot({
           (() => {
             const identity = (
               <span className={css.brandIdentity} aria-hidden="true">
-                <span className={css.brandMark}>
-                  {renderSlot(
-                    "sidebar.brand.mark",
-                    { size: 24 },
-                    { fallback: <FishLogo size={24} /> },
-                  )}
-                </span>
                 <span className={css.brandName}>
                   {renderSlot(
                     "sidebar.brand.name",
@@ -466,46 +588,106 @@ export function SidebarRoot({
         )}
       </div>
 
-      {(!wide || panelsExpanded) && (
-        <nav
-          className={css.panelList}
-          aria-label={t("panels.label")}
-          onContextMenu={handleNavContextMenu}
-        >
-          {visiblePanels.map(({ id, label }) => (
-            <PanelRow
-              key={id}
-              id={id}
-              label={label}
-              wide={wide}
-              usePanelInfo={usePanelInfo}
-              selectPanel={selectPanel}
-              renderSlot={renderSlot}
-            />
-          ))}
-          {visiblePrimaryActions.map(({ id }) => (
-            <Fragment key={id}>
-              {renderSlot(
-                "sidebar.primary.action",
-                {
-                  size: wide ? 16 : 18,
-                  renderAction: ({ label, icon, onClick, active }) => (
-                    <PanelNavigationRow
-                      entryId={id}
-                      label={label}
-                      icon={icon}
-                      onClick={onClick}
-                      active={active}
-                      wide={wide}
-                    />
-                  ),
-                },
-                { only: id },
-              )}
-            </Fragment>
-          ))}
-        </nav>
-      )}
+      {hasVisibleNavEntries &&
+        (wide ? (
+          <div
+            className={css.panelCollapse}
+            data-open={panelsExpanded ? "true" : "false"}
+            aria-hidden={!panelsExpanded || undefined}
+          >
+            <div className={css.panelCollapseInner}>
+              <nav
+                ref={navRef}
+                className={css.panelList}
+                aria-label={t("panels.label")}
+                onContextMenu={handleNavContextMenu}
+                onPointerMove={handleNavPointerMove}
+                onPointerLeave={hideNavGlide}
+                onFocus={handleNavFocus}
+                onBlur={handleNavBlur}
+              >
+                <div ref={navGlideRef} className={css.navGlidePill} aria-hidden="true" />
+                {visiblePanels.map(({ id, label }) => (
+                  <PanelRow
+                    key={id}
+                    id={id}
+                    label={label}
+                    wide={wide}
+                    usePanelInfo={usePanelInfo}
+                    selectPanel={selectPanel}
+                    renderSlot={renderSlot}
+                  />
+                ))}
+                {visiblePrimaryActions.map(({ id }) => (
+                  <Fragment key={id}>
+                    {renderSlot(
+                      "sidebar.primary.action",
+                      {
+                        size: 16,
+                        renderAction: ({ label, icon, onClick, active }) => (
+                          <PanelNavigationRow
+                            entryId={id}
+                            label={label}
+                            icon={icon}
+                            onClick={onClick}
+                            active={active}
+                            wide={wide}
+                          />
+                        ),
+                      },
+                      { only: id },
+                    )}
+                  </Fragment>
+                ))}
+              </nav>
+            </div>
+          </div>
+        ) : (
+          <nav
+            ref={navRef}
+            className={css.panelList}
+            aria-label={t("panels.label")}
+            onContextMenu={handleNavContextMenu}
+            onPointerMove={handleNavPointerMove}
+            onPointerLeave={hideNavGlide}
+            onFocus={handleNavFocus}
+            onBlur={handleNavBlur}
+          >
+            <div ref={navGlideRef} className={css.navGlidePill} aria-hidden="true" />
+            {visiblePanels.map(({ id, label }) => (
+              <PanelRow
+                key={id}
+                id={id}
+                label={label}
+                wide={wide}
+                usePanelInfo={usePanelInfo}
+                selectPanel={selectPanel}
+                renderSlot={renderSlot}
+              />
+            ))}
+            {visiblePrimaryActions.map(({ id }) => (
+              <Fragment key={id}>
+                {renderSlot(
+                  "sidebar.primary.action",
+                  {
+                    size: 18,
+                    renderAction: ({ label, icon, onClick, active }) => (
+                      <PanelNavigationRow
+                        entryId={id}
+                        label={label}
+                        icon={icon}
+                        onClick={onClick}
+                        active={active}
+                        wide={wide}
+                      />
+                    ),
+                  },
+                  { only: id },
+                )}
+              </Fragment>
+            ))}
+          </nav>
+        ))}
       <NavigationVisibilityContextMenu
         point={phoneSidebar === null ? contextMenuPoint : null}
         entries={navigationEntries}
@@ -513,6 +695,18 @@ export function SidebarRoot({
         onToggle={toggleHiddenEntry}
         onClose={closeContextMenu}
         heading={t("panels.customizeHeading")}
+        hoverPeek={{
+          enabled: sidebarPeekEnabled,
+          label: t("peek.toggle"),
+          onToggle: toggleSidebarPeek,
+        }}
+      />
+      <SidebarPeekContextMenu
+        point={phoneSidebar === null ? toggleMenuPoint : null}
+        enabled={sidebarPeekEnabled}
+        label={t("peek.toggle")}
+        onToggle={toggleSidebarPeek}
+        onClose={closeToggleMenu}
       />
 
       {/* The browsing region fills the column between the controls and the

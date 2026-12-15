@@ -281,7 +281,15 @@ export function modelConfiguration(entry: RemoteControlsEntry) {
 export function remoteModelCatalog(entry: RemoteControlsEntry) {
   const configuration = modelConfiguration(entry);
   const inspection = entry.controls?.inspection;
-  if (!inspection || inspection.status !== "ready")
+  const sessionCatalog =
+    configuration.owner === "external" &&
+    configuration.catalog &&
+    configuration.catalog.models.length > 0
+      ? configuration.catalog
+      : undefined;
+  const catalog =
+    sessionCatalog ?? (inspection?.status === "ready" ? inspection.catalog : undefined);
+  if (!catalog)
     throw new RpcError(
       "remote/unsupported",
       "Remote Harness model discovery is unavailable for this Thread.",
@@ -291,9 +299,9 @@ export function remoteModelCatalog(entry: RemoteControlsEntry) {
   const group = groupOf(
     configuration.harnessId,
     remoteHarnessIdentity(entry)?.name ?? configuration.harnessId,
-    inspection as Extract<Inspection, { status: "ready" }>,
+    { catalog },
   );
-  const ref = configuration.effectiveModel ?? inspection.catalog.defaultModel;
+  const ref = configuration.effectiveModel ?? catalog.defaultModel;
   const model = ref ? harnessModelRefKey(ref) : group.models[0]?.id;
   if (!model) throw new RpcError("remote/unsupported", "Remote Harness has no advertised models.");
   return {
@@ -329,10 +337,10 @@ export async function selectRemoteModel(
   let changed = false;
   let refreshedAfterModel = false;
   let currentConfiguration = configuration;
-  if (
+  const switchedModel =
     !sameHarnessModelRef(currentConfiguration.effectiveModel, model) ||
-    entry.controls?.nativeModelWithoutTier !== undefined
-  ) {
+    entry.controls?.nativeModelWithoutTier !== undefined;
+  if (switchedModel) {
     await configure(entry, {
       modelId: model.id,
       ...(model.serviceTier ? { serviceTier: model.serviceTier } : {}),
@@ -353,9 +361,18 @@ export async function selectRemoteModel(
       }
     }
   }
+  const availableThinkingOptions =
+    currentConfiguration.owner === "external"
+      ? currentConfiguration.availableThinkingOptions
+      : undefined;
+  const skipThinkingAfterModelSwitch =
+    switchedModel &&
+    availableThinkingOptions !== undefined &&
+    !availableThinkingOptions.some((option) => option.id === request.reasoningEffort);
   if (
     typeof request.reasoningEffort === "string" &&
     (!changed || refreshedAfterModel) &&
+    !skipThinkingAfterModelSwitch &&
     request.reasoningEffort !== currentConfiguration.effectiveThinkingOptionId
   ) {
     await configure(entry, { thinkingOptionId: request.reasoningEffort });

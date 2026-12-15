@@ -9,8 +9,8 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
+import { ROLE_LIKES_MAX_PER_ROLE } from "@codexhost/shared-contracts/roles";
 import {
-  ROLE_LIKES_MAX_PER_ROLE,
   roleModelToSelectionKey,
   type AgentRole,
   type LocalizedRoleText,
@@ -33,8 +33,15 @@ import { RoleBadgeCard } from "./RoleBadgeCard.tsx";
 import { RoleCatalogCard } from "./RoleCatalogCard.tsx";
 import { RoleCatalogPreviewModal } from "./RoleCatalogPreviewModal.tsx";
 import { RoleEditorDrawer, type RoleEditorTarget } from "./RoleEditorDrawer.tsx";
+import { RolePromptPopover } from "./RolePromptPopover.tsx";
 import { RoleSubmitModal } from "./RoleSubmitModal.tsx";
 import { compareCatalogRole } from "./role-diff.ts";
+import { roleModelDisplayLabel } from "./role-model-speed.ts";
+import {
+  formatRoleThinkingEffortLabel,
+  resolveDefaultRoleModelLabel,
+  resolveRoleThinkingEfforts,
+} from "./role-thinking.ts";
 import css from "./RolesPage.module.css";
 
 export interface RolesPageStoreState {
@@ -134,6 +141,7 @@ export function RolesPage({
   const [deleting, setDeleting] = useState(false);
   const [startingSlug, setStartingSlug] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [createPromptOpen, setCreatePromptOpen] = useState(false);
   const myLikesRef = useRef<Record<string, number>>({});
   const inflightLikesRef = useRef<Record<string, number>>({});
 
@@ -266,19 +274,7 @@ export function RolesPage({
 
   const defaultModelLabelOf = (harnessId: string): string | undefined => {
     const group = harnesses.find((item) => item.id === harnessId);
-    if (group === undefined || group.models.length === 0) return undefined;
-    const rememberedId = catalogState.value?.rememberedSelections?.[harnessId]?.model;
-    if (rememberedId !== undefined) {
-      const remembered = group.models.find((item) => item.id === rememberedId);
-      if (remembered !== undefined) return remembered.name;
-    }
-    if (catalogState.value?.default?.provider === harnessId) {
-      const catalogDefault = group.models.find(
-        (item) => item.id === catalogState.value?.default?.model,
-      );
-      if (catalogDefault !== undefined) return catalogDefault.name;
-    }
-    return group.models[0]?.name;
+    return resolveDefaultRoleModelLabel(group, catalogState.value);
   };
 
   const modelLabelOf = (harnessId: string, modelId: string | undefined): string | undefined => {
@@ -290,7 +286,28 @@ export function RolesPage({
     } catch {
       /* display raw modelId when unparseable */
     }
-    return group?.models.find((item) => item.id === key)?.name ?? modelId;
+    return roleModelDisplayLabel(group?.models ?? [], key) ?? modelId;
+  };
+
+  const thinkingLabelOf = (
+    harnessId: string,
+    modelId: string | undefined,
+    thinkingOptionId: string | undefined,
+  ): string | undefined => {
+    const trimmed = thinkingOptionId?.trim();
+    if (!trimmed) return undefined;
+    const group = harnesses.find((item) => item.id === harnessId);
+    let key = "";
+    if (modelId !== undefined && modelId.length > 0) {
+      try {
+        key = roleModelToSelectionKey(modelId);
+      } catch {
+        key = modelId;
+      }
+    }
+    const efforts = resolveRoleThinkingEfforts(group?.models ?? [], key, group?.defaultModelId);
+    const matched = efforts.find((effort) => effort.id === trimmed);
+    return formatRoleThinkingEffortLabel(trimmed, matched?.name, t);
   };
 
   const handleStartChat = async (role: AgentRole) => {
@@ -489,6 +506,38 @@ export function RolesPage({
     });
   };
 
+  const [confirmedEditorRole, setConfirmedEditorRole] = useState<{
+    readonly target: RoleEditorTarget;
+    readonly role: AgentRole | null;
+  } | null>(null);
+
+  const readyEditorRole =
+    editorTarget?.mode === "edit" && roleState.status === "ready"
+      ? (localRolesBySlug.get(editorTarget.role.slug) ?? null)
+      : undefined;
+
+  if (editorTarget?.mode === "edit" && roleState.status === "ready") {
+    const confirmed = readyEditorRole ?? null;
+    if (
+      confirmedEditorRole === null ||
+      confirmedEditorRole.target !== editorTarget ||
+      confirmedEditorRole.role !== confirmed
+    ) {
+      setConfirmedEditorRole({ target: editorTarget, role: confirmed });
+    }
+  } else if (editorTarget?.mode !== "edit" && confirmedEditorRole !== null) {
+    setConfirmedEditorRole(null);
+  }
+
+  const liveEditorRole: AgentRole | null | undefined =
+    editorTarget?.mode === "edit"
+      ? roleState.status === "ready"
+        ? readyEditorRole
+        : confirmedEditorRole?.target === editorTarget
+          ? confirmedEditorRole.role
+          : undefined
+      : undefined;
+
   const isLoading =
     (roleState.status === "idle" || roleState.status === "loading") && roleState.roles.length === 0;
   const isError = roleState.status === "error" && roleState.roles.length === 0;
@@ -517,19 +566,38 @@ export function RolesPage({
               {activeTab === "discover" ? t("catalog.subtitle") : t("subtitle")}
             </p>
           </div>
-          <Button
-            variant="primary"
-            size="sm"
-            className={css.newButton}
-            icon={<IconPlusOutlineRegular size={14} />}
-            onClick={() => {
-              setActionError(null);
-              setNotice(null);
-              setEditorTarget({ mode: "create" });
-            }}
-          >
-            {t("new")}
-          </Button>
+          <div className={css.headerActions}>
+            <RolePromptPopover
+              kind="create"
+              open={createPromptOpen}
+              onOpenChange={setCreatePromptOpen}
+              triggerLabel={t("prompt.copyCreate")}
+              triggerClassName={css.promptCopyButton}
+              preferredSide="bottom"
+              preferredAlign="end"
+              guide={t("prompt.createGuide")}
+              promptText={t("prompt.createTemplate")}
+              copyLabel={t("prompt.copyAction")}
+              copiedLabel={t("prompt.copied")}
+              closeLabel={t("editor.close")}
+              copyFailedLabel={t("prompt.copyFailed")}
+              onCopyError={(message) => setActionError(message)}
+            />
+            <Button
+              variant="primary"
+              size="sm"
+              className={css.newButton}
+              icon={<IconPlusOutlineRegular size={14} />}
+              onClick={() => {
+                setCreatePromptOpen(false);
+                setActionError(null);
+                setNotice(null);
+                setEditorTarget({ mode: "create" });
+              }}
+            >
+              {t("new")}
+            </Button>
+          </div>
         </header>
 
         <div className={css.toolbar}>
@@ -689,6 +757,11 @@ export function RolesPage({
                       harnessId: role.harnessId,
                       harnessLabel: harnessLabelOf(role.harnessId),
                       modelLabel: modelLabelOf(role.harnessId, role.model),
+                      thinkingLabel: thinkingLabelOf(
+                        role.harnessId,
+                        role.model,
+                        role.thinkingOptionId,
+                      ),
                       instructions: role.instructions,
                     }}
                     onEdit={() => {
@@ -827,6 +900,7 @@ export function RolesPage({
 
       <RoleEditorDrawer
         target={editorTarget}
+        liveRole={liveEditorRole}
         harnesses={harnesses}
         defaultHarnessId={defaultHarnessId}
         defaultModelLabelOf={defaultModelLabelOf}

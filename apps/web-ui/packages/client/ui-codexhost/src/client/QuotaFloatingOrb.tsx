@@ -11,46 +11,52 @@ import {
 import { createPortal } from "react-dom";
 import type { ConnectionHandle } from "@deepseek-ai/dsh-client-connection/client";
 import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
-import { useDismissOnOutsidePointer } from "@deepseek-ai/dsh-client-ui-primitives";
-import {
-  formatAccountCreditsCompactCountdown,
-  type HarnessAccountInspectResult,
-} from "@codexhost/shared-contracts";
+import { useBackDismiss, useDismissOnOutsidePointer } from "@deepseek-ai/dsh-client-ui-primitives";
+import type { HarnessAccountInspectResult } from "@codexhost/shared-contracts";
 import { opsStripApi } from "./api.ts";
 import { publishOrbLiveQuota, subscribeLiveQuota } from "./live-quota-store.ts";
 import {
   opsPreferencesStore,
+  setQuotaOrbAccountHidden,
+  setQuotaOrbAccountVisible,
   setQuotaOrbHidden,
   setQuotaOrbPosition,
+  syncKnownHarnessAccountKeys,
+  type HiddenQuotaOrbAccount,
   type QuotaOrbEdge,
 } from "./ops-preferences-store.ts";
 import {
   ORB_SIZE_PX,
   buildDroppedOrbPosition,
+  buildQuotaProbeFilter,
   clampDraggedOrbCenter,
+  codexAccountKey,
+  computeMaxVisibleOrbs,
   computeQuotaPopoverLayout,
   detectOrbSnapEdge,
-  formatCompactBalance,
-  formatCompactPercent,
   mergeLiveQuotaCredits,
+  railHeightPx,
   reconcileFetchedAccountQuotas,
   resolveOrbAnchor,
   selectOrbQuotas,
+  shouldBlockLiveQuotaMerge,
   summarizeAccountQuotas,
   worstQuotaTone,
   type AccountQuotaFetchOutcome,
   type CodexAccountQuotaInput,
   type OpsAccountQuota,
   type OpsQuotaPeriodLabels,
-  type QuotaTone,
 } from "./ops-strip-model.ts";
-import { RoleHarnessIcon } from "./roles/RoleHarnessIcon.tsx";
+import { QuotaOrbPopover } from "./QuotaOrbPopover.tsx";
 import { settingsOpenStore } from "./settings-open-store.ts";
+import { QuotaOrbButton } from "./QuotaOrbButton.tsx";
 import css from "./QuotaFloatingOrb.module.css";
 
 export interface QuotaFloatingOrbFace {
   connection: Pick<ConnectionHandle, "state">;
   openSection: (id: string) => void;
+  /** Subscribe to Host notifications that a Harness Account cache was refreshed. */
+  subscribeHarnessAccountsChanged: (listener: () => void) => () => void;
 }
 
 type QuotaFloatingOrbProps = PropsLocale<"codexhostImport"> & QuotaFloatingOrbFace;
@@ -61,10 +67,28 @@ const QUOTA_INSPECT_CONCURRENCY = 2;
 const RPC_TIMEOUT_MS = 12_000;
 const HOVER_RETREAT_DELAY_MS = 80;
 const DRAG_THRESHOLD_PX = 6;
-const RING_RADIUS = 12.2;
 
-function withTimeout(signal: AbortSignal): AbortSignal {
-  return AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT_MS)]);
+async function runWithTimeout<T>(
+  signal: AbortSignal,
+  run: (timeoutSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (signal.aborted) {
+    return run(signal);
+  }
+  const controller = new AbortController();
+  const onAbort = (): void => {
+    controller.abort(signal.reason);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = window.setTimeout(() => {
+    controller.abort(new DOMException("Timed out", "TimeoutError"));
+  }, RPC_TIMEOUT_MS);
+  try {
+    return await run(controller.signal);
+  } finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 function createConcurrencyGate(limit: number) {
@@ -99,27 +123,48 @@ async function fetchAccountQuotas(
   locale: string,
   labels: OpsQuotaPeriodLabels,
   refresh: boolean,
+  allowCredentialRefresh: boolean,
+  filter?: QuotaProbeFilter,
 ): Promise<AccountQuotaFetchOutcome> {
   const gate = createConcurrencyGate(QUOTA_INSPECT_CONCURRENCY);
+  const skippedAccountKeys = new Set<string>();
+  const skippedHarnessIds = new Set<string>();
   const [codexSettled, sourcesSettled] = await Promise.allSettled([
     (async (): Promise<CodexAccountQuotaInput[]> => {
       let list = await gate(() =>
-        refresh
-          ? opsStripApi.refreshCodexAccounts(withTimeout(signal))
-          : opsStripApi.listCodexAccounts(withTimeout(signal)),
+        runWithTimeout(signal, (timeoutSignal) =>
+          refresh
+            ? opsStripApi.refreshCodexAccounts(timeoutSignal)
+            : opsStripApi.listCodexAccounts(timeoutSignal),
+        ),
       );
       if (!signal.aborted && !refresh && list.accounts.length === 0) {
-        list = await gate(() => opsStripApi.refreshCodexAccounts(withTimeout(signal)));
+        list = await gate(() =>
+          runWithTimeout(signal, (timeoutSignal) =>
+            opsStripApi.refreshCodexAccounts(timeoutSignal),
+          ),
+        );
       }
       if (signal.aborted || list.accounts.length === 0) return [];
+      // Hidden accounts keep their last data; an all-hidden list is a silent no-op, not an error.
+      const toInspect = filter
+        ? list.accounts.filter((account) => {
+            const key = codexAccountKey(account.accountId);
+            if (filter.hiddenCodexKeys.has(key)) {
+              skippedAccountKeys.add(key);
+              return false;
+            }
+            return true;
+          })
+        : list.accounts;
+      if (signal.aborted) return [];
+      if (toInspect.length === 0) return [];
       const inspected = await Promise.allSettled(
-        list.accounts.map((account) =>
+        toInspect.map((account) =>
           gate(async () => {
             if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-            const usage = await opsStripApi.inspectCodexAccountUsage(
-              account.accountId,
-              withTimeout(signal),
-              refresh,
+            const usage = await runWithTimeout(signal, (timeoutSignal) =>
+              opsStripApi.inspectCodexAccountUsage(account.accountId, timeoutSignal, refresh),
             );
             return { account, usage };
           }),
@@ -133,17 +178,35 @@ async function fetchAccountQuotas(
     })(),
     (async (): Promise<HarnessAccountInspectResult[]> => {
       const { sources } = await gate(() =>
-        opsStripApi.listHarnessAccountSources(withTimeout(signal)),
+        runWithTimeout(signal, (timeoutSignal) =>
+          opsStripApi.listHarnessAccountSources(timeoutSignal),
+        ),
       );
       if (signal.aborted || sources.length === 0) return [];
+      // Only Harnesses whose every known account is hidden skip the probe; never-probed or
+      // partially hidden Harnesses keep probing so their enabled accounts stay fresh.
+      const sourcesToInspect = filter
+        ? sources.filter((source) => {
+            if (filter.skippedHarnessIds.has(source.harnessId)) {
+              skippedHarnessIds.add(source.harnessId);
+              return false;
+            }
+            return true;
+          })
+        : sources;
+      if (signal.aborted) return [];
+      if (sourcesToInspect.length === 0) return [];
       const inspected = await Promise.allSettled(
-        sources.map((source) =>
+        sourcesToInspect.map((source) =>
           gate(async () => {
             if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-            return opsStripApi.inspectHarnessAccount(
-              source.harnessId,
-              withTimeout(signal),
-              refresh,
+            return runWithTimeout(signal, (timeoutSignal) =>
+              opsStripApi.inspectHarnessAccount(
+                source.harnessId,
+                timeoutSignal,
+                refresh,
+                allowCredentialRefresh,
+              ),
             );
           }),
         ),
@@ -158,7 +221,7 @@ async function fetchAccountQuotas(
 
   const codexOk = codexSettled.status === "fulfilled";
   const harnessOk = sourcesSettled.status === "fulfilled";
-  if (codexOk && codexSettled.value.length === 1) {
+  if (codexOk && codexSettled.value.length === 1 && skippedAccountKeys.size === 0) {
     const codexCredits = codexSettled.value[0]?.usage.accountCredits;
     if (codexCredits) {
       publishOrbLiveQuota({
@@ -186,26 +249,36 @@ async function fetchAccountQuotas(
     locale,
     labels,
   });
-  return { codexOk, harnessOk, accounts };
-}
-
-function toneCssVar(tone: QuotaTone): string {
-  if (tone === "critical") return "var(--orb-tone-critical)";
-  if (tone === "warn") return "var(--orb-tone-warn)";
-  return "var(--orb-tone-normal)";
-}
-
-function accountHeadingDetail(
-  account: OpsAccountQuota,
-  duplicateHarnessIds: ReadonlySet<string>,
-): string | undefined {
-  if (duplicateHarnessIds.has(account.harnessId) && account.accountLabel) {
-    return account.accountLabel;
+  // Known keys track the accounts that actually surface (summarize drops empty placeholders),
+  // and only for Harnesses this fetch really probed, so skip decisions never drift.
+  if (harnessOk) {
+    const keysByHarness = new Map<string, string[]>();
+    for (const account of accounts) {
+      if (account.harnessId === "codex") continue;
+      const keys = keysByHarness.get(account.harnessId) ?? [];
+      keys.push(account.accountKey);
+      keysByHarness.set(account.harnessId, keys);
+    }
+    for (const [harnessId, keys] of keysByHarness) {
+      syncKnownHarnessAccountKeys(harnessId, keys);
+    }
   }
-  return account.plan;
+  return {
+    codexOk,
+    harnessOk,
+    accounts,
+    ...(skippedAccountKeys.size > 0 || skippedHarnessIds.size > 0
+      ? { skippedAccountKeys, skippedHarnessIds }
+      : {}),
+  };
 }
 
-export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOrbProps) {
+export function QuotaFloatingOrb({
+  connection,
+  openSection,
+  subscribeHarnessAccountsChanged,
+  t,
+}: QuotaFloatingOrbProps) {
   const connected =
     useSyncExternalStore(connection.state.subscribe, connection.state.getSnapshot) === "connected";
   const settingsOpen = useSyncExternalStore(
@@ -221,12 +294,18 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     () => ({
       fiveHour: t("usage.plan.fiveHour"),
       fiveHourShort: t("usage.plan.fiveHour.short"),
+      fiveHourCompact: t("opsStrip.period.fiveHour"),
       sevenDay: t("usage.plan.sevenDay"),
       sevenDayShort: t("usage.plan.sevenDay.short"),
+      sevenDayCompact: t("opsStrip.period.sevenDay"),
+      daily: t("usage.plan.daily"),
+      dailyShort: t("usage.plan.daily.short"),
       weekly: t("usage.plan.weekly"),
       weeklyShort: t("usage.plan.weekly.short"),
+      weeklyCompact: t("opsStrip.period.weekly"),
       monthly: t("usage.plan.monthly"),
       monthlyShort: t("usage.plan.monthly.short"),
+      monthlyCompact: t("opsStrip.period.monthly"),
       fallback: t("usage.group.quota"),
     }),
     [t],
@@ -247,6 +326,7 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const activeControllerRef = useRef<AbortController | null>(null);
+  const refreshInFlightRef = useRef(false);
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
   const viewportRef = useRef(viewport);
@@ -258,6 +338,10 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const suppressNextClickRef = useRef(false);
+  /** A read put off until the running one settles or the page can show it again. */
+  const deferredReadRef = useRef<{ readonly allowCredentialRefresh: boolean } | null>(null);
+  const subscribeHarnessAccountsChangedRef = useRef(subscribeHarnessAccountsChanged);
+  subscribeHarnessAccountsChangedRef.current = subscribeHarnessAccountsChanged;
 
   const cancelRetreat = useCallback(() => {
     if (retreatTimerRef.current !== null) {
@@ -274,14 +358,45 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     }, HOVER_RETREAT_DELAY_MS);
   }, [cancelRetreat]);
 
+  const deferRead = useCallback((allowCredentialRefresh: boolean): void => {
+    // One replay serves every deferred read, so it may refresh credentials only when one of
+    // them may: a notification never may, an ordinary read keeps its own permission.
+    deferredReadRef.current = {
+      allowCredentialRefresh:
+        (deferredReadRef.current?.allowCredentialRefresh ?? false) || allowCredentialRefresh,
+    };
+  }, []);
+
   const runFetch = useCallback(
-    (options?: { readonly refresh?: boolean }) => {
+    (options?: { readonly refresh?: boolean; readonly allowCredentialRefresh?: boolean }) => {
       if (!connectedRef.current || opsPreferencesStore.getSnapshot().quotaOrbHidden) return;
+      if (refreshInFlightRef.current && options?.refresh !== true) {
+        // A read that lands while another is running is replayed once after it finishes.
+        deferRead(options?.allowCredentialRefresh !== false);
+        return;
+      }
       activeControllerRef.current?.abort();
       const controller = new AbortController();
       activeControllerRef.current = controller;
+      refreshInFlightRef.current = true;
       setRefreshing(true);
-      void fetchAccountQuotas(controller.signal, locale, periodLabels, options?.refresh === true)
+      // Passive reads skip hidden accounts; the popover's manual refresh always probes everything.
+      const prefsSnapshot = opsPreferencesStore.getSnapshot();
+      const probeFilter =
+        options?.refresh === true
+          ? undefined
+          : buildQuotaProbeFilter(
+              prefsSnapshot.quotaOrbHiddenAccounts,
+              prefsSnapshot.knownHarnessAccountKeys,
+            );
+      void fetchAccountQuotas(
+        controller.signal,
+        locale,
+        periodLabels,
+        options?.refresh === true,
+        options?.allowCredentialRefresh !== false,
+        probeFilter,
+      )
         .then((outcome) => {
           if (controller.signal.aborted) return;
           if (outcome.codexOk && outcome.harnessOk) {
@@ -293,13 +408,15 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
         .finally(() => {
           if (activeControllerRef.current === controller) {
             activeControllerRef.current = null;
+            refreshInFlightRef.current = false;
             setRefreshing(false);
           } else if (activeControllerRef.current === null) {
+            refreshInFlightRef.current = false;
             setRefreshing(false);
           }
         });
     },
-    [locale, periodLabels],
+    [locale, periodLabels, deferRead],
   );
 
   useEffect(() => {
@@ -314,6 +431,7 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     if (!connected || prefs.quotaOrbHidden) {
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
+      refreshInFlightRef.current = false;
       setRefreshing(false);
       return;
     }
@@ -327,6 +445,13 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     }, REFRESH_INTERVAL_MS);
     const onVisibilityChange = (): void => {
       if (document.visibilityState !== "visible" || settingsOpenStore.getSnapshot()) return;
+      const deferred = deferredReadRef.current;
+      if (deferred) {
+        // A read was put off while the page could not show it; run it now.
+        deferredReadRef.current = null;
+        runFetch({ refresh: false, allowCredentialRefresh: deferred.allowCredentialRefresh });
+        return;
+      }
       if (Date.now() - lastFetchedAtRef.current >= REFRESH_INTERVAL_MS) {
         runFetch();
       }
@@ -338,14 +463,55 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
       document.removeEventListener("visibilitychange", onVisibilityChange);
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
+      refreshInFlightRef.current = false;
       setRefreshing(false);
     };
   }, [connected, prefs.quotaOrbHidden, runFetch]);
 
   useEffect(() => {
+    // The Host already refreshed its cache: read it back, never ask for another probe.
+    return subscribeHarnessAccountsChangedRef.current(() => {
+      if (
+        connectedRef.current &&
+        !opsPreferencesStore.getSnapshot().quotaOrbHidden &&
+        !settingsOpenStore.getSnapshot() &&
+        document.visibilityState === "visible"
+      ) {
+        runFetch({ refresh: false, allowCredentialRefresh: false });
+        return;
+      }
+      // Deferred like every other read while the settings page is open; its closing effect
+      // or the next visible poll runs it, so neither has to read twice.
+      deferRead(false);
+    });
+  }, [runFetch, deferRead]);
+
+  useEffect(() => {
+    const deferred = deferredReadRef.current;
+    if (refreshing || !deferred) return;
+    if (document.visibilityState !== "visible" || settingsOpenStore.getSnapshot()) return;
+    deferredReadRef.current = null;
+    runFetch({ refresh: false, allowCredentialRefresh: deferred.allowCredentialRefresh });
+  }, [refreshing, runFetch]);
+
+  useEffect(() => {
     return subscribeLiveQuota((entry) => {
       if (entry.source !== "session") return;
-      setAccounts((previous) => mergeLiveQuotaCredits(previous, entry, locale, periodLabels));
+      // A fully hidden Harness must not resurrect through a synthesized session entry.
+      const prefsSnapshot = opsPreferencesStore.getSnapshot();
+      setAccounts((previous) => {
+        if (
+          shouldBlockLiveQuotaMerge(
+            previous,
+            entry,
+            prefsSnapshot.quotaOrbHiddenAccounts,
+            prefsSnapshot.knownHarnessAccountKeys,
+          )
+        ) {
+          return previous;
+        }
+        return mergeLiveQuotaCredits(previous, entry, locale, periodLabels);
+      });
     });
   }, [locale, periodLabels]);
 
@@ -358,7 +524,13 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
       return;
     }
     if (wasOpen && connected && !prefs.quotaOrbHidden && document.visibilityState === "visible") {
-      runFetch();
+      const deferred = deferredReadRef.current;
+      deferredReadRef.current = null;
+      runFetch(
+        deferred
+          ? { refresh: false, allowCredentialRefresh: deferred.allowCredentialRefresh }
+          : undefined,
+      );
     }
   }, [connected, prefs.quotaOrbHidden, runFetch, settingsOpen]);
 
@@ -392,21 +564,48 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     setPopoverOpen(false);
     setRevealed(false);
   }, []);
-  useDismissOnOutsidePointer(dockRef, revealed || popoverOpen, dismissAll, popoverRef);
+  const hiddenEntries = prefs.quotaOrbHiddenAccounts;
+  const hiddenKeySet = useMemo(
+    () => new Set(hiddenEntries.map((entry) => entry.key)),
+    [hiddenEntries],
+  );
+  const enabledAccounts = useMemo(
+    () => accounts.filter((account) => !hiddenKeySet.has(account.accountKey)),
+    [accounts, hiddenKeySet],
+  );
+  // Hidden entries keep the orb alive even before any account data arrives (cold start):
+  // the neutral manage orb is Web's only recovery entry into the popover's hidden section.
+  const orbShown = !prefs.quotaOrbHidden && (accounts.length > 0 || hiddenEntries.length > 0);
+  useBackDismiss(
+    dockRef,
+    orbShown && !settingsOpen && revealed && !popoverOpen && !dragging,
+    dismissAll,
+  );
+  useBackDismiss(popoverRef, orbShown && !settingsOpen && popoverOpen, dismissAll);
+  useDismissOnOutsidePointer(dockRef, revealed || popoverOpen, dismissAll, popoverRef, false);
 
+  // Heading detail disambiguates multi-account Harnesses: every loaded account counts on its
+  // own (two accounts may share one mailbox and differ only by label), and hidden entries
+  // only add to the count when they are not among the loaded ones.
   const duplicateHarnessIds = useMemo(() => {
     const counts = new Map<string, number>();
+    const seenKeys = new Set<string>();
     for (const account of accounts) {
+      seenKeys.add(account.accountKey);
       counts.set(account.harnessId, (counts.get(account.harnessId) ?? 0) + 1);
+    }
+    for (const entry of hiddenEntries) {
+      if (seenKeys.has(entry.key)) continue;
+      counts.set(entry.harnessId, (counts.get(entry.harnessId) ?? 0) + 1);
     }
     const duplicates = new Set<string>();
     for (const [id, count] of counts) {
       if (count > 1) duplicates.add(id);
     }
     return duplicates;
-  }, [accounts]);
+  }, [accounts, hiddenEntries]);
 
-  if (prefs.quotaOrbHidden || accounts.length === 0) return null;
+  if (!orbShown) return null;
 
   const isMobile = viewport.width <= 640;
   const anchor = resolveOrbAnchor(
@@ -416,11 +615,16 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     isMobile,
     prefs.hasCustomOrbPosition,
   );
-  const { visible, overflowCount } = selectOrbQuotas(accounts, 3);
+  const { visible, overflowCount } = selectOrbQuotas(
+    enabledAccounts,
+    computeMaxVisibleOrbs(viewport.height, isMobile),
+  );
   const primary = visible[0];
-  if (!primary) return null;
+  // Every account hidden: keep one neutral orb so the popover (and its hidden section)
+  // stays reachable; the rail disappearing entirely would strand Web's only recovery entry.
+  const allHidden = primary === undefined && hiddenEntries.length > 0;
 
-  const worstTone = worstQuotaTone(accounts);
+  const worstTone = worstQuotaTone(enabledAccounts);
   const isRevealed = !dragging && (revealed || popoverOpen);
   const dockMode = dragging
     ? "dragging"
@@ -436,8 +640,7 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
   const isHorizontal =
     (dockMode === "tucked" || dockMode === "compact") &&
     (anchor.edge === "top" || anchor.edge === "bottom");
-  const displayedOrbs = isMobile && popoverOpen ? [primary] : visible;
-  const showValue = dockMode === "expanded";
+  const displayedOrbs = primary === undefined ? [] : isMobile && popoverOpen ? [primary] : visible;
   const showOverflow =
     overflowCount > 0 &&
     (dockMode === "expanded" || dockMode === "compact" || dockMode === "floating");
@@ -551,6 +754,19 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     togglePopover();
   };
 
+  // The manage orb has no readout tray to expand, so the touch two-tap reveal would leave the
+  // first tap without any visible response; it opens the popover directly.
+  const handleManageOrbClick = (event: React.MouseEvent<HTMLButtonElement>): void => {
+    if (settingsOpen) return;
+    if (suppressNextClickRef.current) {
+      event.preventDefault();
+      return;
+    }
+    cancelRetreat();
+    setRevealed(true);
+    togglePopover();
+  };
+
   const openAccounts = (): void => {
     setPopoverOpen(false);
     setRevealed(false);
@@ -563,7 +779,40 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
     setQuotaOrbHidden(true);
   };
 
+  const hideAccount = (account: OpsAccountQuota): void => {
+    // Hidden entries keep their identity so the collapsed section survives reloads; the
+    // Harness's observed key set lets passive probes skip it once every account is hidden.
+    setQuotaOrbAccountHidden(
+      {
+        key: account.accountKey,
+        harnessId: account.harnessId,
+        harnessName: account.harnessName,
+        ...(account.accountLabel ? { accountLabel: account.accountLabel } : {}),
+        ...(account.plan ? { plan: account.plan } : {}),
+      },
+      account.harnessId === "codex"
+        ? undefined
+        : accounts
+            .filter((known) => known.harnessId === account.harnessId)
+            .map((known) => known.accountKey),
+    );
+  };
+
+  const showAccount = (entry: HiddenQuotaOrbAccount): void => {
+    setQuotaOrbAccountVisible(entry.key);
+    // The account may have skipped probes while hidden; one ordinary read brings it back.
+    runFetch({ refresh: false });
+  };
+
   const halfOrb = ORB_SIZE_PX / 2;
+  // Keep expanded labels inside the viewport even when the orb is floating near the middle.
+  const expansionSpace = anchor.alignX === "end" ? anchor.cx : viewport.width - anchor.cx;
+  const availableReadout = Math.max(0, expansionSpace - halfOrb - 24);
+  // The viewport-height cap can still let a tall rail overflow when the orb docks low; clamp
+  // the free-floating anchor so the whole rail (plus its `+N` row) stays on screen.
+  const railCount = allHidden ? 1 : displayedOrbs.length;
+  const railHeight = railHeightPx(railCount, showOverflow);
+  const maxRailTop = Math.max(10, viewport.height - railHeight - 10);
   const anchorStyle: CSSProperties =
     dragging && dragCenter
       ? {
@@ -586,9 +835,11 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
               ? { bottom: "0px" }
               : anchor.alignY === "end"
                 ? {
-                    bottom: `${String(Math.max(10, Math.round(viewport.height - anchor.cy - halfOrb)))}px`,
+                    bottom: `${String(Math.min(Math.max(10, Math.round(viewport.height - anchor.cy - halfOrb)), maxRailTop))}px`,
                   }
-                : { top: `${String(Math.max(10, Math.round(anchor.cy - halfOrb)))}px` }),
+                : {
+                    top: `${String(Math.min(Math.max(10, Math.round(anchor.cy - halfOrb)), maxRailTop))}px`,
+                  }),
         };
 
   const snapPreviewEdge: QuotaOrbEdge | null =
@@ -639,13 +890,18 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
         <div
           ref={dockRef}
           className={css.dock}
+          style={
+            {
+              "--orb-available-readout": `${availableReadout}px`,
+            } as CSSProperties
+          }
           data-quota-orb="dock"
           data-state={isRevealed ? "revealed" : "tucked"}
           data-mode={dockMode}
           data-edge={anchor.edge ?? "none"}
           data-align-x={anchor.alignX}
           data-orientation={isHorizontal ? "horizontal" : "vertical"}
-          data-count={displayedOrbs.length}
+          data-count={allHidden ? 1 : displayedOrbs.length}
           data-tone={worstTone}
           data-dragging={dragging || undefined}
           onPointerEnter={(event) => {
@@ -661,60 +917,40 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
         >
           <div className={css.dockSurface}>
             <div className={css.orbList}>
-              {displayedOrbs.map((account, index) => {
-                const tightest = account.tightest;
-                const tone = tightest?.tone ?? "normal";
-                const remaining = tightest?.remainingPercent ?? 100;
-                const arcLength = remaining <= 0 ? 0 : Math.max(2.5, remaining);
-                const valueText = tightest
-                  ? formatCompactPercent(remaining)
-                  : account.balance
-                    ? formatCompactBalance(account.balance, locale)
-                    : "";
-                return (
-                  <button
-                    key={account.id}
-                    type="button"
-                    className={css.orbRow}
-                    data-quota-orb-button={account.harnessId}
-                    data-tone={tone}
-                    tabIndex={settingsOpen ? -1 : undefined}
-                    aria-haspopup="dialog"
-                    aria-expanded={popoverOpen}
-                    aria-label={`${account.harnessName} ${t("usage.quota.remaining")} ${valueText}`}
-                    style={
-                      {
-                        "--orb-item-tone": toneCssVar(tone),
-                        "--orb-item-index": index,
-                      } as CSSProperties
-                    }
-                    onClick={handleOrbClick}
-                  >
-                    <span className={css.orbGauge} aria-hidden="true">
-                      <svg className={css.orbRing} viewBox="0 0 28 28">
-                        <circle className={css.orbRingTrack} cx="14" cy="14" r={RING_RADIUS} />
-                        {tightest && arcLength > 0 ? (
-                          <circle
-                            className={css.orbRingArc}
-                            cx="14"
-                            cy="14"
-                            r={RING_RADIUS}
-                            pathLength="100"
-                            strokeDasharray={`${arcLength} 100`}
-                            transform="rotate(-90 14 14)"
-                          />
-                        ) : null}
-                      </svg>
-                      <span className={css.orbIcon}>
-                        <RoleHarnessIcon harnessId={account.harnessId} size={15} />
-                      </span>
-                    </span>
-                    <span className={css.orbValueSlot} aria-hidden={!showValue}>
-                      <span className={css.orbValue}>{valueText}</span>
-                    </span>
-                  </button>
-                );
-              })}
+              {displayedOrbs.map((account) => (
+                <QuotaOrbButton
+                  key={account.id}
+                  account={account}
+                  t={t}
+                  settingsOpen={settingsOpen}
+                  popoverOpen={popoverOpen}
+                  onClick={handleOrbClick}
+                />
+              ))}
+              {allHidden ? (
+                <button
+                  type="button"
+                  className={css.orbRow}
+                  data-quota-orb-manage=""
+                  tabIndex={settingsOpen ? -1 : undefined}
+                  aria-haspopup="dialog"
+                  aria-expanded={popoverOpen}
+                  aria-label={t("opsStrip.orbAllHidden")}
+                  title={t("opsStrip.orbAllHidden")}
+                  onClick={handleManageOrbClick}
+                >
+                  <span className={css.orbGauge}>
+                    <svg className={css.manageOrbRing} viewBox="0 0 28 28" aria-hidden="true">
+                      <circle cx="14" cy="14" r="12.8" />
+                    </svg>
+                    <svg className={css.manageOrbIcon} viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M1.75 8S4.05 3.75 8 3.75 14.25 8 14.25 8 11.95 12.25 8 12.25 1.75 8 1.75 8Z" />
+                      <circle cx="8" cy="8" r="1.9" />
+                      <path d="M2.5 2.5l11 11" />
+                    </svg>
+                  </span>
+                </button>
+              ) : null}
             </div>
 
             {showOverflow ? (
@@ -733,141 +969,23 @@ export function QuotaFloatingOrb({ connection, openSection, t }: QuotaFloatingOr
 
         {popoverOpen
           ? createPortal(
-              <div
-                ref={popoverRef}
-                className={css.popover}
-                data-quota-orb-popover=""
-                role="dialog"
-                aria-label={t("opsStrip.popoverTitle")}
+              <QuotaOrbPopover
+                t={t}
                 style={popoverStyle}
-              >
-                <div className={css.popoverHeader}>
-                  <div className={css.popoverTitleGroup}>
-                    <span className={css.popoverTitle}>{t("opsStrip.popoverTitle")}</span>
-                    <span className={css.popoverHint}>{t("usage.quota.remaining")}</span>
-                  </div>
-                  <div className={css.popoverHeaderActions}>
-                    <button
-                      type="button"
-                      className={css.iconAction}
-                      data-spinning={refreshing || undefined}
-                      aria-label={t("opsStrip.refresh")}
-                      title={t("opsStrip.refresh")}
-                      disabled={refreshing}
-                      onClick={() => runFetch({ refresh: true })}
-                    >
-                      <svg viewBox="0 0 16 16" aria-hidden="true">
-                        <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.61M13.5 2.75v2.75h-2.75" />
-                      </svg>
-                    </button>
-                    <button type="button" className={css.linkAction} onClick={openAccounts}>
-                      <span>{t("opsStrip.manageAccounts")}</span>
-                      <svg className={css.chevron} viewBox="0 0 12 12" aria-hidden="true">
-                        <path d="M4.5 2.75L7.75 6 4.5 9.25" />
-                      </svg>
-                    </button>
-                  </div>
-                </div>
-
-                <div className={css.accountList}>
-                  {accounts.map((account) => {
-                    const detail = accountHeadingDetail(account, duplicateHarnessIds);
-                    return (
-                      <section key={account.id} className={css.accountBlock}>
-                        <div className={css.accountHead}>
-                          <span className={css.accountIcon} aria-hidden="true">
-                            <RoleHarnessIcon harnessId={account.harnessId} size={14} />
-                          </span>
-                          <span className={css.accountName}>{account.harnessName}</span>
-                          {detail ? <span className={css.accountMeta}>{detail}</span> : null}
-                        </div>
-
-                        {account.windows.length > 0 ? (
-                          <div className={css.windowList}>
-                            {account.windows.map((window, index) => {
-                              const resetCountdown =
-                                window.resetsAt === undefined
-                                  ? null
-                                  : formatAccountCreditsCompactCountdown(
-                                      window.resetsAt,
-                                      locale,
-                                      nowMs,
-                                    );
-                              const labelText = window.scopeLabel
-                                ? `${window.scopeLabel} · ${window.label}`
-                                : window.label;
-                              return (
-                                <div
-                                  key={`${window.scopeLabel ?? ""}:${window.label}:${String(index)}`}
-                                  className={css.windowRow}
-                                  data-tone={window.tone}
-                                  style={
-                                    { "--orb-row-tone": toneCssVar(window.tone) } as CSSProperties
-                                  }
-                                >
-                                  <div className={css.windowMeta}>
-                                    <span className={css.windowLabelGroup}>
-                                      <span className={css.windowLabel}>{labelText}</span>
-                                      {resetCountdown ? (
-                                        <span className={css.windowReset}>{resetCountdown}</span>
-                                      ) : null}
-                                    </span>
-                                    <span className={css.windowValue}>
-                                      {window.emptyCap
-                                        ? "—"
-                                        : formatCompactPercent(window.remainingPercent)}
-                                    </span>
-                                  </div>
-                                  <div
-                                    className={css.progressTrack}
-                                    role="progressbar"
-                                    aria-label={`${account.harnessName} ${labelText}`}
-                                    aria-valuemin={0}
-                                    aria-valuemax={100}
-                                    aria-valuenow={Math.round(window.remainingPercent)}
-                                  >
-                                    <span
-                                      className={css.progressFill}
-                                      style={{
-                                        width: window.emptyCap
-                                          ? "0%"
-                                          : `${Math.min(100, Math.max(0, window.remainingPercent))}%`,
-                                      }}
-                                    />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        ) : null}
-
-                        {account.balance ? (
-                          <div className={css.balanceRow}>
-                            <span className={css.windowLabel}>
-                              {account.balance.label ?? t("opsStrip.balance")}
-                            </span>
-                            <span className={css.balanceValue}>
-                              {formatCompactBalance(account.balance, locale)}
-                            </span>
-                          </div>
-                        ) : null}
-                      </section>
-                    );
-                  })}
-                </div>
-
-                <div className={css.popoverFooter}>
-                  <span className={css.dragHint}>{t("opsStrip.orbDragHint")}</span>
-                  <button
-                    type="button"
-                    className={css.muteAction}
-                    data-quota-orb-hide=""
-                    onClick={hideOrb}
-                  >
-                    {t("opsStrip.orbHide")}
-                  </button>
-                </div>
-              </div>,
+                popoverRef={popoverRef}
+                locale={locale}
+                nowMs={nowMs}
+                refreshing={refreshing}
+                enabledAccounts={enabledAccounts}
+                hiddenEntries={hiddenEntries}
+                duplicateHarnessIds={duplicateHarnessIds}
+                allHidden={allHidden}
+                runFetch={runFetch}
+                hideOrb={hideOrb}
+                hideAccount={hideAccount}
+                showAccount={showAccount}
+                openAccounts={openAccounts}
+              />,
               document.body,
             )
           : null}

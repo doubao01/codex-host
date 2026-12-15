@@ -270,6 +270,18 @@ function createFixture(options: {
     localCalls.push("codexhost/executeThreadCommand");
     return { accepted: true };
   });
+  rpc.register("session/modelCatalog", () => {
+    localCalls.push("session/modelCatalog");
+    return {
+      groups: [{ id: "local-only", name: "Local Only", models: [] }],
+      routableProviders: ["local-only"],
+      failures: [],
+    };
+  });
+  rpc.register("codexhost/harness/inspect", () => {
+    localCalls.push("codexhost/harness/inspect");
+    return makeHarnessInspection("local-model", true);
+  });
   rpc.register("commands/execute", () => {
     localCalls.push("commands/execute");
     return undefined;
@@ -416,7 +428,7 @@ it("forwards codexhost/skills/list for remote peer external threads and drafts w
   assert.deepEqual(fx.localCalls, []);
 });
 
-it("discovers commands for submitted Peer Threads and Codex drafts without giving drafts direct execution", async (t) => {
+it("discovers commands for submitted Peer Threads and drafts without giving drafts direct execution", async (t) => {
   const threadCatalog = {
     source: "live",
     commands: [
@@ -500,7 +512,7 @@ it("discovers commands for submitted Peer Threads and Codex drafts without givin
     [{ method: "codexhost/thread/commands/inspect", params: { threadId: "codex-thread" } }],
   );
 
-  // Remote draft: non-Codex draft must NOT call codexhost/harness/commands/inspect.
+  // Remote draft: external Harness draft forwards codexhost/harness/commands/inspect with its harnessId and cwd.
   const created = await fx.rpc.dispatch("session/create", {
     args: {
       request: {
@@ -519,10 +531,15 @@ it("discovers commands for submitted Peer Threads and Codex drafts without givin
     args: { request: { sessionId: draftId } },
   });
   assert.equal(nonCodexDraftResult.ok, true);
-  assert.deepEqual(nonCodexDraftResult.value, { commands: [] });
-  assert.equal(
-    fx.peerCalls.some((call) => call.method === "codexhost/harness/commands/inspect"),
-    false,
+  assert.deepEqual(nonCodexDraftResult.value, draftCatalog);
+  assert.deepEqual(
+    fx.peerCalls.filter((call) => call.method === "codexhost/harness/commands/inspect"),
+    [
+      {
+        method: "codexhost/harness/commands/inspect",
+        params: { harnessId: "claude-code", cwd: "/remote/project" },
+      },
+    ],
   );
 
   // Switching draft to Codex forwards codexhost/harness/commands/inspect with { harnessId: "codex", cwd }.
@@ -537,6 +554,10 @@ it("discovers commands for submitted Peer Threads and Codex drafts without givin
   assert.deepEqual(
     fx.peerCalls.filter((call) => call.method === "codexhost/harness/commands/inspect"),
     [
+      {
+        method: "codexhost/harness/commands/inspect",
+        params: { harnessId: "claude-code", cwd: "/remote/project" },
+      },
       {
         method: "codexhost/harness/commands/inspect",
         params: { harnessId: "codex", cwd: "/remote/project" },
@@ -737,12 +758,16 @@ it("rejects SSH and remote-control sessions without falling back to the Hub", as
   assert.deepEqual(fx.localCalls, []);
 });
 
-it("degrades gracefully on legacy peer -32601, remembers per connection, resets on hello, and reports remote/offline", async (t) => {
+it("degrades gracefully on legacy peer -32601/-32602, remembers per connection, resets on hello, and reports remote/offline", async (t) => {
   let skillsSupported = false;
   let threadCommandsSupported = false;
   let harnessCommandsSupported = false;
+  let legacyCodexOnlyDraftCommands = true;
   const fx = createFixture({
-    onPeerRpc(method) {
+    onPeerRpc(method, params) {
+      if (method === "codexhost/harness/inspect" && params.harnessId === "claude-code") {
+        return makeHarnessInspection("claude-sonnet-4-6", true);
+      }
       if (method === "codexhost/skills/list") {
         if (!skillsSupported) {
           throw new RpcError("remote/request-failed", "Method not found", { hostCode: -32601 });
@@ -780,6 +805,13 @@ it("degrades gracefully on legacy peer -32601, remembers per connection, resets 
       if (method === "codexhost/harness/commands/inspect") {
         if (!harnessCommandsSupported) {
           throw new RpcError("remote/request-failed", "Method not found", { hostCode: -32601 });
+        }
+        if (legacyCodexOnlyDraftCommands && params.harnessId !== "codex") {
+          throw new RpcError(
+            "remote/request-failed",
+            'Client draft command inspection requires harnessId "codex"',
+            { hostCode: -32602 },
+          );
         }
         return {
           source: "live",
@@ -884,6 +916,54 @@ it("degrades gracefully on legacy peer -32601, remembers per connection, resets 
     "skill:draft-recovered",
   );
 
+  // Older peer rejecting non-Codex draft inspection with -32602 degrades cleanly for external drafts
+  // without disabling Codex drafts, then recovers after hello.
+  await fx.rpc.dispatch("session/selectModel", {
+    args: { request: { sessionId: draftId, provider: "claude-code", model: "claude-sonnet-4-6" } },
+  });
+  const legacyExtDraft1 = await fx.rpc.dispatch("codexhost/threadCommands", {
+    args: { request: { sessionId: draftId } },
+  });
+  assert.equal(legacyExtDraft1.ok, true);
+  assert.deepEqual(legacyExtDraft1.value, { commands: [] });
+  const extCountBefore = fx.peerCalls.length;
+  await fx.rpc.dispatch("codexhost/threadCommands", { args: { request: { sessionId: draftId } } });
+  assert.equal(fx.peerCalls.length, extCountBefore);
+
+  await fx.rpc.dispatch("session/selectModel", {
+    args: { request: { sessionId: draftId, provider: "codex", model: "gpt-5.4" } },
+  });
+  const codexStillWorks = await fx.rpc.dispatch("codexhost/threadCommands", {
+    args: { request: { sessionId: draftId } },
+  });
+  assert.equal(codexStillWorks.ok, true);
+  assert.equal(
+    (codexStillWorks.value as { commands: Array<{ id: string }> }).commands[0]?.id,
+    "skill:draft-recovered",
+  );
+
+  legacyCodexOnlyDraftCommands = false;
+  fx.emitPeerUpdate({
+    type: "hello",
+    version: 1,
+    cursor: { epoch: fx.epoch, sequence: 3 },
+    reset: false,
+  });
+  await fx.rpc.dispatch("session/selectModel", {
+    args: { request: { sessionId: draftId, provider: "claude-code", model: "claude-sonnet-4-6" } },
+  });
+  const recoveredExtDraft = await fx.rpc.dispatch("codexhost/threadCommands", {
+    args: { request: { sessionId: draftId } },
+  });
+  assert.equal(recoveredExtDraft.ok, true);
+  assert.equal(
+    (recoveredExtDraft.value as { commands: Array<{ id: string }> }).commands[0]?.id,
+    "skill:draft-recovered",
+  );
+  await fx.rpc.dispatch("session/selectModel", {
+    args: { request: { sessionId: draftId, provider: "codex", model: "gpt-5.4" } },
+  });
+
   // Peer offline throws remote/offline and reflects disconnected state on draft remoteHost projection.
   fx.peerOnline = false;
   fx.emitPeerUpdate({ type: "connection", online: false });
@@ -972,4 +1052,108 @@ it("keeps the local Plan Mode control off Peer Codex even when its snapshot repo
       );
     });
   }
+});
+
+it("routes session/modelCatalog and codexhost/harness/inspect by hostId to the target remote peer", async (t) => {
+  const fx = createFixture({
+    onPeerRpc(method, params) {
+      if (method === "codexhost/harness/plugins/list") {
+        return {
+          plugins: [{ id: "claude-code", name: "Claude Code", version: "1.0.0" }],
+        };
+      }
+      if (method === "codexhost/harness/inspect") {
+        if (params.harnessId === "claude-code") {
+          return {
+            status: "ready",
+            catalog: {
+              defaultModel: { id: "claude-sonnet-4-6" },
+              models: [
+                {
+                  ref: { id: "claude-sonnet-4-6" },
+                  label: "Claude Sonnet 4.6",
+                  supportedThinkingOptionIds: ["high"],
+                },
+              ],
+              thinkingOptions: [{ id: "high", label: "High" }],
+            },
+            permissionModes: {
+              modes: [
+                { id: "default", label: "Default" },
+                { id: "acceptEdits", label: "Accept edits" },
+              ],
+              defaultModeId: "default",
+            },
+            capabilities: {
+              configuration: {
+                selectModel: true,
+                selectThinkingOption: true,
+                selectPermissionMode: true,
+                permissionModeScope: "live",
+              },
+              history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+            },
+          };
+        }
+        return makeHarnessInspection("gpt-5.4", false);
+      }
+      return undefined;
+    },
+  });
+  t.after(() => fx.close());
+  await fx.remote.refresh();
+
+  const catalogRes = await fx.rpc.dispatch("session/modelCatalog", {
+    args: { hostId: fx.peerHostId },
+  });
+  assert.equal(catalogRes.ok, true, catalogRes.ok ? undefined : catalogRes.error.message);
+  if (catalogRes.ok) {
+    const catalog = catalogRes.value as {
+      groups: Array<{ id: string; models: Array<{ id: string }> }>;
+    };
+    assert.deepEqual(
+      catalog.groups.map((g) => g.id),
+      ["codex", "claude-code"],
+    );
+    assert.equal(
+      catalog.groups.find((g) => g.id === "claude-code")?.models[0]?.id,
+      "claude-sonnet-4-6",
+    );
+  }
+  assert.deepEqual(fx.localCalls, []);
+
+  const inspectRes = await fx.rpc.dispatch("codexhost/harness/inspect", {
+    args: { hostId: fx.peerHostId, harnessId: "claude-code", cwd: "/remote/project" },
+  });
+  assert.equal(inspectRes.ok, true, inspectRes.ok ? undefined : inspectRes.error.message);
+  if (inspectRes.ok) {
+    const inspection = inspectRes.value as {
+      status: string;
+      permissionModes?: { modes: Array<{ id: string }> };
+    };
+    assert.equal(inspection.status, "ready");
+    assert.deepEqual(
+      inspection.permissionModes?.modes.map((m) => m.id),
+      ["default", "acceptEdits"],
+    );
+  }
+  const inspectCall = fx.peerCalls.find(
+    (call) => call.method === "codexhost/harness/inspect" && call.params.cwd === "/remote/project",
+  );
+  assert.deepEqual(inspectCall?.params, { harnessId: "claude-code", cwd: "/remote/project" });
+  assert.deepEqual(fx.localCalls, []);
+
+  // Offline / unknown peer rejects with remote/offline without falling back to local.
+  const offlineCatalog = await fx.rpc.dispatch("session/modelCatalog", {
+    args: { hostId: "remote-peer:missing" },
+  });
+  assert.equal(offlineCatalog.ok, false);
+  if (!offlineCatalog.ok) assert.equal(offlineCatalog.error.code, "remote/offline");
+
+  const offlineInspect = await fx.rpc.dispatch("codexhost/harness/inspect", {
+    args: { hostId: "remote-peer:missing", harnessId: "claude-code" },
+  });
+  assert.equal(offlineInspect.ok, false);
+  if (!offlineInspect.ok) assert.equal(offlineInspect.error.code, "remote/offline");
+  assert.deepEqual(fx.localCalls, []);
 });

@@ -68,6 +68,73 @@ function bodyText(content: unknown): string {
     .join("\n");
 }
 
+function isDaemonToolInput(args: unknown, depth = 0): boolean {
+  if (depth > 8) return false;
+  let raw: Record<string, unknown>;
+  if (typeof args === "string") {
+    try {
+      raw = record(JSON.parse(args));
+    } catch {
+      return false;
+    }
+  } else {
+    raw = record(args);
+  }
+  if (raw.IsDaemon === true || raw.isDaemon === true) return true;
+  for (const wrapper of ["input", "arguments", "params", "parameters"] as const) {
+    if (raw[wrapper] !== undefined && isDaemonToolInput(raw[wrapper], depth + 1)) return true;
+  }
+  return false;
+}
+
+function firstText(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return "";
+}
+
+function firstNonEmptyLine(value: string, maxLength: number): string {
+  for (const rawLine of value.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    // Count code points, as the host's other clamps do, so the cut never keeps half of an
+    // emoji's surrogate pair.
+    const characters = Array.from(trimmed);
+    return characters.length <= maxLength
+      ? trimmed
+      : `${characters.slice(0, maxLength - 1).join("")}…`;
+  }
+  return "";
+}
+
+function unwrapSubagentInput(args: unknown, depth = 0): Record<string, unknown> {
+  if (depth > 6) return {};
+  let raw: Record<string, unknown>;
+  if (typeof args === "string") {
+    try {
+      raw = record(JSON.parse(args));
+    } catch {
+      return {};
+    }
+  } else {
+    raw = record(args);
+  }
+  const subagentsList = Array.isArray(raw.Subagents)
+    ? raw.Subagents
+    : Array.isArray(raw.subagents)
+      ? raw.subagents
+      : undefined;
+  const firstSpec = subagentsList && subagentsList.length > 0 ? record(subagentsList[0]) : {};
+  for (const wrapper of ["input", "arguments", "params", "parameters"] as const) {
+    if (raw[wrapper] !== undefined) {
+      const nested = unwrapSubagentInput(raw[wrapper], depth + 1);
+      if (Object.keys(nested).length > 0) return { ...firstSpec, ...raw, ...nested };
+    }
+  }
+  return Object.keys(firstSpec).length > 0 ? { ...raw, ...firstSpec } : raw;
+}
+
 export interface AntigravityElicitationQuestionMapping {
   questionId: string;
   selectKey: string;
@@ -322,6 +389,7 @@ export interface AntigravityToolTrackerOptions {
   parentConfiguration?: SubagentConfiguration;
   emit: (event: HostEvent) => void;
   onSubagentSpawned?: (subagentId: string, item: HostItemSnapshot) => void;
+  readNativeToolOutput?: (toolCallId: string) => string | undefined;
 }
 type ToolEvent = Extract<AntigravityAcpEvent, { type: "tool.call" | "tool.update" }>;
 interface ToolState {
@@ -333,7 +401,69 @@ interface ToolState {
   diffSnapshot?: HostItemSnapshot;
 }
 const uuidPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu;
+const backgroundSubagentOutputPattern = /\bCreated the following subagents?:/iu;
 const succeeded: HostItemOutcome = { status: "succeeded" };
+
+function isSubagentToolName(name: string): boolean {
+  const compact = compactToolName(name);
+  return compact === "invokesubagent" || compact === "sendmessage";
+}
+
+function mergeToolEvent(existing: ToolEvent | undefined, incoming: ToolEvent): ToolEvent {
+  if (!existing) return incoming;
+  return {
+    ...existing,
+    ...Object.fromEntries(Object.entries(incoming).filter(([, value]) => value !== undefined)),
+    ...(incoming.args !== undefined || incoming.rawInput !== undefined
+      ? { args: incoming.args ?? incoming.rawInput }
+      : {}),
+  } as ToolEvent;
+}
+
+function toolFullOutput(tool: ToolEvent): string {
+  return tool.rawOutput === undefined
+    ? bodyText(tool.content)
+    : typeof tool.rawOutput === "string"
+      ? tool.rawOutput
+      : JSON.stringify(tool.rawOutput);
+}
+
+function extractNativeSubagentId(
+  rawOutput: unknown,
+  fullOutput: string,
+  subagentInput: Record<string, unknown>,
+): string | undefined {
+  const result = record(rawOutput);
+  return (
+    uuidPattern.exec(
+      firstText(
+        result.subagent_id,
+        result.agent_id,
+        result.session_id,
+        result.cascade_id,
+        result.conversation_id,
+        result.conversationId,
+        result.subagentId,
+        result.agentId,
+      ),
+    )?.[0] ??
+    uuidPattern.exec(fullOutput)?.[0] ??
+    uuidPattern.exec(
+      firstText(
+        subagentInput.subagent_id,
+        subagentInput.agent_id,
+        subagentInput.session_id,
+        subagentInput.SubagentId,
+        subagentInput.AgentId,
+        subagentInput.SessionId,
+        subagentInput.CascadeId,
+        subagentInput.ConversationId,
+        subagentInput.Recipient,
+        subagentInput.recipient,
+      ),
+    )?.[0]
+  );
+}
 
 export class AntigravityToolTracker {
   #tools = new Map<string, ToolState>();
@@ -343,6 +473,18 @@ export class AntigravityToolTracker {
   rawToolInput(toolCallId: string): unknown {
     const event = this.#tools.get(toolCallId)?.event;
     return event?.args ?? event?.rawInput;
+  }
+
+  needsNativeSubagentLookup(event: ToolEvent): boolean {
+    if (event.status !== "completed") return false;
+    const state = this.#tools.get(event.toolCallId);
+    if (state?.snapshot) return false;
+    const merged = mergeToolEvent(state?.event, event);
+    const name = merged.name ?? merged.title ?? "";
+    if (!isSubagentToolName(name)) return false;
+    const subagentInput = unwrapSubagentInput(merged.args ?? merged.rawInput);
+    const fullOutput = toolFullOutput(merged);
+    return !extractNativeSubagentId(merged.rawOutput, fullOutput, subagentInput);
   }
 
   activeToolItemId(toolCallId: string): HostItemId | undefined {
@@ -359,29 +501,16 @@ export class AntigravityToolTracker {
     if (!state) {
       state = { event, item: null };
       this.#tools.set(event.toolCallId, state);
-    } else
-      state.event = {
-        ...state.event,
-        ...Object.fromEntries(Object.entries(event).filter(([, value]) => value !== undefined)),
-        ...(event.args !== undefined || event.rawInput !== undefined
-          ? { args: event.args ?? event.rawInput }
-          : {}),
-      } as ToolEvent;
+    } else state.event = mergeToolEvent(state.event, event);
     const tool = state.event;
     const name = tool.name ?? tool.title ?? "Tool";
     const itemId = hostItemIdSchema.parse(
       `tool-${this.options.turnId}-${createHash("sha256").update(event.toolCallId).digest("hex").slice(0, 20)}`,
     );
     const args = tool.args ?? tool.rawInput;
-    const input = record(args);
-    const fullOutput =
-      tool.rawOutput === undefined
-        ? bodyText(tool.content)
-        : typeof tool.rawOutput === "string"
-          ? tool.rawOutput
-          : JSON.stringify(tool.rawOutput);
+    let fullOutput = toolFullOutput(tool);
     const limit = this.options.outputLimit ?? 64_000;
-    const output = fullOutput.slice(0, limit);
+    let output = fullOutput.slice(0, limit);
     const terminal = tool.status === "completed" || tool.status === "failed";
     const failed = tool.status === "failed";
     const outcome: HostItemOutcome = failed
@@ -390,12 +519,16 @@ export class AntigravityToolTracker {
           error: { code: "nativeFailure", message: output || `${name} failed`, retryable: false },
         }
       : succeeded;
-    const command = synthesizeAntigravityCommand(
-      tool.kind === "execute" ? "run_command" : name,
-      args,
-      this.options.cwd,
-    );
-    if (command || tool.kind === "execute" || compactToolName(name) === "runcommand") {
+    const compactName = compactToolName(name);
+    const isSchedule = compactName === "schedule";
+    const command = isSchedule
+      ? null
+      : synthesizeAntigravityCommand(
+          tool.kind === "execute" ? "run_command" : name,
+          args,
+          this.options.cwd,
+        );
+    if (!isSchedule && (command || tool.kind === "execute" || compactName === "runcommand")) {
       state.item = {
         type: "commandExecution",
         itemId,
@@ -406,36 +539,83 @@ export class AntigravityToolTracker {
           : {}),
         ...(terminal ? { exitCode: failed ? 1 : 0 } : {}),
       };
-    } else if (["invokesubagent", "sendmessage"].includes(compactToolName(name))) {
-      const result = record(tool.rawOutput);
-      const nativeId =
-        uuidPattern.exec(
-          text(result.subagent_id) ||
-            text(result.agent_id) ||
-            text(result.session_id) ||
-            text(result.cascade_id),
-        )?.[0] ??
-        uuidPattern.exec(fullOutput)?.[0] ??
-        uuidPattern.exec(
-          text(input.subagent_id) || text(input.agent_id) || text(input.session_id),
-        )?.[0];
-      const nativeConfiguration = subagentConfiguration(input);
+    } else if (isSubagentToolName(name)) {
+      const subagentInput = unwrapSubagentInput(args);
+      let nativeId = extractNativeSubagentId(tool.rawOutput, fullOutput, subagentInput);
+      if (!nativeId && terminal && !failed && this.options.readNativeToolOutput) {
+        const fallbackOutput = this.options.readNativeToolOutput(event.toolCallId);
+        if (fallbackOutput) {
+          tool.rawOutput = fallbackOutput;
+          fullOutput = fallbackOutput;
+          output = fullOutput.slice(0, limit);
+          nativeId = extractNativeSubagentId(fallbackOutput, fullOutput, subagentInput);
+        }
+      }
+      const nativeConfiguration = subagentConfiguration(subagentInput);
+      const prompt = firstText(
+        subagentInput.Prompt,
+        subagentInput.prompt,
+        subagentInput.Message,
+        subagentInput.message,
+        subagentInput.Task,
+        subagentInput.task,
+      );
+      const roleLabel = firstText(
+        subagentInput.Role,
+        subagentInput.role,
+        subagentInput.Description,
+        subagentInput.description,
+        subagentInput.Title,
+        subagentInput.title,
+        subagentInput.Name,
+        subagentInput.name,
+      );
+      const typeName = firstText(
+        subagentInput.TypeName,
+        subagentInput.typeName,
+        subagentInput.type_name,
+        subagentInput.subagent_type,
+        subagentInput.subagentType,
+        subagentInput.agent_type,
+        subagentInput.agentType,
+      );
+      const explicitToolTitle =
+        tool.title && compactToolName(tool.title) !== compactName ? tool.title.trim() : "";
+      const promptHeadline = firstNonEmptyLine(prompt, 80);
+      const description =
+        roleLabel || explicitToolTitle || promptHeadline || typeName || "Antigravity Subagent";
+      const subagentRole =
+        typeName && typeName !== description
+          ? typeName
+          : firstText(subagentInput.Role, subagentInput.role) !== description
+            ? firstText(subagentInput.Role, subagentInput.role)
+            : undefined;
+      const backgroundLaunch =
+        subagentInput.run_in_background === true ||
+        subagentInput.RunInBackground === true ||
+        (compactName === "invokesubagent" && backgroundSubagentOutputPattern.test(fullOutput));
+      const continuesInBackground = Boolean(
+        this.options.onSubagentSpawned && nativeId && backgroundLaunch,
+      );
       state.item = {
         type: "subagentDelegation",
         itemId,
         operation: compactToolName(name) === "sendmessage" ? "send" : "spawn",
-        ...(text(input.prompt) || text(input.message)
-          ? { prompt: text(input.prompt) || text(input.message) }
-          : {}),
+        ...(prompt ? { prompt } : {}),
         subagents: [
           {
             subagentId: nativeId ?? event.toolCallId,
             ...(nativeId ? { nativeSubagentId: nativeId } : {}),
-            description: text(input.description) || tool.title || name,
+            description,
+            ...(subagentRole ? { role: subagentRole } : {}),
             ...this.options.parentConfiguration,
             ...nativeConfiguration,
-            background: input.run_in_background === true,
-            status: terminal ? (failed ? "failed" : "completed") : "running",
+            background: backgroundLaunch,
+            status: failed
+              ? "failed"
+              : terminal && !continuesInBackground
+                ? "completed"
+                : "running",
             ...(output ? { resultSummary: output } : {}),
           },
         ],
@@ -586,9 +766,13 @@ export class AntigravityToolTracker {
   detachPending(pendingToolCallIds: ReadonlySet<string> = new Set()): Set<string> {
     const detached = new Set<string>();
     for (const state of this.#tools.values()) {
+      const compactName = compactToolName(state.event.name ?? state.event.title ?? "");
+      const args = state.event.args ?? state.event.rawInput;
       if (
         state.snapshot ||
         state.detached ||
+        compactName === "schedule" ||
+        (state.item?.type === "commandExecution" && isDaemonToolInput(args)) ||
         (state.item?.type !== "commandExecution" &&
           !(
             state.item?.type === "toolExecution" &&
@@ -663,6 +847,7 @@ export function projectReplayedEventsToTurns(params: {
     { turnId: HostTurnId; turn: HostTurnSnapshot; tracker: AntigravityToolTracker } | undefined;
   let userRun = false;
   let textItem: HostItemSnapshot | undefined;
+  let reply: HostItemSnapshot | undefined;
   let sequence = 0;
   let nativeTurnIndex: number | undefined;
   const begin = (boundary?: number, wakeStep?: number) => {
@@ -696,6 +881,7 @@ export function projectReplayedEventsToTurns(params: {
       emit(event) {
         if (event.type === "item.started") {
           textItem = undefined;
+          reply = undefined;
           positions.set(event.item.itemId, turn.items.length);
           turn.items.push({ item: event.item, outcome: succeeded });
         } else if (event.type === "item.completed") {
@@ -705,6 +891,7 @@ export function projectReplayedEventsToTurns(params: {
       },
     });
     textItem = undefined;
+    reply = undefined;
     nativeTurnIndex = boundary;
     active = { turnId, turn, tracker };
     return active;
@@ -726,7 +913,13 @@ export function projectReplayedEventsToTurns(params: {
         : Math.max(turn.completedAtMs, turn.startedAtMs, ms);
   };
   for (const [eventIndex, event] of params.events.entries()) {
-    if (event.type === "history.autonomous") {
+    if (event.type === "history.reply-boundary") {
+      if (reply?.item.type === "agentMessage" && reply.item.text.trim()) {
+        reply.item.phase = "final_answer";
+      }
+      textItem = undefined;
+      reply = undefined;
+    } else if (event.type === "history.autonomous") {
       const started = begin(undefined, event.stepIndex);
       observeTurnTime(started.turn, event, eventIndex);
       userRun = false;
@@ -762,6 +955,7 @@ export function projectReplayedEventsToTurns(params: {
         };
         turn.items.push(textItem);
       }
+      if (type === "agentMessage") reply = textItem;
     } else if (event.type === "tool.call" || event.type === "tool.update") {
       const current = active ?? begin();
       observeTurnTime(current.turn, event, eventIndex);

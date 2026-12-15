@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { JsonObject } from "@codexhost/protocol-core";
 import { hostThreadIdSchema, NATIVE_CODEX_GOAL_METHOD } from "@codexhost/shared-contracts";
 import { ClientChannelHost } from "../src/client-channel-host.js";
+import { DesktopRequestQueue } from "../src/desktop-request-queue.js";
+import { NativeThreadIdleRelease } from "../src/native-thread-idle-release.js";
 import { ClientChannelEvents } from "../src/client-channel-events.js";
 import { officialCodexModelRef } from "../src/official-codex-model-ref.js";
 import {
@@ -104,6 +106,7 @@ it("routes official and external fork, metadata, queue, configuration, command, 
   );
   for (const method of [
     "thread/fork",
+    "thread/inject_items",
     "thread/metadata/update",
     "thread/queue/list",
     "thread/queue/add",
@@ -118,9 +121,19 @@ it("routes official and external fork, metadata, queue, configuration, command, 
       threadId: "official",
       ...(method === "thread/fork"
         ? { lastTurnId: "native-cut", excludeTurns: true }
-        : method === "thread/metadata/update"
-          ? { projectId: "next-project" }
-          : { queuedSubmissionId: "queued" }),
+        : method === "thread/inject_items"
+          ? {
+              items: [
+                {
+                  type: "message",
+                  role: "user",
+                  content: [{ type: "input_text", text: "boundary" }],
+                },
+              ],
+            }
+          : method === "thread/metadata/update"
+            ? { projectId: "next-project" }
+            : { queuedSubmissionId: "queued" }),
     };
     await host.handleClientRequest(method, params);
     expect(request).toHaveBeenLastCalledWith(method, params);
@@ -128,6 +141,9 @@ it("routes official and external fork, metadata, queue, configuration, command, 
     await host.handleClientRequest(method, { ...params, threadId: external });
     expect(submit).toHaveBeenLastCalledWith(method, { ...params, threadId: external }, undefined);
   }
+  expect(
+    await host.handleClientRequest("thread/inject_items", { threadId: "official", items: [{}] }),
+  ).toMatchObject({ error: { code: -32602 } });
   expect(await host.handleClientRequest("thread/fork", {})).toMatchObject({
     error: { code: -32602, message: "threadId is required" },
   });
@@ -358,7 +374,12 @@ it("uses official profiles and waits for settings confirmation; forwards command
           { id: ":workspace", label: "Workspace write", description: "Workspace" },
           { id: CODEX_APPROVE_FOR_ME_MODE, label: "Approve for me" },
           { id: ":read-only", label: "Read only", description: "Read without writing files" },
-          { id: ":danger-full-access", label: "Full access", description: "Unrestricted access" },
+          {
+            id: ":danger-full-access",
+            label: "Full access",
+            description: "Unrestricted access",
+            dangerous: true,
+          },
           { id: ":future-profile", label: "future-profile", description: "Future" },
           { id: "custom-profile", label: "custom-profile", description: "Custom" },
         ],
@@ -574,10 +595,25 @@ it("keeps writer-conflicted snapshots readable and falls back to queue IDs for m
     turns: [],
   };
   let occupied = true;
+  let loaded = false;
+  let expireBetweenReads = false;
+  const idle = new NativeThreadIdleRelease({
+    queue: new DesktopRequestQueue(),
+    isRunning: () => false,
+    canRelease: () => true,
+    unsubscribe: async () => {
+      loaded = false;
+    },
+    diagnose: (error) => {
+      throw error;
+    },
+  });
+  cleanup.push(() => idle.stop());
   let latestStatus: string | undefined;
   const request = vi.fn<NativeClientChannelDependencies["request"]>(
     async (method): Promise<NativeClientReply> => {
-      if (method === "thread/resume")
+      if (method === "thread/resume") {
+        loaded = !occupied;
         return occupied
           ? { error: { code: -32600, message: "thread official already has an active writer" } }
           : {
@@ -588,6 +624,7 @@ it("keeps writer-conflicted snapshots readable and falls back to queue IDs for m
                 activePermissionProfile: { id: ":workspace" },
               },
             };
+      }
       if (method === "thread/read") return { result: { thread } };
       if (method === "thread/turns/list")
         return {
@@ -597,14 +634,16 @@ it("keeps writer-conflicted snapshots readable and falls back to queue IDs for m
           },
         };
       if (method === "thread/queue/list")
-        return {
-          result: {
-            data: [
-              { id: "missing-client-id", input: [] },
-              { id: "with-client-id", input: [], clientUserMessageId: "original-client-id" },
-            ],
-          },
-        };
+        return !loaded
+          ? { error: { code: -32600, message: "Thread is not loaded" } }
+          : {
+              result: {
+                data: [
+                  { id: "missing-client-id", input: [] },
+                  { id: "with-client-id", input: [], clientUserMessageId: "original-client-id" },
+                ],
+              },
+            };
       throw new Error(`Unexpected native method ${method}`);
     },
   );
@@ -629,7 +668,19 @@ it("keeps writer-conflicted snapshots readable and falls back to queue IDs for m
       respondApproval: async () => false,
       respondQuestion: async () => false,
     },
-    native: { events, request, respond: async () => {} },
+    native: {
+      events,
+      request,
+      respond: async () => {},
+      runThreadOperation: async (id, operation, options) => {
+        const result = await idle.runOperation(id, operation, options);
+        if (expireBetweenReads) {
+          expireBetweenReads = false;
+          idle.check();
+        }
+        return result;
+      },
+    },
     submit,
   });
   const readOnly = await host.clientSnapshot("official");
@@ -665,6 +716,14 @@ it("keeps writer-conflicted snapshots readable and falls back to queue IDs for m
     );
     expect(snapshot.queue?.items).toHaveLength(2);
   }
+
+  const clock = vi.spyOn(Date, "now").mockReturnValue(0);
+  cleanup.push(() => clock.mockRestore());
+  idle.configure({ enabled: true, timeoutMinutes: 5 });
+  idle.track("official");
+  clock.mockReturnValue(5 * 60_000);
+  expireBetweenReads = true;
+  expect((await host.clientSnapshot("official")).queue?.items).toHaveLength(2);
 });
 
 it.each(["direct", "queue"])(

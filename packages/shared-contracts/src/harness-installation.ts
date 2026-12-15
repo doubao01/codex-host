@@ -1,4 +1,10 @@
 import { z } from "zod";
+import { CODEX_INSTALLATION_METHOD, codexInstallationParamsSchema } from "./codex-engine.js";
+import {
+  HARNESS_AUTH_METHOD,
+  HARNESS_AUTH_MUTATION_TIMEOUT_MS,
+  harnessAuthParamsSchema,
+} from "./harness-auth.js";
 import { harnessLocalizedTextSchema } from "./harness-presentation.js";
 import { harnessIdSchema } from "./ids.js";
 
@@ -20,6 +26,23 @@ export function harnessInstallationRequestTimeoutMs(
   method: string,
   params: unknown,
 ): number | undefined {
+  if (method === CODEX_INSTALLATION_METHOD) {
+    const parsed = codexInstallationParamsSchema.safeParse(params);
+    if (!parsed.success || parsed.data.action === "check") return;
+    return HARNESS_INSTALLATION_MUTATION_TIMEOUT_MS;
+  }
+  if (method === HARNESS_AUTH_METHOD) {
+    const parsed = harnessAuthParamsSchema.safeParse(params);
+    if (
+      !parsed.success ||
+      parsed.data.action === "status" ||
+      parsed.data.action === "loginStatus" ||
+      parsed.data.action === "loginCancel"
+    ) {
+      return;
+    }
+    return HARNESS_AUTH_MUTATION_TIMEOUT_MS;
+  }
   if (method !== HARNESS_INSTALLATION_METHOD) return;
   const parsed = harnessInstallationParamsSchema.safeParse(params);
   if (!parsed.success || parsed.data.action === "check") return;

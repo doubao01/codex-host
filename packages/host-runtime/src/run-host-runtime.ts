@@ -6,9 +6,14 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
+import { HarnessEnablementStore } from "@codexhost/harness-plugin-files";
 import { UPDATE_RUNTIME_ENV } from "@codexhost/update-manager";
 import { isOpenAiWireFormat } from "@codexhost/shared-contracts";
 
+import {
+  FileDelegationWatchSetStore,
+  defaultDelegationWatchSetDirectory,
+} from "./delegation-watch-set-store.js";
 import { AppServerHost, officialEnvironment, type ModelProviderHost } from "./app-server-host.js";
 import { defaultCodexConfigPath, syncCodexGatewayProvider } from "./codex-config-writer.js";
 import { prepareLocalCodex } from "./native-account-host.js";
@@ -94,6 +99,7 @@ import {
   sharedHostLauncherPath,
   sharedHostDataDirectory,
 } from "./local-shared-host.js";
+import { HarnessAvailabilityCache } from "./availability-cache.js";
 
 const STOCK_CODEX_PATH_ENV = "CODEXHOST_STOCK_CODEX_PATH";
 export const MANAGED_REMOTE_APP_SERVER_PROCESS_TITLE = "codexhost remote app-server listener";
@@ -153,6 +159,21 @@ export function resolveHostRuntimePaths(input: {
   };
 }
 
+function remoteSharedHostLaunch(
+  runtime: string | undefined,
+  environment: NodeJS.ProcessEnv,
+  stockCodex: string,
+) {
+  if (!runtime) throw new Error("Shared Host runtime path is unavailable");
+  return {
+    launcher: sharedHostLauncherPath(runtime, environment),
+    runtime,
+    stockCodex,
+    dataDirectory: sharedHostDataDirectory(environment),
+    ...(environment.CODEX_HOME ? { codexHome: environment.CODEX_HOME } : {}),
+  };
+}
+
 /** New SSH external Threads always require the independent owner, including source launches. */
 export function createRemoteSharedExternalBridge(
   runtime: string | undefined,
@@ -160,16 +181,8 @@ export function createRemoteSharedExternalBridge(
   stockCodex: string,
 ): SharedThreadBridge {
   return new SharedThreadBridge({
-    connect: async () => {
-      if (!runtime) throw new Error("Shared external Host runtime path is unavailable");
-      return connectLocalSharedExternalHost({
-        launcher: sharedHostLauncherPath(runtime, environment),
-        runtime,
-        stockCodex,
-        dataDirectory: sharedHostDataDirectory(environment),
-        ...(environment.CODEX_HOME ? { codexHome: environment.CODEX_HOME } : {}),
-      });
-    },
+    connect: async () =>
+      connectLocalSharedExternalHost(remoteSharedHostLaunch(runtime, environment, stockCodex)),
     delegateCreates: true,
     diagnose: (error) => process.stderr.write(`codexhost shared external Host: ${String(error)}\n`),
   });
@@ -243,6 +256,10 @@ export async function prepareDelegationRuntime(input: {
       path.join(codexhostDataDirectory(input.environment), "peer-delegation-requests"),
     ),
     diagnose: diagnoseWatch,
+    watchSetStore: new FileDelegationWatchSetStore(
+      defaultDelegationWatchSetDirectory(input.environment),
+      diagnoseWatch,
+    ),
     watchStore: new FileDelegationWatchStore(
       defaultDelegationWatchDirectory(input.environment),
       diagnoseWatch,
@@ -392,7 +409,12 @@ async function runWithConsoleControl(
     ? await startClientChannelServer({
         target: host,
         peerDelegation: (params) => registry.handlePeerDelegationChannelRequest(params),
-        peerWatchNudge: (params) => registry.handlePeerWatchNudgeChannelRequest(params),
+        watchSets: registry,
+        peerWatchNudge: (params) => {
+          const result = registry.handlePeerWatchNudgeChannelRequest(params);
+          host.observeRemotePeerEvent(params);
+          return result;
+        },
         environment,
       }).catch((error: unknown) => {
         process.stderr.write(
@@ -511,19 +533,34 @@ export async function runHostRuntime(input: {
             arguments: remoteControlPlan?.officialArguments ?? input.arguments,
             environment: delegationEnvironment,
             diagnosticOutput: process.stderr,
+            authSlotsDir: path.join(codexhostDataDirectory(delegationEnvironment), "auth-slots"),
           });
           const shared = {
             officialRuntimeScope: official.officialRuntimeScope,
+            codexRuntimeControl: official.codexRuntimeControl,
             accountControl: official.accountControl,
+            officialRateLimits: official.accountRateLimits,
+            ...(official.codexAuth ? { codexAuth: official.codexAuth } : {}),
+            subscribeCodexAuthChanged: official.subscribeCodexAuthChanged,
+            broadcastCodexAuthChanged: official.broadcastCodexAuthChanged,
           };
           if (!remoteControlPlan) {
+            const availabilityCache = new HarnessAvailabilityCache(
+              path.join(
+                codexhostDataDirectory(delegationEnvironment),
+                "cache",
+                "harness-availability-v1.json",
+              ),
+            );
             try {
               const host = new AppServerHost({
+                harnessEnablementWritable: process.platform === "win32",
                 ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
                 modelPrices,
 
                 modelProviders,
                 usageStatistics,
+                availabilityCache,
                 ...(process.platform !== "win32"
                   ? {
                       sharedThreads: new SharedThreadBridge({
@@ -543,6 +580,7 @@ export async function runHostRuntime(input: {
                   false,
                   input.hostRuntimeUrl,
                 ),
+                watchRebindRegistry: registry,
                 onDelegationApi,
                 ...announcementOptions,
                 ...(updateCoordinator ? { updateCoordinator } : {}),
@@ -561,17 +599,28 @@ export async function runHostRuntime(input: {
                 registry,
               );
             } finally {
+              await availabilityCache.flush();
               productTelemetry.close();
               await official.close();
             }
           }
           const mappingStore = createProductionExternalThreadStore(delegationEnvironment);
+          const availabilityCache = new HarnessAvailabilityCache(
+            path.join(
+              codexhostDataDirectory(delegationEnvironment),
+              "cache",
+              "harness-availability-v1.json",
+            ),
+          );
           let listener: ReturnType<typeof createRemoteAppServerWebSocketListener> | undefined;
           try {
             await mappingStore.initialize();
             const common = {
+              watchRebindRegistry: registry,
+              harnessEnablementWritable: false,
               stockCodexPath,
               environment: delegationEnvironment,
+              availabilityCache,
               ...shared,
               ...installedHarnessPluginOptions(delegationEnvironment, false, input.hostRuntimeUrl),
               mappingStore,
@@ -582,6 +631,7 @@ export async function runHostRuntime(input: {
               ...(webOpener ? { webOpener } : {}),
               ...(desktopShellOpener ? { desktopShellOpener } : {}),
             };
+            const roomLocks = new Map<string, Promise<unknown>>();
             const host = new AppServerHost({
               ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
               modelPrices,
@@ -589,6 +639,7 @@ export async function runHostRuntime(input: {
               modelProviders,
               usageStatistics,
               ...common,
+              remoteControlGroupRooms: { locks: roomLocks, primary: true },
               arguments: input.arguments,
               // Every Remote Control client shares this backend and Mapping Store.
               onDelegationApi: (api) => registry.register(api, { harnessCatalog: true }),
@@ -604,6 +655,7 @@ export async function runHostRuntime(input: {
                   modelProviders,
                   usageStatistics,
                   ...common,
+                  remoteControlGroupRooms: { locks: roomLocks, primary: false },
                   hostExtensions: host.hostExtensions,
                   arguments: [],
                   desktopInput,
@@ -626,6 +678,7 @@ export async function runHostRuntime(input: {
               registry,
             );
           } finally {
+            await availabilityCache.flush();
             productTelemetry.close();
             try {
               await listener?.close();
@@ -652,6 +705,7 @@ export async function runHostRuntime(input: {
       createHost: async (delegationEnvironment, _onDelegationApi, registry, modelProviders) => {
         const socketPath = remoteAppServerSocketPath(delegationEnvironment, listenUrl);
         const officialPlan = createRemoteOfficialAppServerPlan(input.arguments, socketPath);
+        const shareNative = delegationEnvironment.CODEXHOST_SSH_NATIVE_HOST === "shared";
         const officialRuntimeScope = new OfficialRuntimeScope({
           permanentHome: path.resolve(
             delegationEnvironment.CODEX_HOME ?? path.join(homedir(), ".codex"),
@@ -661,8 +715,14 @@ export async function runHostRuntime(input: {
           // reconnect, so a failed official generation must be replaced here.
           recovery: {},
           createBackend: () =>
-            delegationEnvironment.CODEXHOST_SSH_NATIVE_HOST === "shared"
-              ? sharedNativeBackend(sharedHostDataDirectory(delegationEnvironment))
+            shareNative
+              ? sharedNativeBackend(
+                  remoteSharedHostLaunch(
+                    maintenanceRuntimePath,
+                    delegationEnvironment,
+                    stockCodexPath,
+                  ),
+                )
               : createOwnedUnixBackend({
                   stockCodexPath,
                   arguments: officialPlan.listenerArguments,
@@ -680,6 +740,13 @@ export async function runHostRuntime(input: {
         }));
         const mappingStore = createProductionExternalThreadStore(delegationEnvironment);
         await mappingStore.initialize();
+        const availabilityCache = new HarnessAvailabilityCache(
+          path.join(
+            codexhostDataDirectory(delegationEnvironment),
+            "cache",
+            "harness-availability-v1.json",
+          ),
+        );
         const sharedOwner = new SharedThreadOwner();
         let sharedDelegation: DelegationControlRegistration | undefined;
         const externalHost = new AppServerHost({
@@ -688,6 +755,7 @@ export async function runHostRuntime(input: {
 
           modelProviders,
           usageStatistics,
+          availabilityCache,
           stockCodexPath,
           arguments: [],
           environment: delegationEnvironment,
@@ -695,6 +763,10 @@ export async function runHostRuntime(input: {
           desktopOutput: sharedOwner.output,
           diagnosticOutput: process.stderr,
           externalOnly: true,
+          harnessEnablementWritable: false,
+          sharedHarnessEnablement: new HarnessEnablementStore({
+            CODEXHOST_DATA_DIR: sharedHostDataDirectory(delegationEnvironment),
+          }),
           ...announcementOptions,
           sharedThreads: createRemoteSharedExternalBridge(
             maintenanceRuntimePath,
@@ -727,6 +799,7 @@ export async function runHostRuntime(input: {
 
               modelProviders,
               usageStatistics,
+              availabilityCache,
               ...(sharedDelegation ? { sharedDelegation } : {}),
               hostExtensions: externalHost.hostExtensions,
               sharedThreads: new SharedThreadBridge({
@@ -746,6 +819,7 @@ export async function runHostRuntime(input: {
               mappingStore,
               closeMappingStoreOnExit: false,
               officialRuntimeScope,
+              listenerOwnsOfficialStartup: shareNative,
               accountControl,
               onDelegationApi: (api) => registry.register(api),
               ...announcementOptions,
@@ -780,20 +854,21 @@ export async function runHostRuntime(input: {
           );
           // Also covers a loss reported while the directory was being prepared.
           if (supervisorLost) return 0;
-          // Native Codex failure never closes this listener: external Harness
-          // sessions stay alive while the Scope restarts the official generation.
-          await officialRuntimeScope.start().catch(() => {
-            officialRuntimeScope.gate.unavailable();
-          });
-          if (supervisorLost) return 0;
           await listener.listen();
           await sharedListener.listen();
+          if (supervisorLost) return 0;
           process.title = MANAGED_REMOTE_APP_SERVER_PROCESS_TITLE;
           process.once("SIGINT", stop);
           process.once("SIGTERM", stop);
+          // The Shim waits for the sockets. A cold shared Host can take longer
+          // than that deadline, so let the Scope gate and retry native work.
+          void officialRuntimeScope.start().catch(() => {
+            officialRuntimeScope.gate.unavailable();
+          });
           await listener.closed;
           return 0;
         } finally {
+          await availabilityCache.flush();
           productTelemetry.close();
           supervisor.close();
           process.removeListener("SIGINT", stop);

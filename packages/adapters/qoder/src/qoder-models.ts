@@ -152,8 +152,6 @@ export function parseQoderModelCatalog(rawModels?: unknown[]): HarnessModelCatal
   const seenRefs = new Set<string>();
   const allThinkingOptions = new Map<HarnessThinkingOptionId, HarnessThinkingOption>();
   let nativeDefault: HarnessModelRef | undefined;
-  let nativeDefaultEffortId: HarnessThinkingOptionId | undefined;
-  let firstModelEffortId: HarnessThinkingOptionId | undefined;
 
   if (Array.isArray(rawModels)) {
     for (const item of rawModels) {
@@ -175,7 +173,18 @@ export function parseQoderModelCatalog(rawModels?: unknown[]): HarnessModelCatal
             : typeof raw.name === "string" && raw.name.trim().length > 0
               ? raw.name.trim()
               : value;
-        const label = labelCandidate.slice(0, HARNESS_MODEL_LABEL_MAX_LENGTH);
+        let rateSuffix = "";
+        if (raw.isFree === true) {
+          rateSuffix = " · Free";
+        } else if (
+          typeof raw.priceFactor === "number" &&
+          Number.isFinite(raw.priceFactor) &&
+          raw.priceFactor >= 0
+        ) {
+          rateSuffix = ` · ${raw.priceFactor}x`;
+        }
+        const label =
+          labelCandidate.slice(0, HARNESS_MODEL_LABEL_MAX_LENGTH - rateSuffix.length) + rateSuffix;
 
         const { supportedEffortIds, defaultEffortId } = extractModelEfforts(raw);
         for (const effortId of supportedEffortIds) {
@@ -189,15 +198,18 @@ export function parseQoderModelCatalog(rawModels?: unknown[]): HarnessModelCatal
             ref,
             label,
             ...(supportedEffortIds.length > 0
-              ? { supportedThinkingOptionIds: supportedEffortIds }
+              ? {
+                  supportedThinkingOptionIds: defaultEffortId
+                    ? [
+                        defaultEffortId,
+                        ...supportedEffortIds.filter((id) => id !== defaultEffortId),
+                      ]
+                    : supportedEffortIds,
+                }
               : {}),
           });
-          if (models.length === 1 && defaultEffortId) {
-            firstModelEffortId = defaultEffortId;
-          }
           if (!nativeDefault && raw.isDefault === true) {
             nativeDefault = ref;
-            if (defaultEffortId) nativeDefaultEffortId = defaultEffortId;
           }
         }
       }
@@ -214,17 +226,9 @@ export function parseQoderModelCatalog(rawModels?: unknown[]): HarnessModelCatal
     return a.id.localeCompare(b.id);
   });
 
-  let defaultThinkingOptionId: HarnessThinkingOptionId | undefined =
-    nativeDefaultEffortId ?? firstModelEffortId;
-  if (!defaultThinkingOptionId && sortedThinkingOptions.length > 0) {
-    if (sortedThinkingOptions.some((o) => o.id === "medium")) {
-      defaultThinkingOptionId = harnessThinkingOptionIdSchema.parse("medium");
-    } else {
-      defaultThinkingOptionId =
-        sortedThinkingOptions.find((o) => o.id !== "off" && o.id !== "none")?.id ??
-        sortedThinkingOptions[0]?.id;
-    }
-  }
+  const modelDefaults = new Set(models.map((model) => model.supportedThinkingOptionIds?.[0]));
+  const defaultThinkingOptionId =
+    modelDefaults.size === 1 ? models[0]?.supportedThinkingOptionIds?.[0] : undefined;
 
   return harnessModelCatalogSchema.parse({
     models,
@@ -241,9 +245,49 @@ export function qoderAvailableThinkingOptions(
   if (!catalog) return undefined;
   const supported = catalogModelForRef(catalog, model)?.supportedThinkingOptionIds;
   if (!supported || supported.length === 0) return undefined;
-  const options = supported.flatMap((id) => {
-    const option = catalog.thinkingOptions.find((candidate) => candidate.id === id);
-    return option ? [option] : [];
-  });
+  const options = catalog.thinkingOptions.filter(({ id }) => supported.includes(id));
   return options.length > 0 ? options : undefined;
+}
+
+function positiveContextWindow(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function defaultContextConfigWindow(contextConfig: unknown): number | undefined {
+  if (!contextConfig || typeof contextConfig !== "object" || Array.isArray(contextConfig)) {
+    return undefined;
+  }
+  for (const entry of Object.values(contextConfig as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const raw = entry as Record<string, unknown>;
+    if (raw.is_default === true) {
+      const window = positiveContextWindow(raw.token_count);
+      if (window !== undefined) return window;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts per-model fallback context windows from raw `getAvailableModels()` entries.
+ * Prefers `defaultContextWindow`, then the default `context_config` tier, then `maxInputTokens`.
+ */
+export function parseQoderModelContextWindows(rawModels?: unknown[]): Record<string, number> {
+  const windows: Record<string, number> = Object.create(null) as Record<string, number>;
+  if (!Array.isArray(rawModels)) return windows;
+  for (const item of rawModels) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const raw = item as Record<string, unknown>;
+    const window =
+      positiveContextWindow(raw.defaultContextWindow) ??
+      defaultContextConfigWindow(raw.context_config) ??
+      positiveContextWindow(raw.maxInputTokens);
+    if (window === undefined) continue;
+    for (const key of [raw.value, raw.modelId, raw.id]) {
+      if (typeof key === "string" && key.length > 0 && windows[key] === undefined) {
+        windows[key] = window;
+      }
+    }
+  }
+  return windows;
 }

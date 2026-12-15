@@ -30,7 +30,7 @@ import { MermaidBlock, type MermaidLabels } from "./MermaidBlock.tsx";
 import { parseFileLink } from "./file-link.ts";
 import { linkContextMenuProps } from "./link-context-menu.ts";
 import { freshImageUrl, nextImageLoad } from "./image-load.ts";
-import { renderTexToReact } from "./katex.tsx";
+import { LazyKatexMath } from "./lazy-katex.tsx";
 import { LinkIconMedium, classifyLinkPath } from "../LinkIcon.tsx";
 import { useMarkdownDelegate } from "./MarkdownDelegate.tsx";
 import {
@@ -40,7 +40,7 @@ import {
   withLeadingGlyph,
 } from "./MarkdownAnchor.tsx";
 import { HoverCard } from "../HoverCard.tsx";
-import { responseAnnotationIndex } from "@codexhost/shared-contracts";
+import { responseAnnotationIndex } from "@codexhost/shared-contracts/annotations";
 import { ResponseAnnotationLabel } from "../ResponseAnnotation.tsx";
 import type { ResponseAnnotationLabels, ResponseAnnotationView } from "../ResponseAnnotation.tsx";
 import { ImageLightbox } from "../ImageLightbox.tsx";
@@ -530,9 +530,9 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
     case "code":
       return renderCode(node, key, context);
     case "math":
-      return <Fragment key={key}>{renderTexToReact(node.value, true)}</Fragment>;
+      return <LazyKatexMath key={key} value={node.value} displayMode={true} />;
     case "inlineMath":
-      return <Fragment key={key}>{renderTexToReact(node.value, false)}</Fragment>;
+      return <LazyKatexMath key={key} value={node.value} displayMode={false} />;
     case "list":
       return renderList(node, key, context);
     case "listItem":
@@ -606,7 +606,7 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
   if (!context.streaming && lang === "math") {
     // ```math fences render as display TeX once settled (rehype-katex parity);
     // its text extraction saw the code block's trailing newline.
-    return <Fragment key={key}>{renderTexToReact(`${node.value}\n`, true)}</Fragment>;
+    return <LazyKatexMath key={key} value={`${node.value}\n`} displayMode={true} />;
   }
   const source = (
     <MarkdownCodeBlock
@@ -697,6 +697,27 @@ function renderListItem(
   );
 }
 
+function WideTableScroll({
+  className,
+  children,
+}: {
+  readonly className: string;
+  readonly children: ReactNode;
+}): ReactNode {
+  const { registerWideTable } = useMarkdownDelegate();
+  const ref = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (element === null || registerWideTable === undefined) return;
+    return registerWideTable(element);
+  }, [registerWideTable]);
+  return (
+    <div ref={ref} className={className} tabIndex={0}>
+      {children}
+    </div>
+  );
+}
+
 function renderTable(node: Md.Table, key: Key, context: MarkdownRenderContext): ReactNode {
   const align = node.align ?? null;
   const [headRow, ...bodyRows] = node.children;
@@ -707,24 +728,30 @@ function renderTable(node: Md.Table, key: Key, context: MarkdownRenderContext): 
   // column. Narrower tables — and any table inside a blockquote — fill the
   // column and wrap instead (deepsuite chat TableWrapper parity).
   const wide = columns >= 4 && context.inBlockquote !== true;
-  return (
+  const table = (
+    <table>
+      {headRow !== undefined && <thead>{renderTableRow(headRow, "th", align, 0, context)}</thead>}
+      {bodyRows.length > 0 && (
+        <tbody>
+          {bodyRows.map((row, index) => renderTableRow(row, "td", align, index + 1, context))}
+        </tbody>
+      )}
+    </table>
+  );
+  if (wide) {
     // Wide tables rest with overflow-x hidden (the hover-revealed bar in
     // MarkdownText.module.css), which drops Chromium's implicit scroller
     // focusability — the explicit tabindex keeps them keyboard-reachable,
     // and :focus-visible restores scrolling.
-    <div
-      key={key}
-      className={clsx(css.tableScroll, wide ? "md-table-wide" : css.tableFill)}
-      tabIndex={wide ? 0 : undefined}
-    >
-      <table>
-        {headRow !== undefined && <thead>{renderTableRow(headRow, "th", align, 0, context)}</thead>}
-        {bodyRows.length > 0 && (
-          <tbody>
-            {bodyRows.map((row, index) => renderTableRow(row, "td", align, index + 1, context))}
-          </tbody>
-        )}
-      </table>
+    return (
+      <WideTableScroll key={key} className={clsx(css.tableScroll, "md-table-wide")}>
+        {table}
+      </WideTableScroll>
+    );
+  }
+  return (
+    <div key={key} className={clsx(css.tableScroll, css.tableFill)}>
+      {table}
     </div>
   );
 }
@@ -849,7 +876,7 @@ function MarkdownFileLink({
   children,
 }: {
   readonly href: string;
-  readonly file: { path: string; line?: number };
+  readonly file: { path: string; line?: number; endLine?: number };
   readonly glyph: boolean;
   readonly children: ReactNode[];
 }): ReactNode {
@@ -870,6 +897,11 @@ function MarkdownFileLink({
       tabIndex={0}
       className={clsx(css.fileMention, css.fileLink)}
       title={src === undefined ? file.path : undefined}
+      data-file-path={src === undefined ? file.path : undefined}
+      data-file-line={src === undefined && file.line !== undefined ? String(file.line) : undefined}
+      data-file-end-line={
+        src === undefined && file.endLine !== undefined ? String(file.endLine) : undefined
+      }
       {...linkContextMenuProps(onLinkContextMenu, { kind: "file", href, ...file })}
       onClick={(event) => {
         if (event.currentTarget.ownerDocument.getSelection()?.isCollapsed === false) return;
