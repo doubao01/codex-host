@@ -333,7 +333,7 @@ export function installRendererSettingsLifecycle(
       nextPluginPages,
       options.getDelegationClient ?? (() => null),
       options.getMobileWebClient ?? options.getUpdateClient ?? (() => null),
-      undefined,
+      { onCodexLiveAccountMutated: handleCodexLiveAccountMutated },
       options.getModelProviderClient ?? (() => null),
     );
     const nextShell = installRendererSettingsShell(definitions, messages, ownerWindow.document, {

@@ -700,16 +700,31 @@ export async function runHostRuntime(input: {
           // The listener outlives Desktop connections and Shim reuses it on
           // reconnect, so a failed official generation must be replaced here.
           recovery: {},
-          createBackend: () =>
-            delegationEnvironment.CODEXHOST_SSH_NATIVE_HOST === "shared"
-              ? sharedNativeBackend(sharedHostDataDirectory(delegationEnvironment))
-              : createOwnedUnixBackend({
-                  stockCodexPath,
-                  arguments: officialPlan.listenerArguments,
-                  socketPath: officialPlan.socketPath,
-                  environment: officialEnvironment(delegationEnvironment),
-                  diagnosticOutput: process.stderr,
-                }),
+          createBackend: () => {
+            const sharedRuntimePath = maintenanceRuntimePath ?? hostRuntimePath;
+            if (delegationEnvironment.CODEXHOST_SSH_NATIVE_HOST === "shared") {
+              if (!sharedRuntimePath) {
+                throw new Error("Shared native Host runtime path is unavailable");
+              }
+              return sharedNativeBackend({
+                launcher: sharedHostLauncherPath(sharedRuntimePath, delegationEnvironment),
+                runtime: sharedRuntimePath,
+                stockCodex: stockCodexPath,
+                dataDirectory: sharedHostDataDirectory(delegationEnvironment),
+                ...(delegationEnvironment.CODEX_HOME
+                  ? { codexHome: delegationEnvironment.CODEX_HOME }
+                  : {}),
+                environment: delegationEnvironment,
+              });
+            }
+            return createOwnedUnixBackend({
+              stockCodexPath,
+              arguments: officialPlan.listenerArguments,
+              socketPath: officialPlan.socketPath,
+              environment: officialEnvironment(delegationEnvironment),
+              diagnosticOutput: process.stderr,
+            });
+          },
         });
         const accountControl = new SingleNativeCodexAccount(() => ({
           version: 2,
