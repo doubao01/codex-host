@@ -684,6 +684,7 @@ describe("Renderer fixed Model request client", () => {
       "addModelPoolEntry",
       "checkUpdate",
       "codexInstallation",
+      "consumeCodexResetCredit",
       "credentialImports",
       "disableHostExtension",
       "enableHostExtension",
@@ -703,6 +704,7 @@ describe("Renderer fixed Model request client", () => {
       "getMacOsSigningStatus",
       "getReleaseAnnouncement",
       "handoffThread",
+      "harnessAuth",
       "hasDesktopThread",
       "importHarnessSession",
       "inspectCodexAccountUsage",
@@ -776,6 +778,7 @@ describe("Renderer fixed Model request client", () => {
       "subscribeHostExtensionsChanged",
       "subscribeRolesChanged",
       "subscribeSkillsChanged",
+      "subscribeThreadTreeChanged",
       "subscribeThreadUsage",
       "testModelProvider",
       "uninstallHostExtension",
@@ -1542,6 +1545,15 @@ describe("Renderer fixed Model request client", () => {
     capturedHandler?.({ method: "codexhost/groups/changed", params: {} });
     expect(received).toEqual([{ roomId: "room-7" }, {}]);
     unsubscribe?.();
+
+    let treeChanged = 0;
+    const unsubscribeTree = client.subscribeThreadTreeChanged?.(() => {
+      treeChanged += 1;
+    });
+    capturedHandler?.({ method: "codexhost/thread/tree/changed", params: {} });
+    capturedHandler?.({ method: "codexhost/groups/changed", params: {} });
+    expect(treeChanged).toBe(1);
+    unsubscribeTree?.();
   });
 
   it("reads Desktop thread route presence and attached Side Chat source without conflating plain forks", async () => {

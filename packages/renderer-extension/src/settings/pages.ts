@@ -64,7 +64,11 @@ import {
   openReleaseAnnouncementDialog,
   type ReleaseAnnouncementDialogHandle,
 } from "./release-announcement-dialog.js";
-import { createAccountsSettingsPage, type RendererCodexAccountClient } from "./accounts-page.js";
+import {
+  createAccountsSettingsPage,
+  type AccountsSettingsPageOptions,
+  type RendererCodexAccountClient,
+} from "./accounts-page.js";
 import { createDelegationSettingsPage, type RendererDelegationClient } from "./delegation-page.js";
 import {
   createHarnessSchedulesPage,
@@ -1184,6 +1188,7 @@ export function createDefaultRendererSettingsPages(
   pluginPages?: RendererSettingsPluginPagesSource,
   getDelegationClient: () => RendererDelegationClient | null = () => null,
   getMobileWebClient: () => RendererMobileWebClient | null = getUpdateClient,
+  accountsOptions?: AccountsSettingsPageOptions,
   getModelProviderClient: () => RendererModelProviderClient | null = () => null,
 ): readonly RendererSettingsPageDefinition[] {
   return Object.freeze([
@@ -1193,7 +1198,7 @@ export function createDefaultRendererSettingsPages(
     createDesktopExtensionsSettingsPage(messages, getDesktopExtensionsClient, pluginPages),
     createMobileWebPage(messages, getMobileWebClient),
     createRemoteConnectionsPage(messages, getRemoteConnections),
-    createAccountsSettingsPage(messages, getAccountClient),
+    createAccountsSettingsPage(messages, getAccountClient, getDiagnostics, accountsOptions),
     createDelegationSettingsPage(messages, getDiagnostics, getDelegationClient),
     ...(harnessSchedules ? [createHarnessSchedulesPage(messages, harnessSchedules)] : []),
     createSessionImportSettingsPage(
@@ -1229,6 +1234,7 @@ export function createDefaultRendererSettingsRegistry(
   getDesktopExtensionsClient?: () => RendererDesktopExtensionsClient | null,
   getDelegationClient?: () => RendererDelegationClient | null,
   getMobileWebClient?: () => RendererMobileWebClient | null,
+  accountsOptions?: AccountsSettingsPageOptions,
   getModelProviderClient?: () => RendererModelProviderClient | null,
 ): RendererSettingsPageRegistry {
   return createRendererSettingsPageRegistry(
@@ -1248,11 +1254,12 @@ export function createDefaultRendererSettingsRegistry(
       undefined,
       getDelegationClient,
       getMobileWebClient ?? getUpdateClient,
+      accountsOptions,
       getModelProviderClient,
     ),
   );
 }
 
-export type { RendererCodexAccountClient } from "./accounts-page.js";
+export type { AccountsSettingsPageOptions, RendererCodexAccountClient } from "./accounts-page.js";
 export type { RendererDelegationClient } from "./delegation-page.js";
 export type { RendererDesktopExtensionsClient } from "./desktop-extensions-page.js";

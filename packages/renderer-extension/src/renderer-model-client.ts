@@ -32,6 +32,8 @@ import {
   GROUPS_GET_METHOD,
   GROUPS_INSPECT_CWD_METHOD,
   GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
+  GROUPS_INSPECT_USAGE_METHOD,
+  GROUPS_COMPACT_MEMBER_METHOD,
   GROUPS_LIST_METHOD,
   GROUPS_POST_MESSAGE_METHOD,
   GROUPS_READ_MEMORY_METHOD,
@@ -76,11 +78,16 @@ import {
   type RuntimeStatus,
 } from "@codexhost/shared-contracts";
 import {
+  CODEX_RESET_CREDITS_CONSUME_METHOD,
   CODEX_STATUS_METHOD,
+  codexResetCreditsConsumeParamsSchema,
+  codexResetCreditsConsumeResultSchema,
   codexStatusParamsSchema,
   codexStatusResultSchema,
   type CodexInstallationParams,
   type CodexInstallationState,
+  type CodexResetCreditsConsumeParams,
+  type CodexResetCreditsConsumeResult,
   type CodexStatusParams,
   type CodexStatusResult,
   type HarnessInstallationParams,
@@ -276,10 +283,16 @@ import {
   credentialImportsParamsSchema,
   credentialImportsResultSchema,
   HARNESS_ACCOUNTS_CHANGED_METHOD,
+  HARNESS_AUTH_METHOD,
+  HARNESS_AUTH_MUTATION_TIMEOUT_MS,
   harnessAccountsChangedSchema,
+  harnessAuthParamsSchema,
+  harnessAuthStatusSchema,
   type CredentialImportsRequest,
   type CredentialImportsResult,
   type HarnessAccountsChanged,
+  type HarnessAuthParams,
+  type HarnessAuthStatus,
 } from "@codexhost/shared-contracts";
 
 export { HARNESS_ACCOUNTS_CHANGED_METHOD };
@@ -298,6 +311,7 @@ export const THREAD_PERMISSION_MODE_SELECT_METHOD = "codexhost/thread/permission
 export const THREAD_OWNERSHIP_LIST_METHOD = "codexhost/thread/ownership/list";
 export const THREAD_USAGE_INSPECT_METHOD = "codexhost/thread/usage/inspect";
 export const THREAD_USAGE_UPDATED_METHOD = "codexhost/thread/usage/updated";
+export const THREAD_TREE_CHANGED_METHOD = "codexhost/thread/tree/changed";
 export const THREAD_TOKEN_USAGE_UPDATED_METHOD = "thread/tokenUsage/updated";
 /**
  * Desktop filters custom usage notifications before native manager callbacks;
@@ -522,6 +536,9 @@ export interface RendererModelClient extends Partial<RendererSessionImportClient
   ): Promise<WebConnectDevicesRequestResult>;
   openDesktopShell?(): Promise<DesktopShellOpenResult>;
   inspectCodexAccountUsage?(input: CodexAccountUsageParams): Promise<CodexAccountUsageResult>;
+  consumeCodexResetCredit?(
+    input: CodexResetCreditsConsumeParams,
+  ): Promise<CodexResetCreditsConsumeResult>;
   listHarnessAccountSources?(): Promise<HarnessAccountSourceListResult>;
   inspectHarnessAccount?(input: HarnessAccountInspectParams): Promise<HarnessAccountInspectResult>;
   listHarnessAccounts?(input?: HarnessAccountListParams): Promise<HarnessAccountListResult>;
@@ -529,6 +546,7 @@ export interface RendererModelClient extends Partial<RendererSessionImportClient
     request: CredentialImportsRequest,
     targetHarnessId?: string,
   ): Promise<CredentialImportsResult>;
+  harnessAuth?(params: HarnessAuthParams): Promise<HarnessAuthStatus>;
   listCodexAccounts(): Promise<CodexAccountListResult>;
   refreshCodexAccounts(): Promise<CodexAccountListResult>;
   subscribeCodexAccounts?(listener: (state: CodexAccountChanged) => void): () => void;
@@ -540,6 +558,7 @@ export interface RendererModelClient extends Partial<RendererSessionImportClient
   ): Promise<T>;
   subscribeGroupsChanged?(listener: (params: { roomId?: string }) => void): () => void;
   subscribeRolesChanged?(listener: () => void): () => void;
+  subscribeThreadTreeChanged?(listener: () => void): () => void;
 }
 
 /**
@@ -1455,6 +1474,15 @@ export function createRendererModelClient(
       );
       return codexAccountUsageResultSchema.parse(result);
     },
+    async consumeCodexResetCredit(
+      input: CodexResetCreditsConsumeParams,
+    ): Promise<CodexResetCreditsConsumeResult> {
+      const result = await manager.sendRequest(
+        CODEX_RESET_CREDITS_CONSUME_METHOD,
+        codexResetCreditsConsumeParamsSchema.parse(input),
+      );
+      return codexResetCreditsConsumeResultSchema.parse(result);
+    },
     async listHarnessAccountSources(): Promise<HarnessAccountSourceListResult> {
       return harnessAccountSourceListResultSchema.parse(
         await manager.sendRequest(HARNESS_ACCOUNT_SOURCES_METHOD, {}),
@@ -1480,6 +1508,20 @@ export function createRendererModelClient(
           credentialImportsParamsSchema.parse({ request, targetHarnessId }),
         ),
       );
+    },
+    async harnessAuth(params: HarnessAuthParams): Promise<HarnessAuthStatus> {
+      const parsed = harnessAuthParamsSchema.parse(params);
+      const isReadOnly =
+        parsed.action === "status" ||
+        parsed.action === "loginStatus" ||
+        parsed.action === "loginCancel";
+      const result = isReadOnly
+        ? await manager.sendRequest(HARNESS_AUTH_METHOD, parsed)
+        : await manager.sendRequest(HARNESS_AUTH_METHOD, parsed, {
+            priority: "interactive",
+            timeoutMs: HARNESS_AUTH_MUTATION_TIMEOUT_MS,
+          });
+      return harnessAuthStatusSchema.parse(result);
     },
     async listHarnessAccounts(
       input: HarnessAccountListParams = {},
@@ -1552,6 +1594,14 @@ export function createRendererModelClient(
         listener();
       });
     },
+    subscribeThreadTreeChanged(listener: () => void): () => void {
+      const notifications = notificationTarget(source);
+      if (!notifications?.addNotificationCallback) return () => {};
+      return notifications.addNotificationCallback(THREAD_TREE_CHANGED_METHOD, (notification) => {
+        if (!isRecord(notification) || notification.method !== THREAD_TREE_CHANGED_METHOD) return;
+        listener();
+      });
+    },
   });
 }
 
@@ -1573,6 +1623,8 @@ const ALLOWED_DESKTOP_SURFACE_METHODS: ReadonlySet<string> = new Set([
   GROUPS_INSPECT_CWD_METHOD,
   GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
   GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
+  GROUPS_INSPECT_USAGE_METHOD,
+  GROUPS_COMPACT_MEMBER_METHOD,
   HARNESS_INSPECT_METHOD,
   ROLES_LIST_METHOD,
   ROLES_GET_METHOD,

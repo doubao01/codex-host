@@ -183,6 +183,7 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
       undefined,
       () => modelClient,
       undefined,
+      undefined,
       () => modelClient,
     ),
     resourcesPage(messages, modelClient),

@@ -33,6 +33,7 @@ function protoField(field: number, value: string | Buffer): Buffer {
 }
 
 const HOST_WAIT_TIMEOUT_MS = process.platform === "win32" ? 10_000 : 5_000;
+const TURN_SETTLE_TIMEOUT_MS = process.platform === "win32" ? 15_000 : 5_000;
 
 function seedHistory(file: string, label: string): void {
   const db = new DatabaseSync(file);
@@ -53,13 +54,6 @@ function seedHistory(file: string, label: string): void {
     db.close();
   }
 }
-
-/**
- * Waiting window for a Turn to settle. The sparse case replays 594 history rows
- * through SQLite, which takes noticeably longer on Windows, and vi.waitFor's
- * 1 s default is not enough there. The assertion itself is unchanged.
- */
-const TURN_SETTLE_TIMEOUT_MS = process.platform === "win32" ? 15_000 : 5_000;
 
 it.each([
   { boundary: 2, occupied: 2, next: 3 },
@@ -168,7 +162,7 @@ it.each([
             expect(fixture.collector.messages.slice(offset)).toEqual(
               expect.arrayContaining([expect.objectContaining({ method: "turn/completed" })]),
             ),
-          { timeout: TURN_SETTLE_TIMEOUT_MS },
+          { timeout: TURN_SETTLE_TIMEOUT_MS }
         );
         expect(
           fixture.collector.messages
@@ -889,7 +883,8 @@ it("preserves and reconciles a pending Turn across an interleaved autonomous wak
     const afterAData = (afterA.result as { data: Array<{ id: string }> }).data;
     expect(afterAData).toHaveLength(3);
     expect(afterAData[0]?.id).toBe(turnM);
-    expect(afterAData[2]?.id).toBe(turnA);
+    expect(afterAData[2]).toMatchObject({ id: turnA, status: "completed" });
+    expect(afterAData[2]).not.toHaveProperty("codexhostTurnOutcome");
     const wakeTurnId = afterAData[1]?.id;
 
     // Next: Turn A2 completes as identityPending without a native row yet, then Turn B commits and maps.
