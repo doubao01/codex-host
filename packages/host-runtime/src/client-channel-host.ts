@@ -17,6 +17,7 @@ import {
   clientThreadSnapshotSchema,
   threadTitleInputSchema,
   clientProjectlessWorkspaceSchema,
+  clientWorkspaceReadCapabilitiesSchema,
   harnessModelRefSchema,
   sameHarnessModelRef,
   restoreHarnessCommandMentions,
@@ -39,7 +40,7 @@ import {
   transcribeVoice,
   voiceStatus,
 } from "./voice-transcription.js";
-import type { ClientChannelEvents } from "./client-channel-events.js";
+import { ItemDeltaOffsetTracker, type ClientChannelEvents } from "./client-channel-events.js";
 import { ClientChannelRequestError } from "./client-channel-error.js";
 import { ClientCommandReceipts } from "./client-command-receipts.js";
 import { compactClientSnapshot } from "./client-snapshot-compaction.js";
@@ -153,6 +154,7 @@ export interface ClientChannelHostDependencies {
   locateExternalThread(threadId: string): Promise<ExternalThreadLocation>;
   loadedThread(threadId: string): ExternalThread | undefined;
   readColdExternalThread?(threadId: string): Promise<ExternalThreadColdRead>;
+  refreshExternalThread?(thread: ExternalThread): Promise<unknown>;
   /** History served to clients, including the live snapshot of a non-ephemeral active Turn. */
   clientHistoryTurns(thread: ExternalThread): JsonObject[];
   queueSnapshot(threadId: string): ExternalThreadQueueSnapshot;
@@ -161,6 +163,7 @@ export interface ClientChannelHostDependencies {
   /** Reads persisted official Codex Role identity without waking a cold Thread. */
   readThreadRoleSnapshot?(threadId: string): Promise<ThreadRoleSnapshot | null>;
   onNativeTurnStart?(): void;
+  onNativeDirectInput?(threadId: string): void;
   onNativeThreadDeleted?(threadId: string): void | Promise<void>;
   /** Native Codex calls use the shared service's already-attached official client. */
   readonly native?: NativeClientChannelDependencies;
@@ -184,6 +187,7 @@ export class ClientChannelHost {
   readonly #titles: NativeThreadTitles | undefined;
   readonly #clientOwnedThreads = new Set<string>();
   readonly #clientReceipts = new ClientCommandReceipts();
+  readonly #deltaTracker = new ItemDeltaOffsetTracker();
 
   constructor(host: ClientChannelHostDependencies) {
     this.#host = host;
@@ -208,6 +212,7 @@ export class ClientChannelHost {
       if (typeof id !== "string") return;
       if (value.method === "thread/deleted") {
         this.#clientOwnedThreads.delete(id);
+        this.#deltaTracker.clearThread(id);
         this.clientEvents.changed(id, value.method);
         return;
       }
@@ -217,7 +222,12 @@ export class ClientChannelHost {
         this.#host.loadedThread(id)
       ) {
         this.#clientOwnedThreads.add(id);
-        this.clientEvents.changed(id, value.method);
+        const turn =
+          value.method === "turn/completed" && isRecord(params.turn) ? params.turn : undefined;
+        if (typeof turn?.id === "string")
+          this.clientEvents.changed(id, value.method, turn.id, turn.status);
+        else this.clientEvents.changed(id, value.method);
+        this.#deltaTracker.observe(id, value.method, params as JsonObject, this.clientEvents);
       }
     }
   }
@@ -228,6 +238,14 @@ export class ClientChannelHost {
     if (this.#titles?.observe(value)) return;
     if (isRecord(value) && value.method === "project/changed") this.clientEvents.projectsChanged();
     this.#native?.observeMessage(value);
+  }
+
+  observeNativeThreadStarted(result: JsonObject): void {
+    this.#native?.observeStartedThread(result);
+  }
+
+  observeNativeThreadUnsubscribed(threadId: string): void {
+    this.#native?.observeThreadUnsubscribed(threadId);
   }
 
   resetNativeSession(): void {
@@ -250,6 +268,10 @@ export class ClientChannelHost {
 
   hasNativeInteractions(threadId: string): boolean {
     return (this.#native?.interactions(threadId)?.length ?? 0) > 0;
+  }
+
+  pendingNativeInteractionThreadIds(): string[] {
+    return this.#native?.pendingInteractionThreadIds() ?? [];
   }
 
   nativeChannel(): NativeClientChannel {
@@ -316,6 +338,9 @@ export class ClientChannelHost {
         result: jsonValueSchema.parse(await transcribeVoice(params, this.#host.environment())),
       };
     if (method === "codexhost/workspace/read") {
+      const capabilities = clientWorkspaceReadCapabilitiesSchema.safeParse(params);
+      if (!capabilities.success)
+        return { error: { code: -32602, message: "Invalid workspace read capabilities" } };
       await this.#host.waitForPlugins();
       const nativeThreadIds = Array.isArray(params.threadIds)
         ? params.threadIds.filter((value): value is string => typeof value === "string")
@@ -333,6 +358,7 @@ export class ClientChannelHost {
             nativeThreadIds,
             projects,
             (await this.#host.listProjectlessThreadIds?.()) ?? [],
+            capabilities.data.allowEmptyNativeFallback,
           ),
         ),
       };
@@ -496,6 +522,18 @@ export class ClientChannelHost {
         nativeParams = prepared.params;
       }
       if (method === "turn/start") this.#host.onNativeTurnStart?.();
+      if (
+        typeof params.threadId === "string" &&
+        (method === "turn/start" ||
+          method === "turn/steer" ||
+          method === "thread/queue/add" ||
+          method === "thread/queue/start" ||
+          method === "codexhost/thread/queue/send-now" ||
+          (method === NATIVE_CODEX_GOAL_METHOD &&
+            (params.action === "create" || params.action === "resume" || params.action === "edit")))
+      ) {
+        this.#host.onNativeDirectInput?.(params.threadId);
+      }
       const reply = normalize(await nativeChannel.request(method, nativeParams));
       if (method === "thread/delete" && !("error" in reply) && typeof params.threadId === "string")
         await this.#host.onNativeThreadDeleted?.(params.threadId);
@@ -590,6 +628,9 @@ export class ClientChannelHost {
       thread = this.#host.loadedThread(threadId);
     }
     if (!thread) throw new Error("Thread is not owned by this local Host");
+    if (!thread.historyHydrated && !thread.running && !thread.admittingTurnId) {
+      await this.#host.refreshExternalThread?.(thread);
+    }
     const handoff = (await this.#host.readThreadHandoff?.(threadId)) ?? undefined;
     // Keep section changes that arrive during the placement read replayable.
     const cursor = this.clientEvents.cursor;

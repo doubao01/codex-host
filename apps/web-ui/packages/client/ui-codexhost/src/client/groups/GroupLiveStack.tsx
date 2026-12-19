@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -13,12 +14,16 @@ import {
   type RefObject,
 } from "react";
 import clsx from "clsx";
+import { resolveRemotePeerColor } from "@codexhost/shared-contracts/remote-peers";
+import type { GroupRoom } from "@codexhost/shared-contracts";
+import type { WorkspaceSnapshot } from "@deepseek-ai/dsh-api-workspace-controller/client";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import {
   IconWarningOutlineRegular,
   type MarkdownLabels,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { RoleHarnessIcon } from "../roles/RoleHarnessIcon.tsx";
+import { resolveMemberHost, type RemotePeerSummaryLike } from "./derive.ts";
 import { MemberAvatar, resolveMemberAccent } from "./GroupAvatarStack.tsx";
 import { AgentMessageMarkdown, type GroupLinkMenuState } from "./GroupMessageMarkdown.tsx";
 import { formatLiveActivityPhrase, formatWorkDuration } from "./live-activity.ts";
@@ -27,6 +32,7 @@ import type {
   GroupLiveObserver,
   GroupLiveSnapshot,
 } from "./live-observer.ts";
+import { filterGroupLiveEntries } from "./sender-filter.ts";
 import css from "./GroupChatPage.module.css";
 
 const EMPTY_LIVE_SNAPSHOT: GroupLiveSnapshot = { roomId: null, entries: [] };
@@ -43,8 +49,12 @@ function StopSquareIcon({ size = 9 }: { readonly size?: number }): ReactNode {
 
 export interface GroupLiveStackProps {
   readonly roomId: string;
+  readonly roomRemote?: GroupRoom["remote"] | undefined;
+  readonly workspacesSnapshot?: Pick<WorkspaceSnapshot, "items"> | undefined;
+  readonly peersByHostId?: ReadonlyMap<string, RemotePeerSummaryLike> | undefined;
   readonly liveObserver?: GroupLiveObserver | undefined;
   readonly liveEntries?: readonly GroupLiveMemberEntry[] | undefined;
+  readonly selectedSenderIds?: ReadonlySet<string> | undefined;
   readonly defaultCwd: string;
   readonly isRemoteRoom: boolean;
   readonly remoteFilePreview: boolean;
@@ -80,13 +90,18 @@ export interface GroupLiveStackProps {
   readonly scrollRef: RefObject<HTMLDivElement | null>;
   readonly stickToBottomRef: MutableRefObject<boolean>;
   readonly pendingLiveScrollRef?: MutableRefObject<boolean>;
+  readonly onScrollToTail?: ((el: HTMLDivElement) => void) | undefined;
   readonly t: TranslateNS<"codexhostGroups">;
 }
 
 export const GroupLiveStack = memo(function GroupLiveStack({
   roomId,
+  roomRemote,
+  workspacesSnapshot,
+  peersByHostId,
   liveObserver,
   liveEntries: fallbackEntries,
+  selectedSenderIds,
   defaultCwd,
   isRemoteRoom,
   remoteFilePreview,
@@ -108,6 +123,7 @@ export const GroupLiveStack = memo(function GroupLiveStack({
   scrollRef,
   stickToBottomRef,
   pendingLiveScrollRef,
+  onScrollToTail,
   t,
 }: GroupLiveStackProps): ReactNode {
   const subscribe = useCallback(
@@ -119,12 +135,19 @@ export const GroupLiveStack = memo(function GroupLiveStack({
     [liveObserver],
   );
   const observedSnapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  const liveEntries =
+  const rawLiveEntries =
     liveObserver !== undefined
       ? observedSnapshot.roomId === roomId
         ? observedSnapshot.entries
         : []
       : (fallbackEntries ?? []);
+  const liveEntries = useMemo(
+    () =>
+      selectedSenderIds === undefined || selectedSenderIds.size === 0
+        ? rawLiveEntries
+        : filterGroupLiveEntries(rawLiveEntries, selectedSenderIds),
+    [rawLiveEntries, selectedSenderIds],
+  );
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const liveStackRef = useRef<HTMLDivElement>(null);
@@ -157,8 +180,19 @@ export const GroupLiveStack = memo(function GroupLiveStack({
       return;
     }
     if (pendingLiveScrollRef !== undefined) pendingLiveScrollRef.current = false;
-    el.scrollTop = el.scrollHeight;
-  }, [liveEntries.length, liveTailSignature, scrollRef, stickToBottomRef, pendingLiveScrollRef]);
+    if (onScrollToTail) {
+      onScrollToTail(el);
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    liveEntries.length,
+    liveTailSignature,
+    onScrollToTail,
+    scrollRef,
+    stickToBottomRef,
+    pendingLiveScrollRef,
+  ]);
 
   // Keep tail-following readers pinned when settled live content grows asynchronously
   // (e.g. Mermaid SVG rendering or workspace images loading during grace).
@@ -171,12 +205,16 @@ export const GroupLiveStack = memo(function GroupLiveStack({
       const el = scrollRef.current;
       if (!el) return;
       if (el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
-        el.scrollTop = el.scrollHeight;
+        if (onScrollToTail) {
+          onScrollToTail(el);
+        } else {
+          el.scrollTop = el.scrollHeight;
+        }
       }
     });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [hasLiveEntries, scrollRef, stickToBottomRef]);
+  }, [hasLiveEntries, onScrollToTail, scrollRef, stickToBottomRef]);
 
   if (liveEntries.length === 0) return null;
 
@@ -184,6 +222,20 @@ export const GroupLiveStack = memo(function GroupLiveStack({
     <div ref={liveStackRef} className={css.liveStack} data-group-live-stack="">
       {liveEntries.map(({ member, activity, inGracePeriod }) => {
         const accent = resolveMemberAccent(member);
+        const memberHost = resolveMemberHost(
+          member,
+          roomRemote !== undefined ? { remote: roomRemote } : undefined,
+          workspacesSnapshot,
+          peersByHostId,
+        );
+        const showMemberHostPill =
+          !isRemoteRoom && memberHost.isRemote && memberHost.hostId !== undefined;
+        const memberIsRemote = isRemoteRoom || memberHost.isRemote;
+        const memberFilePreview = isRemoteRoom
+          ? remoteFilePreview
+          : memberHost.filePreview === true;
+        const memberCanOpenFiles = !memberIsRemote || memberFilePreview;
+        const memberHideLocalActions = effectiveHideLocalFileActions || memberIsRemote;
         const elapsed = formatWorkDuration(Math.max(0, nowMs - activity.startedAtMs));
         const canStop = !inGracePeriod && onStopMember !== undefined;
         const isStopping = stoppingMemberIds?.has(member.memberId) === true;
@@ -219,9 +271,27 @@ export const GroupLiveStack = memo(function GroupLiveStack({
                   <div className={css.streamingHeaderLeft}>
                     <span className={css.agentName}>{member.displayName}</span>
                     <span className={css.agentHarnessBadge}>
-                      <RoleHarnessIcon harnessId={member.harnessId} size={11} />
+                      <RoleHarnessIcon
+                        harnessId={member.harnessId}
+                        hostId={memberHost.hostId}
+                        size={11}
+                      />
                       <span>{harnessLabelOf(member.harnessId)}</span>
                     </span>
+                    {showMemberHostPill && memberHost.hostId !== undefined && (
+                      <span
+                        className={clsx(
+                          css.remoteHostPill,
+                          css.memberHostTag,
+                          !memberHost.online && css.remoteHostPillOffline,
+                        )}
+                        data-color={resolveRemotePeerColor(memberHost.hostId, memberHost.color)}
+                        title={memberHost.displayName}
+                      >
+                        <span className={css.remoteHostPillDot} aria-hidden="true" />
+                        <span className={css.remoteHostPillName}>{memberHost.displayName}</span>
+                      </span>
+                    )}
                     <span className={css.streamingStatus}>
                       <span className={clsx(css.statusDot, css.statusRunning)} aria-hidden="true" />
                       <span>{t("live.replying")}</span>
@@ -245,13 +315,13 @@ export const GroupLiveStack = memo(function GroupLiveStack({
                     content={activity.streamingText}
                     streaming={!inGracePeriod}
                     defaultCwd={defaultCwd}
-                    isRemoteRoom={isRemoteRoom}
-                    remoteFilePreview={remoteFilePreview}
-                    remoteProxySessionId={remoteProxySessionId}
+                    isRemoteRoom={memberIsRemote}
+                    remoteFilePreview={memberFilePreview}
+                    remoteProxySessionId={memberIsRemote ? member.threadId : remoteProxySessionId}
                     threadId={member.threadId}
-                    cwd={cwdOfThread?.(member.threadId) ?? defaultCwd}
-                    canOpenFiles={canOpenFiles}
-                    hideLocalFileActions={effectiveHideLocalFileActions}
+                    cwd={cwdOfThread?.(member.threadId) ?? member.cwd ?? defaultCwd}
+                    canOpenFiles={memberCanOpenFiles}
+                    hideLocalFileActions={memberHideLocalActions}
                     mdLabels={mdLabels}
                     imageLabels={imageLabels}
                     expandCodeLabel={expandCodeLabel}
@@ -281,6 +351,20 @@ export const GroupLiveStack = memo(function GroupLiveStack({
                 <IconWarningOutlineRegular size={14} className={css.liveNeedsYouIcon} />
                 <MemberAvatar member={member} size={20} />
                 <span className={css.liveMemberName}>{member.displayName}</span>
+                {showMemberHostPill && memberHost.hostId !== undefined && (
+                  <span
+                    className={clsx(
+                      css.remoteHostPill,
+                      css.memberHostTag,
+                      !memberHost.online && css.remoteHostPillOffline,
+                    )}
+                    data-color={resolveRemotePeerColor(memberHost.hostId, memberHost.color)}
+                    title={memberHost.displayName}
+                  >
+                    <span className={css.remoteHostPillDot} aria-hidden="true" />
+                    <span className={css.remoteHostPillName}>{memberHost.displayName}</span>
+                  </span>
+                )}
                 <span className={css.liveSep} aria-hidden="true">
                   ·
                 </span>
@@ -314,6 +398,20 @@ export const GroupLiveStack = memo(function GroupLiveStack({
             <div className={css.liveRowMain}>
               <MemberAvatar member={member} size={20} />
               <span className={css.liveMemberName}>{member.displayName}</span>
+              {showMemberHostPill && memberHost.hostId !== undefined && (
+                <span
+                  className={clsx(
+                    css.remoteHostPill,
+                    css.memberHostTag,
+                    !memberHost.online && css.remoteHostPillOffline,
+                  )}
+                  data-color={resolveRemotePeerColor(memberHost.hostId, memberHost.color)}
+                  title={memberHost.displayName}
+                >
+                  <span className={css.remoteHostPillDot} aria-hidden="true" />
+                  <span className={css.remoteHostPillName}>{memberHost.displayName}</span>
+                </span>
+              )}
               <span className={css.liveSep} aria-hidden="true">
                 ·
               </span>

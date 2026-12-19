@@ -6,11 +6,16 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
+import { HarnessEnablementStore } from "@codexhost/harness-plugin-files";
 import { UPDATE_RUNTIME_ENV } from "@codexhost/update-manager";
 import { isOpenAiWireFormat } from "@codexhost/shared-contracts";
 
 import { AppServerHost, officialEnvironment, type ModelProviderHost } from "./app-server-host.js";
 import { defaultCodexConfigPath, syncCodexGatewayProvider } from "./codex-config-writer.js";
+import {
+  FileDelegationWatchSetStore,
+  defaultDelegationWatchSetDirectory,
+} from "./delegation-watch-set-store.js";
 import { prepareLocalCodex } from "./native-account-host.js";
 import { SingleNativeCodexAccount } from "./account/codex-account-control.js";
 import { OfficialRuntimeScope } from "./codex-runtime/official-runtime-scope.js";
@@ -94,6 +99,7 @@ import {
   sharedHostLauncherPath,
   sharedHostDataDirectory,
 } from "./local-shared-host.js";
+import { HarnessAvailabilityCache } from "./availability-cache.js";
 
 const STOCK_CODEX_PATH_ENV = "CODEXHOST_STOCK_CODEX_PATH";
 export const MANAGED_REMOTE_APP_SERVER_PROCESS_TITLE = "codexhost remote app-server listener";
@@ -243,6 +249,10 @@ export async function prepareDelegationRuntime(input: {
       path.join(codexhostDataDirectory(input.environment), "peer-delegation-requests"),
     ),
     diagnose: diagnoseWatch,
+    watchSetStore: new FileDelegationWatchSetStore(
+      defaultDelegationWatchSetDirectory(input.environment),
+      diagnoseWatch,
+    ),
     watchStore: new FileDelegationWatchStore(
       defaultDelegationWatchDirectory(input.environment),
       diagnoseWatch,
@@ -392,7 +402,11 @@ async function runWithConsoleControl(
     ? await startClientChannelServer({
         target: host,
         peerDelegation: (params) => registry.handlePeerDelegationChannelRequest(params),
-        peerWatchNudge: (params) => registry.handlePeerWatchNudgeChannelRequest(params),
+        peerWatchNudge: (params) => {
+          const result = registry.handlePeerWatchNudgeChannelRequest(params);
+          host.observeRemotePeerEvent(params);
+          return result;
+        },
         environment,
       }).catch((error: unknown) => {
         process.stderr.write(
@@ -514,16 +528,26 @@ export async function runHostRuntime(input: {
           });
           const shared = {
             officialRuntimeScope: official.officialRuntimeScope,
+            codexRuntimeControl: official.codexRuntimeControl,
             accountControl: official.accountControl,
           };
           if (!remoteControlPlan) {
+            const availabilityCache = new HarnessAvailabilityCache(
+              path.join(
+                codexhostDataDirectory(delegationEnvironment),
+                "cache",
+                "harness-availability-v1.json",
+              ),
+            );
             try {
               const host = new AppServerHost({
+                harnessEnablementWritable: process.platform === "win32",
                 ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
                 modelPrices,
 
                 modelProviders,
                 usageStatistics,
+                availabilityCache,
                 ...(process.platform !== "win32"
                   ? {
                       sharedThreads: new SharedThreadBridge({
@@ -543,6 +567,7 @@ export async function runHostRuntime(input: {
                   false,
                   input.hostRuntimeUrl,
                 ),
+                watchRebindRegistry: registry,
                 onDelegationApi,
                 ...announcementOptions,
                 ...(updateCoordinator ? { updateCoordinator } : {}),
@@ -561,17 +586,28 @@ export async function runHostRuntime(input: {
                 registry,
               );
             } finally {
+              await availabilityCache.flush();
               productTelemetry.close();
               await official.close();
             }
           }
           const mappingStore = createProductionExternalThreadStore(delegationEnvironment);
+          const availabilityCache = new HarnessAvailabilityCache(
+            path.join(
+              codexhostDataDirectory(delegationEnvironment),
+              "cache",
+              "harness-availability-v1.json",
+            ),
+          );
           let listener: ReturnType<typeof createRemoteAppServerWebSocketListener> | undefined;
           try {
             await mappingStore.initialize();
             const common = {
+              watchRebindRegistry: registry,
+              harnessEnablementWritable: false,
               stockCodexPath,
               environment: delegationEnvironment,
+              availabilityCache,
               ...shared,
               ...installedHarnessPluginOptions(delegationEnvironment, false, input.hostRuntimeUrl),
               mappingStore,
@@ -582,6 +618,7 @@ export async function runHostRuntime(input: {
               ...(webOpener ? { webOpener } : {}),
               ...(desktopShellOpener ? { desktopShellOpener } : {}),
             };
+            const roomLocks = new Map<string, Promise<unknown>>();
             const host = new AppServerHost({
               ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
               modelPrices,
@@ -589,6 +626,7 @@ export async function runHostRuntime(input: {
               modelProviders,
               usageStatistics,
               ...common,
+              remoteControlGroupRooms: { locks: roomLocks, primary: true },
               arguments: input.arguments,
               // Every Remote Control client shares this backend and Mapping Store.
               onDelegationApi: (api) => registry.register(api, { harnessCatalog: true }),
@@ -604,6 +642,7 @@ export async function runHostRuntime(input: {
                   modelProviders,
                   usageStatistics,
                   ...common,
+                  remoteControlGroupRooms: { locks: roomLocks, primary: false },
                   hostExtensions: host.hostExtensions,
                   arguments: [],
                   desktopInput,
@@ -626,6 +665,7 @@ export async function runHostRuntime(input: {
               registry,
             );
           } finally {
+            await availabilityCache.flush();
             productTelemetry.close();
             try {
               await listener?.close();
@@ -680,6 +720,13 @@ export async function runHostRuntime(input: {
         }));
         const mappingStore = createProductionExternalThreadStore(delegationEnvironment);
         await mappingStore.initialize();
+        const availabilityCache = new HarnessAvailabilityCache(
+          path.join(
+            codexhostDataDirectory(delegationEnvironment),
+            "cache",
+            "harness-availability-v1.json",
+          ),
+        );
         const sharedOwner = new SharedThreadOwner();
         let sharedDelegation: DelegationControlRegistration | undefined;
         const externalHost = new AppServerHost({
@@ -688,6 +735,7 @@ export async function runHostRuntime(input: {
 
           modelProviders,
           usageStatistics,
+          availabilityCache,
           stockCodexPath,
           arguments: [],
           environment: delegationEnvironment,
@@ -695,6 +743,10 @@ export async function runHostRuntime(input: {
           desktopOutput: sharedOwner.output,
           diagnosticOutput: process.stderr,
           externalOnly: true,
+          harnessEnablementWritable: false,
+          sharedHarnessEnablement: new HarnessEnablementStore({
+            CODEXHOST_DATA_DIR: sharedHostDataDirectory(delegationEnvironment),
+          }),
           ...announcementOptions,
           sharedThreads: createRemoteSharedExternalBridge(
             maintenanceRuntimePath,
@@ -727,6 +779,7 @@ export async function runHostRuntime(input: {
 
               modelProviders,
               usageStatistics,
+              availabilityCache,
               ...(sharedDelegation ? { sharedDelegation } : {}),
               hostExtensions: externalHost.hostExtensions,
               sharedThreads: new SharedThreadBridge({
@@ -794,6 +847,7 @@ export async function runHostRuntime(input: {
           await listener.closed;
           return 0;
         } finally {
+          await availabilityCache.flush();
           productTelemetry.close();
           supervisor.close();
           process.removeListener("SIGINT", stop);
